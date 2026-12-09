@@ -142,7 +142,7 @@ impl Local {
 
     /// Строки аварийного состояния (решение контроллера M9.1): `failed.json` — причина;
     /// `auto_disabled` — «Агент X переключён на прямой путь: <причина>; включить снова: zam proxy
-    /// enable». Нет — пусто.
+    /// enable; снять отметку: zam proxy disable <агент>». Нет — пусто.
     pub fn alarms(&self) -> Vec<String> {
         let mut out = Vec::new();
         if let Some(f) = &self.failed {
@@ -155,8 +155,10 @@ impl Local {
         }
         for (a, why) in &self.auto_disabled {
             out.push(format!(
-                "Агент {} переключён на прямой путь: {why}; включить снова: zam proxy enable",
-                title(*a)
+                "Агент {} переключён на прямой путь: {why}; включить снова: zam proxy enable; \
+                 снять отметку: zam proxy disable {}",
+                title(*a),
+                agents::arg(*a)
             ));
         }
         out
@@ -813,6 +815,7 @@ mod tests {
             reason: "порт 7811 занят".into(),
             at: "2026-12-08T10:00:00Z".into(),
             noted: None,
+            shown_in: None,
         });
         o.local.auto_disabled = vec![(Agent::Codex, "порт 7811 занят".into())];
         let a = o.alarms();
@@ -826,7 +829,7 @@ mod tests {
         assert_eq!(
             a[1],
             "Агент Codex переключён на прямой путь: порт 7811 занят; включить снова: zam proxy \
-             enable"
+             enable; снять отметку: zam proxy disable codex"
         );
         let j = o.json();
         assert_eq!(j["state"], "not_running");

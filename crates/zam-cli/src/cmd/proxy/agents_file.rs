@@ -94,6 +94,12 @@ pub struct AgentEntry {
     /// Файла настроек до включения не было — его создал `enable` (`disable` без правок
     /// пользователя удаляет файл).
     pub created: bool,
+    /// Kimi Code после аварийного возврата (0.0.37-m9.1.1): провайдер посредника переведён на
+    /// прямой адрес API, алиасы `zam/…` на месте — открытые сессии продолжают работу. `saved`,
+    /// `ours`, `sha_after` и копия до включения сохранены: полный возврат — `zam proxy disable`,
+    /// повторное включение сначала возвращает файл ([`super::agents`]).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub retargeted: bool,
 }
 
 impl std::fmt::Debug for AgentEntry {
@@ -112,6 +118,7 @@ impl std::fmt::Debug for AgentEntry {
             .field("sha_after", &self.sha_after)
             .field("backup", &self.backup)
             .field("created", &self.created)
+            .field("retargeted", &self.retargeted)
             .finish()
     }
 }

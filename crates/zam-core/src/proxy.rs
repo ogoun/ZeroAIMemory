@@ -167,9 +167,9 @@ pub struct Usage {
     pub input_fresh: u64,
     /// Вход, прочитанный из кэша.
     pub cache_read: u64,
-    /// Запись в кэш на 5 минут.
+    /// Запись в кэш на короткий срок: 5 минут у Anthropic, 30 минут у OpenAI Responses.
     pub cache_write_5m: u64,
-    /// Запись в кэш на 1 час.
+    /// Запись в кэш на долгий срок: 1 час у Anthropic, 12 часов у OpenAI Responses.
     pub cache_write_1h: u64,
     /// Выход модели.
     pub output: u64,

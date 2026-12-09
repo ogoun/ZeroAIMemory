@@ -121,6 +121,23 @@ async fn session_json(a: &Api, tok: &str, id: &str) -> Value {
     r.json()
 }
 
+/// `snapshot_at` сессии `id` в списке `GET /sessions` (0.0.37-m9.1.1, Д4); поля нет — `None`.
+async fn list_snapshot_at(a: &Api, tok: &str, id: &str) -> Option<String> {
+    let r = a
+        .tok(tok, Method::GET, "/api/v1/sessions?limit=500", None)
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let v = r.json();
+    let s = v["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == id)
+        .unwrap_or_else(|| panic!("нет сессии {id}: {v}"))
+        .clone();
+    s["snapshot_at"].as_str().map(str::to_string)
+}
+
 /// Регистрирует сессию `id` решения `G`.
 async fn register(a: &Api, tok: &str, id: &str) {
     let r = a
@@ -324,6 +341,14 @@ async fn get_steps_only_snapshot_proxy_trigger() {
         "{g}"
     );
     assert!(g["bytes"].as_u64().unwrap() > 0, "{g}");
+    // список сессий несёт момент снимка из шагов (Д4 живой проверки)
+    let listed = list_snapshot_at(&a, &tok, "P").await;
+    assert!(
+        listed
+            .as_deref()
+            .is_some_and(|t| t.starts_with("2026-11-10T08:05:00")),
+        "{listed:?}"
+    );
     assert_eq!(g["data"]["prompts"], json!(["вопрос"]), "{g}");
     assert_eq!(g["data"]["files"], json!(["src/a.rs"]), "{g}");
     assert_eq!(
@@ -349,6 +374,7 @@ async fn get_steps_only_snapshot_proxy_trigger() {
     register(&a, &tok, "Q").await;
     let r = a.tok(&tok, Method::GET, &snap_uri("Q"), None).await;
     assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.text());
+    assert_eq!(list_snapshot_at(&a, &tok, "Q").await, None);
 }
 
 /// Снимок хука дополняется шагами той же сессии: повод и конспект — хука, момент — поздний,
@@ -416,6 +442,11 @@ async fn get_merges_hook_snapshot_and_steps() {
             .unwrap()
             .starts_with("2026-11-10T08:05:00"),
         "{g}"
+    );
+    // в списке — тот же поздний момент, что `taken_at` снимка
+    assert_eq!(
+        list_snapshot_at(&a, &tok, "P").await.as_deref(),
+        g["taken_at"].as_str()
     );
     let d = &g["data"];
     assert_eq!(d["compact_summary"], "КОНСПЕКТ-МАРКЕР", "{g}");

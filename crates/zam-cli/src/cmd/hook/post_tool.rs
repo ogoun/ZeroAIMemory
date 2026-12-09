@@ -408,7 +408,7 @@ pub fn run(env: &Env, inp: &Input, s: &Settings) -> Output {
     let error = error_text(env, inp);
     match error {
         // ожидаемый ненулевой код (M7.1 §4.6 п. 1) — исход команды, а не сбой
-        Some(error) if command_of(inp).is_some_and(|c| expected_exit(&c, &error)) => {
+        Some(error) if command_head(inp).is_some_and(|c| expected_exit(&c, &error)) => {
             success(env, inp, s)
         }
         Some(error) => failure(env, inp, s, &error),
@@ -810,6 +810,15 @@ fn command_of(inp: &Input) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join(" "))
 }
 
+/// Начало команды для разбора программы, подкоманд и сегментов (ожидаемый код выхода,
+/// тривиальная ошибка, тест-раннер, исполняемый файл журнала): первые
+/// [`zam_core::shell::PATH_WORDS_SCAN_MAX`] байт, как у `path_words` (0.0.37-m9.1.1): у команды
+/// 400 КБ разбор всех её слов занимал больше бюджета хука (i:01M941RB12EZSR70YSW2M9B53N). Файлы
+/// патча `apply_patch` берутся из всей команды ([`tool_files`]).
+fn command_head(inp: &Input) -> Option<String> {
+    command_of(inp).map(|c| head_bytes(&c, zam_core::shell::PATH_WORDS_SCAN_MAX).to_string())
+}
+
 /// Режим ошибки (M4) и события журнала.
 fn failure(env: &Env, inp: &Input, s: &Settings, error: &str) -> Output {
     let error = head_bytes(error, ERROR_SCAN_MAX);
@@ -824,7 +833,7 @@ fn failure(env: &Env, inp: &Input, s: &Settings, error: &str) -> Output {
     let fp = journal::err_fingerprint(&norm);
     // тривиальная ошибка (M8.8): не повод для ловушки — без `Ev::Error` и строки петли
     let trivial =
-        tool != Some("apply_patch") && command_of(inp).is_some_and(|c| trivial_error(&c, error));
+        tool != Some("apply_patch") && command_head(inp).is_some_and(|c| trivial_error(&c, error));
     let mut loop_line = None;
     if let Some(session) = jsession.as_deref()
         && s.flag_on(Flag::SessionJournal)
@@ -842,7 +851,7 @@ fn failure(env: &Env, inp: &Input, s: &Settings, error: &str) -> Output {
             loop_line = repeat_hint(env, session, &fp);
         }
         if tool != Some("apply_patch")
-            && let Some(exe) = command_of(inp).as_deref().and_then(journal::exe_of)
+            && let Some(exe) = command_head(inp).as_deref().and_then(journal::exe_of)
         {
             journal::note(
                 env,
@@ -949,7 +958,7 @@ fn failure(env: &Env, inp: &Input, s: &Settings, error: &str) -> Output {
     // строится локально и идёт после подсказок сервера и `error_regex` (сервер недоступен — и
     // без них); сервер её не видел — она в очередь учёта (M4.5 §9.5)
     // у тест-раннера коды HTTP в выводе — текст проверок, не сбой команды (M-4 ревью)
-    let runner = command_of(inp).is_some_and(|c| is_test_runner(&c));
+    let runner = command_head(inp).is_some_and(|c| is_test_runner(&c));
     if !runner
         && let Some(class) = dont_repeat_class(error)
         && let Some(line) = dont_repeat_line(env, jsession.as_deref(), class, &fp, error)
@@ -1194,7 +1203,7 @@ fn success_own(env: &Env, inp: &Input, s: &Settings, tool: &str) -> Output {
         }
         "Bash" => {
             if let (Some(id), true) = (session, journal_on)
-                && let Some(exe) = command_of(inp).as_deref().and_then(journal::exe_of)
+                && let Some(exe) = command_head(inp).as_deref().and_then(journal::exe_of)
             {
                 journal::note(
                     env,

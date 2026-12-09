@@ -457,6 +457,30 @@ enum Cmd {
         #[command(subcommand)]
         cmd: AgentMemoryCmd,
     },
+    /// Вспоминание без MCP — как memory_recall: session_start (дайджест старта), recovery (после
+    /// сжатия), prompt, post_tool (после ошибки), brief (пакет субагенту под задачу)
+    Recall {
+        /// Событие
+        #[arg(value_enum)]
+        event: cmd::recall::Event,
+        /// Задача пакета brief
+        #[arg(long)]
+        task: Option<String>,
+        /// Текст запроса (prompt)
+        #[arg(long)]
+        prompt: Option<String>,
+        /// Текст ошибки (post_tool)
+        #[arg(long)]
+        error: Option<String>,
+        /// Инструмент, давший ошибку (post_tool)
+        #[arg(long)]
+        tool: Option<String>,
+        /// Бюджет пакета, токенов
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+        budget: Option<u32>,
+        #[command(flatten)]
+        common: Common,
+    },
     /// Полный протокол работы агента с памятью (Markdown)
     Guide {
         /// Язык
@@ -2703,6 +2727,25 @@ fn dispatch(c: Cmd) -> Result<(), CliError> {
                 cmd::agent_memory::cli::status(agent.as_deref(), json)
             }
         },
+        Cmd::Recall {
+            event,
+            task,
+            prompt,
+            error,
+            tool,
+            budget,
+            common,
+        } => cmd::recall::run(
+            &cmd::connect(&common)?,
+            event,
+            &cmd::recall::Req {
+                task: task.as_deref(),
+                prompt: prompt.as_deref(),
+                error: error.as_deref(),
+                tool: tool.as_deref(),
+                budget,
+            },
+        ),
         Cmd::Guide { lang, common } => cmd::guide::run(&cmd::connect(&common)?, &lang),
         Cmd::Mcp { common } => cmd::mcp::run(cmd::connect(&common)?),
         Cmd::Update {

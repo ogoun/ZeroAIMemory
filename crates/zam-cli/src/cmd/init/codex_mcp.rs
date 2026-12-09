@@ -90,11 +90,141 @@ pub fn in_user_config(codex_home: &Path) -> bool {
         .is_ok_and(|doc| has_server(&doc))
 }
 
+/// Доверие Codex к проекту ([`trust`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Trust {
+    Trusted,
+    /// `trust_level = "untrusted"` — человек отказал явно.
+    Untrusted,
+    /// Записи нет: Codex не загрузит проектный `.codex/` (хуки и MCP), пока человек не подтвердит
+    /// доверие.
+    Unknown,
+}
+
+/// Ключ доверия Codex для пути `p` (`project_trust_key` Codex 0.174.0): канонический путь без
+/// префикса `\\?\`, на Windows — в нижнем регистре.
+fn trust_key(p: &Path) -> String {
+    let canon = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let s = canon.to_string_lossy();
+    let s = s.strip_prefix(r"\\?\").unwrap_or(&s);
+    let s = s.trim_end_matches(['/', '\\']);
+    if cfg!(windows) {
+        s.to_ascii_lowercase()
+    } else {
+        s.to_string()
+    }
+}
+
+/// Каталоги, по которым Codex ищет доверие проекта `root` (`project_trust_context` Codex
+/// 0.174.0): корень проекта (ближайший каталог с `.git` вверх, нет — сам `root`) и корень
+/// основного репозитория рабочей копии (`.git` — файл `gitdir: <репозиторий>/.git/worktrees/…`).
+fn trust_roots(root: &Path) -> Vec<PathBuf> {
+    let project = root
+        .ancestors()
+        .find(|d| d.join(".git").exists())
+        .unwrap_or(root)
+        .to_path_buf();
+    let mut out = vec![project.clone()];
+    let main = std::fs::read_to_string(project.join(".git"))
+        .ok()
+        .and_then(|t| {
+            let raw = t.trim().strip_prefix("gitdir:")?.trim();
+            // путь из файла репозитория: сетевой (UNC) не открывается — canonicalize ушёл бы на
+            // SMB (i:01M96HNTPGE5SS2V3ED4NHGJBP)
+            if raw.starts_with(r"\\") || raw.starts_with("//") {
+                return None;
+            }
+            let dir = PathBuf::from(raw);
+            // <репозиторий>/.git/worktrees/<имя> → <репозиторий>
+            let git = dir.parent()?.parent()?;
+            (git.file_name()? == ".git").then(|| git.parent().map(Path::to_path_buf))?
+        });
+    out.extend(main);
+    out
+}
+
+/// Доверие Codex к проекту `root` по `[projects."<путь>"] trust_level` в `config.toml` каталога
+/// `codex_home` (0.0.37-m9.1.1, Д3 живой проверки 2026-12-09, i:01M9D982YMEZ79CHNKFH2BV8E2):
+/// без доверия Codex не читает проектный `.codex/` — хуков и MCP памяти нет, и протокол памяти
+/// через командную строку стоит около четверти сессии. Файла нет или он не TOML — `Unknown`.
+pub fn trust(codex_home: &Path, root: &Path) -> Trust {
+    let Ok(Some(text)) = super::read_opt(&codex_home.join("config.toml")) else {
+        return Trust::Unknown;
+    };
+    let (_, body, _) = toml_split(&text);
+    let Ok(doc) = body.parse::<DocumentMut>() else {
+        return Trust::Unknown;
+    };
+    let Some(projects) = doc.get("projects").and_then(Item::as_table_like) else {
+        return Trust::Unknown;
+    };
+    let levels: Vec<(String, String)> = projects
+        .iter()
+        .filter_map(|(k, v)| {
+            let level = v.get("trust_level")?.as_str()?.to_string();
+            Some((trust_key(Path::new(k)), level))
+        })
+        .collect();
+    for dir in trust_roots(root) {
+        let key = trust_key(&dir);
+        match levels
+            .iter()
+            .find(|(k, _)| *k == key)
+            .map(|(_, l)| l.as_str())
+        {
+            Some("trusted") => return Trust::Trusted,
+            Some("untrusted") => return Trust::Untrusted,
+            _ => {}
+        }
+    }
+    Trust::Unknown
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     const ENTRY: &str = "[mcp_servers.zeroaimemory]\ncommand = \"zam\"\nargs = [\"mcp\"]\n";
+
+    /// Д3 живой проверки: доверие — по корню git проекта (подкаталог доверенного репозитория —
+    /// доверен), явный отказ и отсутствие записи различаются; путь записи — в любом регистре на
+    /// Windows.
+    #[test]
+    fn codex_trust_by_git_root() {
+        let base =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-tmp/zam-cli-codex-trust");
+        let _ = std::fs::remove_dir_all(&base);
+        let (home, repo, other) = (base.join("codex"), base.join("repo"), base.join("other"));
+        for d in [
+            &home,
+            &repo.join(".git"),
+            &repo.join("sub"),
+            &other.join(".git"),
+        ] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        assert_eq!(trust(&home, &repo), Trust::Unknown, "нет config.toml");
+        let key = |p: &Path| {
+            let k = trust_key(p);
+            if cfg!(windows) {
+                k.to_ascii_uppercase()
+            } else {
+                k
+            }
+        };
+        let cfg = format!(
+            "model = \"x\"\n\n[projects.'{}']\ntrust_level = \"trusted\"\n\n\
+             [projects.'{}']\ntrust_level = \"untrusted\"\n",
+            key(&repo),
+            key(&other)
+        );
+        std::fs::write(home.join("config.toml"), cfg).unwrap();
+        assert_eq!(trust(&home, &repo), Trust::Trusted);
+        assert_eq!(trust(&home, &repo.join("sub")), Trust::Trusted);
+        assert_eq!(trust(&home, &other), Trust::Untrusted);
+        assert_eq!(trust(&home, &base), Trust::Unknown);
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
     /// Нет файла — только таблица сервера; уже есть (любая) — `None`.
     #[test]

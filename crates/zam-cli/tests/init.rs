@@ -470,6 +470,32 @@ fn init_codex_writes_codex_hooks() {
         out(&o)
     );
     assert!(!out(&o).contains("~/.codex/config.toml"), "{}", out(&o));
+    // доверия в настройках Codex пользователя нет — предупреждение (поправка 0.0.37-m9.1.1, Д3)
+    assert!(
+        err(&o).contains("Codex ещё не доверяет проекту"),
+        "{}",
+        err(&o)
+    );
+    let codex_cfg = p.home.join(".codex").join("config.toml");
+    std::fs::create_dir_all(codex_cfg.parent().unwrap()).unwrap();
+    // корень доверия Codex — ближайший каталог с `.git` вверх (как у Codex)
+    let git_root = p
+        .repo
+        .ancestors()
+        .find(|d| d.join(".git").exists())
+        .unwrap_or(&p.repo);
+    let repo = std::fs::canonicalize(git_root).unwrap();
+    let repo = repo.to_string_lossy();
+    let repo = repo.strip_prefix(r"\\?\").unwrap_or(&repo);
+    std::fs::write(
+        &codex_cfg,
+        format!("[projects.'{repo}']\ntrust_level = \"trusted\"\n"),
+    )
+    .unwrap();
+    let o = p.init(&["--agent", "codex", "--lang", "en", "--yes"], "");
+    ok(&o);
+    assert!(!err(&o).contains("доверяет проекту"), "{}", err(&o));
+    std::fs::remove_file(&codex_cfg).unwrap();
     let h = p.json(".codex/hooks.json");
     let cmd = |ev: &str| {
         h["hooks"][ev][0]["hooks"][0]["command"]

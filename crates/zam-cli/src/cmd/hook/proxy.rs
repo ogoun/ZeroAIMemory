@@ -229,16 +229,24 @@ pub struct Note {
 /// Проверка надзирателя посредника хуком (см. модуль): заметка человеку после аварийного возврата
 /// или `None`. `can_note` — вывод этого хука дойдёт до человека: нет (`session-start` Kimi Code
 /// вне проектов памяти) — отложенная заметка не берётся, а новый возврат оставляет её отложенной
-/// (`noted: false`); текст всё равно возвращается — для журнала. Сбой запуска — строка в журнал
+/// (`noted: false`); текст всё равно возвращается — для журнала. `session` — сессия хука: заметка
+/// в её выводе становится показанной со следующим хуком той же сессии (поправка 0.0.37-m9.1.1: хук
+/// упавшей сессии заметку не теряет); id нет — показанной сразу. Сбой запуска — строка в журнал
 /// посредника.
-pub fn ensure(home: &Path, can_note: bool) -> Option<Note> {
+pub fn ensure(home: &Path, can_note: bool, session: Option<&str>) -> Option<Note> {
     let paths = ProxyPaths::new(home);
+    let to = match session {
+        _ if !can_note => supervise::NoteTo::Nobody,
+        Some(id) => supervise::NoteTo::Session(id),
+        None => supervise::NoteTo::Terminal,
+    };
     // `agents.json` читается и в тестах с запретом надзирателя: замеры П13 — с ним (решение
     // контроллера M9.1)
     if !supervise::any_enabled(&paths) {
-        // заметка, отложенная командой без терминала (решение контроллера M9.1)
-        return (can_note && supervise::run_allowed())
-            .then(|| supervise::take_note(home, supervise::HOOK_LOCK_WAIT))
+        // заметка, отложенная командой без терминала или не подтверждённая сессией (решение
+        // контроллера M9.1)
+        return supervise::run_allowed()
+            .then(|| supervise::take_note(home, supervise::HOOK_LOCK_WAIT, to))
             .flatten()
             .map(|text| Note { text, marked: true });
     }
@@ -247,7 +255,7 @@ pub fn ensure(home: &Path, can_note: bool) -> Option<Note> {
     }
     if paths.failed().exists() {
         // `agents.lock` — не дольше 200 мс: хук быстрый (решение контроллера M9.1)
-        let fb = supervise::handle_failed(home, supervise::HOOK_LOCK_WAIT, can_note)?;
+        let fb = supervise::handle_failed(home, supervise::HOOK_LOCK_WAIT, to)?;
         return fb.note().map(|text| Note {
             text,
             marked: fb.noted,

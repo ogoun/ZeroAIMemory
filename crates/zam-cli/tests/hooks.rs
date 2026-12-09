@@ -661,6 +661,44 @@ fn write_ev(p: &Proj, session: &str, file: &str) -> Value {
     )
 }
 
+/// Д3 живой проверки 2026-12-09 (поправка 0.0.37-m9.1.1): `zam hook … --agent codex`, запущенный
+/// моделью командой (есть `CODEX_TOOL_CALL_ID`), ничего не делает — пустой вывод, подсказка в
+/// stderr, сессии нет; тот же хук без переменной (его зовёт Codex) — работает.
+#[test]
+fn codex_hook_from_model_command_skipped() {
+    let _g = serial();
+    let p = Proj::new("codex-model-hook", DEAD, "zam_x");
+    write_cache(&p, DEAD);
+    let ev = p.ev(
+        "PreToolUse",
+        "codex-direct-1-ledger-repair",
+        json!({
+        "tool_name": "Bash", "tool_input": {"command": "git push --force origin"}}),
+    );
+    let (o, _) = p.hook_env(
+        DEAD,
+        "pre-tool",
+        "codex",
+        ev.to_string().as_bytes(),
+        &[("CODEX_TOOL_CALL_ID", "call_fx_1")],
+    );
+    assert!(o.status.success());
+    assert!(String::from_utf8_lossy(&o.stdout).trim().is_empty());
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("вызов пропущен"),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    let (o, _) = p.hook_env(DEAD, "pre-tool", "codex", ev.to_string().as_bytes(), &[]);
+    assert!(o.status.success());
+    assert!(!String::from_utf8_lossy(&o.stderr).contains("вызов пропущен"));
+    assert!(
+        String::from_utf8_lossy(&o.stdout).contains("Не форсить main"),
+        "{}",
+        String::from_utf8_lossy(&o.stdout)
+    );
+}
+
 /// Сервер выключен: `pre-tool` сопоставляет маску по кэшу без сети; 100 запусков — p95 в
 /// журнал этапа (R3: ≤ 200 мс).
 #[test]
@@ -8504,6 +8542,13 @@ fn post_tool_long_command_within_budget() {
     );
     let stdin = ev.to_string();
     let (_, inner) = p.hook_best(&url, "post-tool", "claude", stdin.as_bytes());
+    // 0.0.37-m9.1.1: тест-раннер, тривиальная ошибка и ожидаемый код выхода разбирали всю
+    // команду — 307 мс в отладочной сборке, 404–421 мс на раннере CI Windows
+    // (i:01M941RB12EZSR70YSW2M9B53N); теперь только начало, как `path_words`
+    eprintln!(
+        "ZAM_TIMING post-tool на команде {} байт: {inner:?}",
+        cmd.len()
+    );
     assert!(
         inner <= max_inner("post-tool"),
         "post-tool на команде {} байт: {inner:?}",

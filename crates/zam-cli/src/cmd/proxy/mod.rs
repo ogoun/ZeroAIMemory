@@ -279,16 +279,15 @@ pub fn emergency_note(home: &Path) -> Option<String> {
     if !supervise::run_allowed() {
         return None;
     }
-    let tty = std::io::stderr().is_terminal();
-    if paths::ProxyPaths::new(home).failed().exists() {
-        return supervise::handle_failed(home, agents::files::LOCK_WAIT, tty)
-            .and_then(|f| f.note());
-    }
-    if tty {
-        supervise::take_note(home, agents::files::LOCK_WAIT)
+    let to = if std::io::stderr().is_terminal() {
+        supervise::NoteTo::Terminal
     } else {
-        None
+        supervise::NoteTo::Nobody
+    };
+    if paths::ProxyPaths::new(home).failed().exists() {
+        return supervise::handle_failed(home, agents::files::LOCK_WAIT, to).and_then(|f| f.note());
     }
+    supervise::take_note(home, agents::files::LOCK_WAIT, to)
 }
 
 /// После замены файла `zam update` (§9.5): работающий посредник закрывает приём, надзиратель
