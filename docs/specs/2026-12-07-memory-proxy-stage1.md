@@ -305,10 +305,16 @@
 |---|---|---|
 | Claude Code | заголовок `x-claude-code-session-id` (`claude/docs/cc_llm-gateway-protocol.md:125`) | [проверить при реализации — тестом на живом агенте] |
 | Codex | `x-codex-turn-metadata.session_id` | да: оба — `sess.session_id()` (`core/src/hook_runtime.rs:167`, `core/src/session/turn_context.rs:1207`) |
-| Kimi Code | `prompt_cache_key` в теле | да по коду: `cacheKey = sessionContext.sessionId` (`agent/profile/profileService.ts:612`); совпадение с id хука — [проверить при реализации] |
+| Kimi Code | `prompt_cache_key` в теле | да: `cacheKey = sessionContext.sessionId` (`agent/profile/profileService.ts:612`); проверено вживую 2026-12-09 — `session_<uuid>` хука (i:01M9DAZ9EMEYQSH7Y4NB45P2W5) |
 
-Субагенты: у Claude id сессии общий с основным агентом. У Codex и Kimi — [проверить при реализации]. Если у
-субагента свой id, его находят через id родителя: у Codex — `parent_thread_id` в `x-codex-turn-metadata`.
+Субагенты: у Claude id сессии общий с основным агентом. Проверено вживую 2026-12-09 (Codex 0.174.0, Kimi Code 2.9.0,
+i:01M9DAZ9EMEYQSH7Y4NB45P2W5):
+- **Codex** — запросы субагента несут `session_id` родителя в `x-codex-turn-metadata` и `x-openai-subagent:
+  collab_spawn`. Шаги идут в сессию родителя с классом `subagent`. Хук субагента (в доверенном проекте) заводит
+  дочернюю сессию `<родитель>:<поток>`.
+- **Kimi** — тот же `prompt_cache_key`, `agent_role` ≠ `main`. Хук заводит дочернюю сессию `<sid>:agent-0`.
+
+Если у субагента свой id, его находят через id родителя: у Codex — `parent_thread_id` в `x-codex-turn-metadata`.
 
 Поправка 2026-12-09, итоговая рецензия: субагент Codex со своим id и регистрацией родителя пишет
 шаги под своим id, а в пачке передаёт `parent` — id родителя (раздел 8.3). Сервер заводит его
@@ -325,6 +331,19 @@
   кэшируется на 5 с.
 
 Регистрации старше 14 дней без запросов посредник удаляет.
+
+Поправка 0.0.36.x, живая проверка 2026-12-09 (Д3, i:01M9D982YMEZ79CHNKFH2BV8E2):
+- Codex в недоверенном проекте не читает проектный `.codex/` — хуков нет, и все шаги сессии идут «вне проекта».
+  `zam init --agent codex` предупреждает, если в `config.toml` Codex пользователя нет
+  `[projects."<корень git>"] trust_level = "trusted"` (или отмечено `untrusted`); `zam init --agent kimi` —
+  подсказывает доверие Kimi Code («Trust and continue» или `KIMI_CODE_TRUST_WORKSPACE=1`).
+- Модель без хуков звала `zam hook session-start` сама, с выдуманным id: на сервере плодились сессии, а
+  посредник находил регистрацию не той сессии. Теперь `zam hook … --agent codex` в команде модели (есть
+  `CODEX_TOOL_CALL_ID`) ничего не делает и подсказывает `zam recall`; без MCP вспоминание —
+  `zam recall session_start|recovery|prompt|post_tool|brief`. Команды `zam` из Codex пишут в сессию корня
+  `CODEX_SESSION_ID`.
+- Проект сессии без регистрации по `cwd` запроса — не делается в 0.0.36.x: `cwd` есть не у всех агентов, и
+  неверный проект хуже «вне проекта». Отложено в 0.0.37 (k:01M9DDZRNGEWMS4D0KT4TW8W2B).
 
 ---
 
@@ -447,7 +466,7 @@
 | Сессия | `x-claude-code-session-id` | `x-codex-turn-metadata.session_id` | `prompt_cache_key` |
 | Ход | `x-claude-code-prompt-id` | `x-codex-turn-metadata.turn_id` | `x-msh-client-metadata.user_input_id` при `step_reason=turn_start` |
 | Класс | `x-claude-code-request-class`: `main`, `subagent`, `auxiliary`, `compaction` и другие | `x-codex-turn-metadata.request_kind`: `turn`, `compaction`; субагент — `x-openai-subagent` | `x-msh-client-metadata`: `agent_role`; `step_reason`: `turn_start`, `tool_results`, `compact` |
-| Субагент | `x-claude-code-agent-id` | `x-openai-subagent` | `agent_role` ≠ основной [проверить при реализации] |
+| Субагент | `x-claude-code-agent-id` | `x-openai-subagent` (значение — вид запуска, `collab_spawn`) | `agent_role` ≠ основной (проверено 2026-12-09) |
 | Запрос сжатия | класс `compaction` (и ручная `/compact`) | последний элемент `input` — `compaction_trigger` | `step_reason=compact` |
 
 Заголовки класса у Claude Code включает `CLAUDE_CODE_GATEWAY_HINT_HEADERS=1` (раздел 4.1). Неизвестный класс
@@ -487,6 +506,16 @@
 
 Замер i:01M9B3AGQ1EDJ9XFSXQRKPFB6X, решение i:01M9B3B7BMEQHB2TWPZSPPYNYS.
 
+Поправка 0.0.36.x, живая проверка 2026-12-09 (Д1, i:01M9D9P8JEEN49YWSBQSGZ01NM):
+- Codex по входу ChatGPT получает поток SSE без `Content-Type`, и учёт Codex через посредник был пуст. Без
+  `Content-Type` или с другим типом вид тела определяется по началу (без сжатия — первые байты, сжатое — после
+  распаковки): пробелы и BOM пропускаются, `{` или `[` — JSON, комментарий `:` или поле `event:`, `data:`, `id:`,
+  `retry:` — SSE. Остальное (страница прокси, пустое тело) не разбирается.
+- Ответ 2xx, который не SSE и не JSON, — шаг `partial`: расход не разобран, нулевой расход шага неверен.
+- Запись в кэш Responses: `cache_write_tokens` с разбивкой `cache_write_tokens_details` — `ttl_30m_tokens` в
+  `cache_write_5m`, `ttl_12h_tokens` в `cache_write_1h`, остаток без разбивки — в `cache_write_5m`
+  (i:01M9DAZBSWETYT94V6Z93SW4ZD).
+
 ### 7.5 Дельта истории
 
 Запрос агента несёт всю историю, а записывать нужно только новое. Для каждой сессии и ветки посредник хранит в
@@ -504,6 +533,13 @@
 - Реплика перед вызовом — вводная (i:01M9882RKPE30VD3RP25YV5CQJ, ловушка 1).
 - Результаты вызовов приходят в следующем запросе и присоединяются к вызовам по id: `tool_use_id`, `call_id`,
   `tool_call_id`.
+
+Поправка 0.0.36.x, живая проверка 2026-12-09 (Д2, i:01M9DAB8N1EZQTZ20RPKQ2PZGE):
+- Codex после `resume` присылает элементы `reasoning` ранней истории с лишним ключом `"content": null` — хеш
+  префикса не совпадал, и шаг ошибочно получал `history_reset`. Каноническая форма элемента для хеша пропускает
+  ключи со значением `null`.
+- Клиент закрыл соединение сразу после завершающего события ответа (`response.completed`, `message_stop`,
+  `[DONE]`) — разбор полон, шаг не `partial`. Обрыв до завершающего события — `partial`, как прежде.
 
 ---
 
@@ -608,6 +644,11 @@ CLI (`crates/zam-cli/src/locate.rs:410`, `780`). Токен не передаё�
 агента, присланный хуком, дополняет снимок из шагов, но не заменяет его. Если задача 13 не войдёт в выпуск, снимок
 остаётся прежним (из журналов).
 
+Поправка 0.0.36.x, живая проверка 2026-12-09 (Д4, i:01M9DAY736EXBAKDNK8JR477FQ): список сессий
+`GET /sessions` давал `snapshot_at` только по снимку хука, и сессию только с шагами WebUI показывал без снимка.
+Теперь `snapshot_at` — поздний из снимка хука и начала последнего шага с содержимым (`sessions.last_step_at`),
+как `taken_at` у `GET /sessions/{id}/snapshot`.
+
 ---
 
 ## 9. Надзор: посредник работает всегда
@@ -697,6 +738,20 @@ i:01M9B19FVCE4H889F3H4K5DCAZ (поправка 2026-12-08, M9.1 T14).
   Kimi Code заметку не показывают — её показывает ближайший хук вне контрольной группы или команда в терминале
   (`noted` в `failed.handled.json`);
 - `zam proxy enable` и `zam init --proxy` снимают `failed.json` до записи настроек агентов.
+
+Поправка 0.0.36.x, живая проверка 2026-12-09 (Д7, i:01M9DDS3YJEAH8JBCSJX42R917):
+- Kimi Code 2.9.0 перечитывает `config.toml` при каждом его изменении, и полный побайтный возврат файла посреди
+  сессии ломал её: провайдер `zam-kimi` пропадал. Аварийный возврат Kimi не убирает провайдера, а переводит его
+  `base_url` на адрес подписки (`retargeted` в записи агента в `agents.json`). Работающая сессия идёт напрямую,
+  новая — тоже.
+- `zam proxy disable` делает полный побайтный возврат и снимает `auto_disabled`; `zam proxy enable` сначала
+  возвращает файл после такого перевода, затем включает заново.
+- Заметка об аварийном возврате адресуется: терминалу команды, сессии хука или никому (`shown_in` в
+  `failed.handled.json`). Показанной она считается, когда второй хук той же сессии подтвердил, что сессия жива.
+  Иначе её показывает ближайший хук другой сессии или команда в терминале. Строка состояния подсказывает
+  «снять отметку: zam proxy disable <агент>».
+- Быстрый отказ в сессии, где посредник упал (сессия A), не устраняется: сессия уже держит адрес посредника до
+  перечитывания настроек агентом. Kimi перечитывает их сам, Claude Code и Codex — при новой сессии.
 
 ### 9.5 Обновление `zam`
 

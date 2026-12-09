@@ -88,15 +88,27 @@ pub const KIMI_SESSION_ENV: &str = "KIMI_CODE_SESSION_ID";
 ///
 /// Переменные Codex (префикс `CODEX_`) здесь же — признак запуска `zam` агентом Codex
 /// (`zam-cli`, `launched_by_agent`), список один; Kimi Code — [`KIMI_SESSION_ENV`].
-pub const AGENT_ENV_VARS: [&str; 7] = [
+pub const AGENT_ENV_VARS: [&str; 9] = [
     "CLAUDECODE",
     "CLAUDE_CODE_SESSION_ID",
     "CLAUDE_CODE_CHILD_SESSION",
     "CODEX_SANDBOX",
     "CODEX_SANDBOX_NETWORK_DISABLED",
     "CODEX_THREAD_ID",
+    CODEX_SESSION_ENV,
+    CODEX_TOOL_CALL_ENV,
     KIMI_SESSION_ENV,
 ];
+
+/// Id корневой сессии Codex в окружении команд модели (Codex 0.174.0 `inject_session_env`; у
+/// корневого потока — тот же id, что `session_id` во входе его хуков, у субагента — id корня):
+/// сессия записи команд `zam` из Codex (поправка 0.0.36.x, `agent_session_from`).
+pub const CODEX_SESSION_ENV: &str = "CODEX_SESSION_ID";
+
+/// Id вызова инструмента в окружении команды модели Codex (Codex 0.174.0
+/// `set_tool_call_id_env_var`); хукам Codex её не ставит. Есть — `zam hook … --agent codex`
+/// запустила модель командой, а не Codex хуком (поправка 0.0.36.x).
+pub const CODEX_TOOL_CALL_ENV: &str = "CODEX_TOOL_CALL_ID";
 
 /// Заголовок ответа Markdown `POST /search` с числами усечения выдачи `budget=N; weak=M` (M6.6
 /// §9, замечание 11): сервер его ставит, `zam search` читает (в JSON те же числа — поле

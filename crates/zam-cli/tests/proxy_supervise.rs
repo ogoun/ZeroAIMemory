@@ -42,6 +42,7 @@ use common::upstream::{Scripted, sha256_hex, upstream};
 use serde_json::{Value, json};
 
 const CLAUDE: &str = include_str!("fixtures/proxy/agents/claude_settings.json");
+const KIMI: &str = include_str!("fixtures/proxy/agents/kimi_config.toml");
 /// Срок подъёма посредника с нуля (запуск надзирателя и `serve` отладочной сборки).
 const UP_WAIT: Duration = Duration::from_secs(30);
 /// Срок ответа после перезапуска и подъёма хуком (П6, §9.3).
@@ -692,14 +693,67 @@ fn command_failed_json_disables_agents() {
         "{v}"
     );
     assert!(msg.contains("zam proxy enable"), "{v}");
-    assert_eq!(noted(), true);
-    // второй — нет
+    // заметка в выводе хука сессии — показанной её отметит следующий хук той же сессии
+    // (поправка 0.0.36.x, Д7 живой проверки)
+    assert_eq!(noted(), false);
+    // второй хук той же сессии — без повтора, сессия жива: заметка показана
     let o = s
         .hook("prompt", "UserPromptSubmit", &[common::PROXY_RUN_ON])
         .output()
         .unwrap();
     assert!(o.status.success(), "{}", err(&o));
     assert!(!out(&o).contains("zam proxy enable"), "{}", out(&o));
+    assert_eq!(noted(), true);
+}
+
+/// Д7 живой проверки 2026-12-09 (поправка 0.0.36.x): хук сессии A сделал аварийный возврат и
+/// отдал заметку, а сессия упала (следующего хука A нет) — заметку показывает хук сессии B, и
+/// показанной она становится только со вторым хуком B.
+#[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release: нет тестовых подмен — настоящий надзиратель, HKCU или ZAM_TEST_* (см. шапку файла)"
+)]
+fn hook_failed_note_survives_dead_session() {
+    let s = Sandbox::new("failed-dead");
+    let _g = s.guard(None);
+    enabled_claude(&s);
+    put_failed(&s, "порт 127.0.0.1:1 занят другой программой");
+    let hook = |session: &str| {
+        let o = s
+            .cmd()
+            .env(common::PROXY_RUN_ON.0, common::PROXY_RUN_ON.1)
+            .args(["hook", "session-start", "--agent", "claude"])
+            .write_stdin(s.ev("SessionStart", session))
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{}", err(&o));
+        out(&o)
+    };
+    let handled = || -> Value {
+        let t = std::fs::read_to_string(s.path("failed.handled.json")).unwrap();
+        serde_json::from_str(&t).unwrap()
+    };
+    let note = "Посредник памяти не запустился (порт 127.0.0.1:1 занят другой программой)";
+    assert!(hook("sess-dead-a").contains(note));
+    assert!(!s.path("failed.json").exists(), "возврат сделан");
+    let h = handled();
+    assert_eq!(
+        (h["noted"].clone(), h["shown_in"].clone()),
+        (json!(false), json!("sess-dead-a"))
+    );
+    // сессия A упала — заметку берёт сессия B
+    assert!(hook("sess-dead-b").contains(note));
+    assert_eq!(handled()["shown_in"], "sess-dead-b");
+    assert!(
+        !hook("sess-dead-b").contains(note),
+        "повтора в той же сессии нет"
+    );
+    assert_eq!(handled()["noted"], true);
+    assert!(
+        !hook("sess-dead-c").contains(note),
+        "показанная — больше никому"
+    );
 }
 
 /// §9.3: надзирателя нет — `zam hook session-start` поднимает его отсоединённо; посредник
@@ -1129,6 +1183,141 @@ fn enabled_claude(s: &Sandbox) -> String {
         .unwrap();
     assert!(o.status.success(), "{}", err(&o));
     before
+}
+
+/// Д7 живой проверки 2026-12-09 (поправка 0.0.36.x): Kimi Code перечитывает config.toml при
+/// изменении — аварийный возврат не убирает провайдера посредника, а направляет его прямо к API
+/// (адрес подписки): алиасы `zam/…` и `default_model` на месте, открытые сессии продолжают работу.
+/// Повторное включение сначала возвращает файл и даёт тот же текст, что первое; явное выключение —
+/// файл побайтно как до включения, отметка аварийного возврата снята.
+#[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release: нет тестовых подмен — настоящий надзиратель, HKCU или ZAM_TEST_* (см. шапку файла)"
+)]
+fn failed_json_retargets_kimi() {
+    let s = Sandbox::new("failed-kimi");
+    let _g = s.guard(None);
+    let cfg = s.home.join(".kimi-code").join("config.toml");
+    std::fs::create_dir_all(cfg.parent().unwrap()).unwrap();
+    let before = KIMI.replace("\r\n", "\n");
+    std::fs::write(&cfg, &before).unwrap();
+    let read = || std::fs::read_to_string(&cfg).unwrap();
+    let zam = |args: &[&str], run: bool| {
+        let mut c = s.cmd();
+        if run {
+            c.env(common::PROXY_RUN_ON.0, common::PROXY_RUN_ON.1);
+        }
+        let o = c.args(args).output().unwrap();
+        (o.status.success(), out(&o), err(&o))
+    };
+    let kimi = || -> Value {
+        let t = std::fs::read_to_string(s.path("agents.json")).unwrap();
+        serde_json::from_str::<Value>(&t).unwrap()["agents"]["kimi-code"].clone()
+    };
+    let (okay, _, e) = zam(&["proxy", "enable", "kimi"], false);
+    assert!(okay, "{e}");
+    let enabled = read();
+    let reason = "порт 127.0.0.1:1 занят другой программой";
+    let fall = || {
+        put_failed(&s, reason);
+        // любая команда человека делает возврат: `proxy mode` с одним агентом отказывает до сети
+        let (_, _, e) = zam(&["proxy", "mode", "claude"], true);
+        assert!(e.contains("Посредник памяти не запустился"), "{e}");
+        assert!(!s.path("failed.json").exists(), "{e}");
+    };
+    fall();
+    let doc: toml::Table = toml::from_str(&read()).unwrap();
+    assert_eq!(
+        doc["providers"]["zam-kimi"]["base_url"],
+        doc["providers"]["managed:kimi-code"]["base_url"]
+    );
+    assert_eq!(doc["default_model"].as_str(), Some("zam/kimi-for-coding"));
+    assert_eq!(
+        doc["models"]["zam/kimi-for-coding"]["provider"].as_str(),
+        Some("zam-kimi")
+    );
+    assert!(!read().contains("127.0.0.1"));
+    let k = kimi();
+    assert_eq!(
+        (
+            k["enabled"].clone(),
+            k["retargeted"].clone(),
+            k["auto_disabled"].clone()
+        ),
+        (json!(false), json!(true), json!(reason)),
+        "{k}"
+    );
+    // повторное включение — с возвратом файла: текст тот же, что после первого включения
+    let (okay, o, e) = zam(&["proxy", "enable", "kimi"], false);
+    assert!(okay, "{e}");
+    assert_eq!(read(), enabled, "{o}");
+    assert_eq!(kimi()["retargeted"], Value::Null);
+    // снова возврат — затем явное выключение: побайтно как до включения, отметки нет
+    fall();
+    let (okay, o, e) = zam(&["proxy", "disable", "kimi"], false);
+    assert!(okay, "{e}");
+    assert_eq!(read(), before, "{o}");
+    let k = kimi();
+    assert_eq!(
+        (
+            k["enabled"].clone(),
+            k["retargeted"].clone(),
+            k["auto_disabled"].clone()
+        ),
+        (json!(false), Value::Null, Value::Null),
+        "{k}"
+    );
+    let (okay, o, _) = zam(&["proxy", "disable", "kimi"], false);
+    assert!(okay && o.contains("не включён"), "{o}");
+}
+
+/// Поправка 0.0.36.x (Д7 живой проверки): `zam proxy disable` агента, уже выключенного аварийным
+/// возвратом, снимает отметку — `zam proxy status` больше не показывает старую причину.
+#[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release: нет тестовых подмен — настоящий надзиратель, HKCU или ZAM_TEST_* (см. шапку файла)"
+)]
+fn disable_clears_auto_disabled() {
+    let s = Sandbox::new("disable-auto");
+    let _g = s.guard(None);
+    enabled_claude(&s);
+    put_failed(&s, "посредник завершился с кодом 1");
+    let o = s
+        .cmd()
+        .env(common::PROXY_RUN_ON.0, common::PROXY_RUN_ON.1)
+        .args(["proxy", "mode", "claude"])
+        .output()
+        .unwrap();
+    assert!(
+        err(&o).contains("Посредник памяти не запустился"),
+        "{}",
+        err(&o)
+    );
+    let agents = || -> Value {
+        let t = std::fs::read_to_string(s.path("agents.json")).unwrap();
+        serde_json::from_str(&t).unwrap()
+    };
+    assert_eq!(
+        agents()["agents"]["claude-code"]["auto_disabled"],
+        "посредник завершился с кодом 1"
+    );
+    let o = s
+        .cmd()
+        .args(["proxy", "disable", "claude"])
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", err(&o));
+    assert!(
+        out(&o).contains("отметка аварийного возврата снята"),
+        "{}",
+        out(&o)
+    );
+    assert_eq!(
+        agents()["agents"]["claude-code"]["auto_disabled"],
+        Value::Null
+    );
 }
 
 /// `failed.json` песочницы с причиной `reason`.

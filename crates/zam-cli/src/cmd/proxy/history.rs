@@ -20,7 +20,10 @@
 //!   всегда запрос человека.
 //! - **Канонический JSON** — ключи объектов по порядку, без `cache_control`
 //!   **[решение исполнителя M9.1]**: Claude Code переносит метки кэша на последние сообщения в
-//!   каждом запросе, и с ними префикс расходился бы на каждом шаге.
+//!   каждом запросе, и с ними префикс расходился бы на каждом шаге. Ключ со значением `null` —
+//!   как отсутствующий (поправка 0.0.36.x, i:01M9DAB8N1EZQTZ20RPKQ2PZGE): Codex после
+//!   `codex exec resume` восстанавливает элемент `reasoning` из журнала с лишним
+//!   `"content": null`, и без этого каждый ход давал ложный `reset`.
 //! - [`delta`] — новое после сохранённого числа элементов ветки; префикс — первые 16 hex-символов
 //!   blake3 канонических элементов (каждый — длина и байты). Префикс не совпал (сжатие клиентом,
 //!   `/rewind`, `/resume` на другой машине, очистка старых результатов Claude Code) — `reset`,
@@ -100,12 +103,15 @@ fn put_json<T: serde::Serialize + ?Sized>(v: &T, out: &mut Vec<u8>) {
     let _ = serde_json::to_writer(&mut *out, v);
 }
 
-/// Канонический JSON `v` в `out` (модуль): ключи по порядку, без `cache_control`.
+/// Канонический JSON `v` в `out` (модуль): ключи по порядку, без `cache_control` и без ключей
+/// со значением `null`.
 fn put_canon(v: &Value, out: &mut Vec<u8>) {
     match v {
         Value::Object(m) => {
-            let mut entries: Vec<(&String, &Value)> =
-                m.iter().filter(|(k, _)| *k != "cache_control").collect();
+            let mut entries: Vec<(&String, &Value)> = m
+                .iter()
+                .filter(|(k, v)| *k != "cache_control" && !v.is_null())
+                .collect();
             entries.sort_unstable_by(|a, b| a.0.cmp(b.0));
             out.push(b'{');
             for (i, (k, v)) in entries.into_iter().enumerate() {
@@ -437,6 +443,37 @@ mod tests {
         let again = delta(Some(&d2.next), &second);
         assert!(again.new.is_empty() && !again.reset);
         assert_eq!(again.next, d2.next);
+    }
+
+    /// Д2 живой проверки 2026-12-09 (i:01M9DAB8N1EZQTZ20RPKQ2PZGE): после `codex exec resume`
+    /// элемент `reasoning` приходит с лишним `"content": null` — та же каноническая форма, ход
+    /// дописывается без `reset`. `null` внутри массива остаётся: он задаёт позицию.
+    #[test]
+    fn codex_resume_null_content_no_reset() {
+        let reasoning = json!({"type": "reasoning", "id": "rs_fx_1", "summary": [],
+                               "encrypted_content": "gAAAA-fx"});
+        let mut first = codex_body(&["a"]);
+        first["input"]
+            .as_array_mut()
+            .unwrap()
+            .push(reasoning.clone());
+        let st = delta(None, &history_items(Agent::Codex, &first)).next;
+        let mut resumed = codex_body(&["a"]);
+        let mut restored = reasoning;
+        restored["content"] = Value::Null;
+        resumed["input"].as_array_mut().unwrap().push(restored);
+        resumed["input"].as_array_mut().unwrap().extend(
+            codex_body(&["b"])["input"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .cloned(),
+        );
+        let d = delta(Some(&st), &history_items(Agent::Codex, &resumed));
+        assert!(!d.reset);
+        assert_eq!(d.new, vec![Item::User("b".to_string())]);
+        assert_eq!(canon(&json!({"a": null, "b": 1})), canon(&json!({"b": 1})));
+        assert_ne!(canon(&json!([null, 1])), canon(&json!([1])));
     }
 
     /// §7.5: первый элемент изменён (сжатие клиентом, `/rewind`) — `reset`, новое — последний

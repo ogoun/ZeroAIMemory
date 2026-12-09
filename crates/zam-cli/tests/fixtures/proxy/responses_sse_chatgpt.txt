@@ -1,0 +1,24 @@
+event: response.created
+data: {"type":"response.created","sequence_number":0,"response":{"id":"resp_fx_3","object":"response","created_at":1765270000,"status":"in_progress","model":"gpt-fixture","output":[],"usage":null}}
+
+event: response.in_progress
+data: {"type":"response.in_progress","sequence_number":1,"response":{"id":"resp_fx_3","object":"response","created_at":1765270000,"status":"in_progress","model":"gpt-fixture","output":[],"usage":null}}
+
+event: response.output_item.added
+data: {"type":"response.output_item.added","sequence_number":2,"output_index":0,"item":{"id":"rs_fx_3","type":"reasoning","summary":[],"encrypted_content":"gAAAA-fixture"}}
+
+event: response.output_item.done
+data: {"type":"response.output_item.done","sequence_number":3,"output_index":0,"item":{"id":"rs_fx_3","type":"reasoning","summary":[],"encrypted_content":"gAAAA-fixture"}}
+
+event: response.output_item.added
+data: {"type":"response.output_item.added","sequence_number":4,"output_index":1,"item":{"id":"fc_fx_3","type":"function_call","status":"in_progress","arguments":"","call_id":"call_fx_31","name":"shell_command"}}
+
+event: response.function_call_arguments.delta
+data: {"type":"response.function_call_arguments.delta","sequence_number":5,"item_id":"fc_fx_3","output_index":1,"delta":"{\"command\":\"python -m pytest -q\",\"workdir\":\"C:\\\\work\\\\ledger\"}"}
+
+event: response.output_item.done
+data: {"type":"response.output_item.done","sequence_number":6,"output_index":1,"item":{"id":"fc_fx_3","type":"function_call","status":"completed","arguments":"{\"command\":\"python -m pytest -q\",\"workdir\":\"C:\\\\work\\\\ledger\"}","call_id":"call_fx_31","name":"shell_command"}}
+
+event: response.completed
+data: {"type":"response.completed","sequence_number":7,"response":{"id":"resp_fx_3","object":"response","created_at":1765270000,"status":"completed","model":"gpt-fixture","output":[],"usage":{"input_tokens":41250,"input_tokens_details":{"cached_tokens":39936,"cache_write_tokens":1200,"cache_write_tokens_details":{"ttl_30m_tokens":1000,"ttl_12h_tokens":200}},"output_tokens":410,"output_tokens_details":{"reasoning_tokens":256},"total_tokens":41660}}}
+

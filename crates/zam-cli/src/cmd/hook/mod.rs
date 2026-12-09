@@ -1204,8 +1204,27 @@ fn test_panic_after_emit() {
     output::on_emitted(move || env.log("после паники"));
 }
 
+/// Хук агента `agent` запущен не агентом, а моделью командой оболочки (поправка 0.0.36.x): у Codex
+/// — есть непустая [`zam_core::CODEX_TOOL_CALL_ENV`] (её Codex ставит командам модели, хукам —
+/// нет: их окружение — снимок сессии без неё, `shell_snapshot.rs`). У прочих агентов признака
+/// нет — `false`.
+fn model_command(agent: Agent) -> bool {
+    agent == Agent::Codex
+        && std::env::var_os(zam_core::CODEX_TOOL_CALL_ENV).is_some_and(|v| !v.is_empty())
+}
+
 /// Хук целиком: вывод и окружение (для счётчика вызовов после вывода; входа нет — `None`).
 fn handle(kind: Kind, agent: Agent, started: Instant, raw: &input::Raw) -> (Output, Option<Env>) {
+    if model_command(agent) {
+        // Д3 живой проверки 2026-12-09 (i:01M9D982YMEZ79CHNKFH2BV8E2): агент без хуков сам звал
+        // `zam hook session-start` с выдуманным id — на сервере плодились сессии. Хук не работает,
+        // а модели — подсказка (stderr команды она видит)
+        eprintln!(
+            "zam hook запускает сам агент как хук, а не модель командой: вызов пропущен. Память — \
+             через MCP memory_* или команды zam (zam recall session_start, zam search)."
+        );
+        return (Output::Empty, None);
+    }
     let Some(inp) = Input::parse(raw).map(|i| i.for_agent(agent)) else {
         return (Output::Empty, None);
     };
@@ -1241,7 +1260,7 @@ fn handle(kind: Kind, agent: Agent, started: Instant, raw: &input::Raw) -> (Outp
         });
     let can_note = !(outside && kind == Kind::SessionStart) && !quiet;
     let proxy_note = if proxy_hook {
-        proxy::ensure(&home, can_note)
+        proxy::ensure(&home, can_note, inp.session_id.as_deref())
     } else {
         None
     };
@@ -1358,7 +1377,8 @@ pub(crate) fn session_var(v: Option<String>) -> Option<String> {
 /// сессии), иначе при запуске агентом — `KIMI_CODE_SESSION_ID` (M8.3: id сессии самого агента
 /// Kimi Code, точнее общего для агентов проекта `session.json`; без неё запись `zam log` из
 /// `Bash` Kimi шла без сессии, `memory_writes` сессии хуков не рос и `checkpoint` напоминал
-/// зря), затем `current` (свежий `session.json` сессии хуков, ≤ 12 ч) и запасной
+/// зря), `CODEX_SESSION_ID` (поправка 0.0.36.x: id корневой сессии Codex — тот же, что у его
+/// хуков; без доверия проекту хуков нет, и сессию команды знают только по нему), затем `current` (свежий `session.json` сессии хуков, ≤ 12 ч) и запасной
 /// `CLAUDE_CODE_SESSION_ID` (⚠️ переменная из журнала изменений Claude Code 2.1.132, в
 /// справочнике не описана; fix round 2); человек — без сессии.
 pub fn agent_session_from(
@@ -1378,6 +1398,7 @@ pub fn agent_session_from(
         return None;
     }
     session_var(get(zam_core::KIMI_SESSION_ENV))
+        .or_else(|| session_var(get(zam_core::CODEX_SESSION_ENV)))
         .or_else(current)
         .or_else(|| session_var(get("CLAUDE_CODE_SESSION_ID")))
 }
@@ -1631,6 +1652,18 @@ mod tests {
         // рабочая область Kimi без id сессии — не признак
         let ws: &[(&str, &str)] = &[("KIMI_CODE_WORKSPACE_ID", "wd_x")];
         assert_eq!(agent_session_from(env(ws), &names(ws), cur), None);
+        // поправка 0.0.36.x: команда модели Codex — сессия корня `CODEX_SESSION_ID` раньше
+        // `session.json` хуков
+        let cx: &[(&str, &str)] = &[
+            ("CODEX_THREAD_ID", "019e-th"),
+            ("CODEX_SESSION_ID", "019e-root"),
+            ("CODEX_TOOL_CALL_ID", "call_1"),
+        ];
+        assert!(launched_by_agent(&env(cx), &names(cx)));
+        assert_eq!(
+            agent_session_from(env(cx), &names(cx), cur).as_deref(),
+            Some("019e-root")
+        );
         // явный ZAM_SESSION сильнее и у Kimi
         let p: &[(&str, &str)] = &[("KIMI_CODE_SESSION_ID", "session_k1"), ("ZAM_SESSION", "z")];
         assert_eq!(

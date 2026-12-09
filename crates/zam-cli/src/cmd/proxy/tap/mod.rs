@@ -6,14 +6,18 @@
 //!   Responses ([`responses`]), Kimi Code — Chat Completions ([`chat`]).
 //! - **Тело:** `text/event-stream` без сжатия разбирается потоком ([`sse`]); JSON (`Content-Type`
 //!   с `json`) и сжатый ответ копятся до конца и распаковываются [`super::decode`] с пределом
-//!   `max_copy`; ответ другого типа (страница прокси, пустое тело) не разбирается.
+//!   `max_copy`. Без `Content-Type` или с другим типом вид тела определяется по его началу
+//!   ([`sniff`]): Codex по входу ChatGPT шлёт поток SSE без `Content-Type` (поправка 0.0.36.x,
+//!   i:01M9D9P8JEEN49YWSBQSGZ01NM). Не SSE и не JSON (страница прокси, пустое тело) — не
+//!   разбирается.
 //! - **`partial`** — разбор не завершён:
 //!   - данные события или тело — не JSON;
 //!   - сжатие не поддерживается (`br`) или сжатая копия повреждена;
 //!   - копия больше `max_copy`;
 //!   - тело оборвалось, поток кончился посреди события или без завершающего события протокола
-//!     (в том числе после события ошибки);
-//!   - ответ — от посредника, а не от API (сбой до ответа).
+//!     (в том числе после события ошибки). Обрыв после завершающего события — не `partial`;
+//!   - ответ — от посредника, а не от API (сбой до ответа);
+//!   - ответ 2xx — не SSE и не JSON: расход не разобран, нулевой расход шага не верен.
 //!
 //!   После ошибки разбора куски пропускаются; разобранное до неё остаётся в итоге.
 //! - **Квота** — [`quota`], по заголовкам ответа. Рассуждения модели (`thinking`, `reasoning`,
@@ -163,18 +167,63 @@ impl Proto {
     }
 }
 
+/// Вид тела ответа.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Form {
+    Sse,
+    Json,
+    /// Не протокол модели: страница прокси, текст, пустое тело.
+    Other,
+}
+
+/// Сколько байт начала тела без сжатия ждать вида [`sniff`]; дальше — [`Form::Other`].
+const SNIFF_MAX: usize = 4096;
+
+/// Вид тела по началу `head` (тип не дан заголовком). Пробелы и BOM UTF-8 в начале
+/// пропускаются; `{` или `[` — JSON; комментарий `:` или поле SSE (`event:`, `data:`, `id:`,
+/// `retry:`) — SSE; иначе — не протокол. Байт мало для решения — `None`, если тело не кончилось
+/// (`end`).
+fn sniff(head: &[u8], end: bool) -> Option<Form> {
+    const BOM: &[u8] = b"\xEF\xBB\xBF";
+    const FIELDS: [&[u8]; 4] = [b"event:", b"data:", b"id:", b"retry:"];
+    let undecided = || (end || head.len() >= SNIFF_MAX).then_some(Form::Other);
+    if head.len() < BOM.len() && BOM.starts_with(head) && !head.is_empty() {
+        return undecided();
+    }
+    let body = head.strip_prefix(BOM).unwrap_or(head);
+    let Some(at) = body.iter().position(|b| !b.is_ascii_whitespace()) else {
+        return undecided();
+    };
+    let rest = &body[at..];
+    match rest[0] {
+        b'{' | b'[' => return Some(Form::Json),
+        b':' => return Some(Form::Sse),
+        _ => {}
+    }
+    if FIELDS.iter().any(|f| rest.starts_with(f)) {
+        return Some(Form::Sse);
+    }
+    if FIELDS.iter().any(|f| f.starts_with(rest)) {
+        return undecided();
+    }
+    Some(Form::Other)
+}
+
 /// Тело ответа в разборе.
 #[derive(Debug)]
 enum Body {
     /// Заголовков ещё не было.
     Wait,
+    /// Тип не дан заголовком, сжатия нет: начало тела копится до решения [`sniff`].
+    Sniff(Vec<u8>),
     /// SSE без сжатия — разбор потоком.
     Stream(SseParser),
-    /// Копия копится до конца: JSON или сжатый ответ (`sse` — после распаковки это поток SSE).
+    /// Копия копится до конца: JSON или сжатый ответ. `form` — вид после распаковки; `None` —
+    /// тип не дан заголовком, вид — [`sniff`] распакованного.
     Buffer {
         bytes: Vec<u8>,
         encoding: Option<String>,
-        sse: bool,
+        form: Option<Form>,
     },
     /// Разбирать нечего или разбор прерван.
     Skip,
@@ -250,13 +299,47 @@ impl ProtoTap {
         }
     }
 
+    /// Тело не протокол модели: не разбирается; у ответа 2xx — `partial` (расход не разобран).
+    fn foreign(&mut self) {
+        if (200..300).contains(&self.status) {
+            self.partial = true;
+        }
+        self.body = Body::Skip;
+    }
+
+    /// Начало тела без типа — в [`sniff`]: вид определён — разбор по нему с накопленных байт.
+    fn sniffed(&mut self, head: Vec<u8>, end: bool) {
+        match sniff(&head, end) {
+            None => self.body = Body::Sniff(head),
+            Some(Form::Other) => self.foreign(),
+            Some(Form::Json) => {
+                self.body = Body::Buffer {
+                    bytes: head,
+                    encoding: None,
+                    form: Some(Form::Json),
+                };
+            }
+            Some(Form::Sse) => {
+                let mut p = SseParser::new();
+                let events = p.push(&head);
+                self.body = Body::Stream(p);
+                self.events(events);
+            }
+        }
+    }
+
     /// Накопленная копия `bytes` после конца тела: распаковка и разбор.
-    fn parse_buffer(&mut self, bytes: &[u8], encoding: Option<&str>, sse: bool) {
+    fn parse_buffer(&mut self, bytes: &[u8], encoding: Option<&str>, form: Option<Form>) {
         let Ok(plain) = decode::decode(encoding, bytes, self.max_copy) else {
             self.partial = true;
             return;
         };
-        if sse {
+        let form = form.or_else(|| sniff(&plain, true)).unwrap_or(Form::Other);
+        if form == Form::Other {
+            self.foreign();
+            return;
+        }
+        if form == Form::Sse {
             let mut p = SseParser::new();
             let events = p.push(&plain);
             self.events(events);
@@ -290,27 +373,32 @@ impl Tap for ProtoTap {
         let ctype = header(headers, "content-type")
             .unwrap_or("")
             .to_ascii_lowercase();
-        let sse = ctype.starts_with("text/event-stream");
-        let json = !sse && ctype.contains("json");
+        let form = if ctype.starts_with("text/event-stream") {
+            Some(Form::Sse)
+        } else if ctype.contains("json") {
+            Some(Form::Json)
+        } else {
+            None
+        };
         let encoding = header(headers, "content-encoding")
             .filter(|e| !e.is_empty() && !e.eq_ignore_ascii_case("identity"));
-        self.body = match encoding {
-            _ if !sse && !json => Body::Skip,
-            Some(e) if !decode::supported(Some(e)) => {
+        self.body = match (encoding, form) {
+            (Some(e), _) if !decode::supported(Some(e)) => {
                 self.partial = true;
                 Body::Skip
             }
-            Some(e) => Body::Buffer {
+            (Some(e), form) => Body::Buffer {
                 bytes: Vec::new(),
                 encoding: Some(e.to_string()),
-                sse,
+                form,
             },
-            None if sse => Body::Stream(SseParser::new()),
-            None => Body::Buffer {
+            (None, Some(Form::Sse)) => Body::Stream(SseParser::new()),
+            (None, Some(form)) => Body::Buffer {
                 bytes: Vec::new(),
                 encoding: None,
-                sse: false,
+                form: Some(form),
             },
+            (None, None) => Body::Sniff(Vec::new()),
         };
     }
 
@@ -329,6 +417,12 @@ impl Tap for ProtoTap {
                 bytes.extend_from_slice(b);
                 return;
             }
+            Body::Sniff(head) => {
+                let mut head = std::mem::take(head);
+                head.extend_from_slice(b);
+                self.sniffed(head, false);
+                return;
+            }
             Body::Wait | Body::Skip => return,
         };
         self.events(events);
@@ -339,14 +433,27 @@ impl Tap for ProtoTap {
             return;
         }
         self.ended = true;
-        if !complete {
+        // поток дошёл до завершающего события — разбор полон: обрыв после него (Codex закрывает
+        // соединение сразу после `response.completed`, хвост сверху не дочитан) — не `partial`
+        // (поправка 0.0.36.x, i:01M9DAB8N1EZQTZ20RPKQ2PZGE)
+        let finished = matches!(self.body, Body::Stream(_)) && self.proto.done();
+        if !complete && !finished {
             self.partial = true;
         }
-        match std::mem::replace(&mut self.body, Body::Skip) {
+        let body = std::mem::replace(&mut self.body, Body::Skip);
+        let body = match body {
+            // тело кончилось до решения вида: решить по всему телу
+            Body::Sniff(head) if complete => {
+                self.sniffed(head, true);
+                std::mem::replace(&mut self.body, Body::Skip)
+            }
+            body => body,
+        };
+        match body {
             Body::Wait => self.partial = true,
-            Body::Skip => {}
+            Body::Skip | Body::Sniff(_) => {}
             Body::Stream(p) => {
-                if p.pending() || !self.proto.done() {
+                if !finished && (p.pending() || !self.proto.done()) {
                     self.partial = true;
                 }
             }
@@ -355,8 +462,8 @@ impl Tap for ProtoTap {
             Body::Buffer {
                 bytes,
                 encoding,
-                sse,
-            } => self.parse_buffer(&bytes, encoding.as_deref(), sse),
+                form,
+            } => self.parse_buffer(&bytes, encoding.as_deref(), form),
         }
     }
 }
@@ -499,8 +606,8 @@ mod tests {
     }
 
     /// Копия больше `max_copy` — `partial`, дальнейшие куски не разбираются; ответ не JSON или
-    /// ответ посредника без заголовков — тоже `partial`; страница не SSE и не JSON — не
-    /// разбирается и не `partial`.
+    /// ответ посредника без заголовков — тоже `partial`; страница не SSE и не JSON не
+    /// разбирается.
     #[test]
     fn copy_limit_and_foreign_bodies() {
         let h = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {
@@ -530,8 +637,118 @@ mod tests {
         let r = tap.finish();
         assert!(r.partial);
         assert_eq!(r.status, 502);
+        // страница не SSE и не JSON: при ответе 2xx расход не разобран — `partial`; ошибка — нет
         let html = [("content-type", "text/html")];
-        let r = feed(Agent::Kimi, &html, b"<html>bad gateway</html>", 8, true);
-        assert!(!r.partial && r.text.is_none());
+        let r = feed(Agent::Kimi, &html, b"<html>proxy login</html>", 8, true);
+        assert!(r.partial && r.text.is_none());
+        let mut tap = ProtoTap::new(Agent::Kimi, COPY_MAX);
+        tap.head(502, &h(&html));
+        tap.chunk(b"<html>bad gateway</html>");
+        tap.end(true);
+        let r = tap.finish();
+        assert!(!r.partial && r.text.is_none() && r.status == 502);
+    }
+
+    /// Поправка 0.0.36.x (i:01M9D9P8JEEN49YWSBQSGZ01NM): вид тела без типа — по началу: пробелы и
+    /// BOM пропускаются, поле SSE, разрезанное границей куска, ждёт следующих байт.
+    #[test]
+    fn sniff_body_form() {
+        assert_eq!(sniff(b"event: response.created", false), Some(Form::Sse));
+        assert_eq!(sniff(b"\xEF\xBB\xBF\r\ndata: {}", false), Some(Form::Sse));
+        assert_eq!(sniff(b"\r\n\xEF\xBB\xBFdata: {}", false), Some(Form::Other));
+        assert_eq!(sniff(b": keep-alive", false), Some(Form::Sse));
+        assert_eq!(sniff(b"  {\"id\":1}", false), Some(Form::Json));
+        assert_eq!(sniff(b"[1]", false), Some(Form::Json));
+        assert_eq!(sniff(b"<html>", false), Some(Form::Other));
+        assert_eq!(sniff(b"denied", false), Some(Form::Other));
+        for short in [
+            &b""[..],
+            b"\xEF",
+            b"\xEF\xBB",
+            b"  ",
+            b"ev",
+            b"dat",
+            b"retr",
+        ] {
+            assert_eq!(sniff(short, false), None, "{short:?}");
+            assert_eq!(sniff(short, true), Some(Form::Other), "{short:?}");
+        }
+        assert_eq!(sniff(&[b' '; SNIFF_MAX], false), Some(Form::Other));
+    }
+
+    /// Д1 живой проверки 2026-12-09: Codex по входу ChatGPT получает поток SSE без
+    /// `Content-Type` — разбор тот же, что с типом, при любой нарезке кусков (поле SSE и BOM
+    /// режутся границей); запись в кэш — по срокам OpenAI (30 мин — короткий, 12 ч — долгий).
+    #[test]
+    fn responses_sse_without_content_type() {
+        const LIVE: &str =
+            include_str!("../../../../tests/fixtures/proxy/responses_sse_chatgpt.txt");
+        let want = Usage {
+            input_fresh: 41_250 - 39_936,
+            cache_read: 39_936,
+            cache_write_5m: 1000,
+            cache_write_1h: 200,
+            output: 410,
+            reasoning: 256,
+        };
+        let typed = feed(Agent::Codex, SSE, LIVE.as_bytes(), LIVE.len(), true);
+        assert!(!typed.partial);
+        assert_eq!(typed.usage, want);
+        let quota_only = [("x-codex-primary-used-percent", "12")];
+        for piece in [1, 3, 7, LIVE.len()] {
+            let r = feed(Agent::Codex, &quota_only, LIVE.as_bytes(), piece, true);
+            assert!(!r.partial, "{piece}");
+            assert_eq!(r.usage, want, "{piece}");
+            assert_eq!(r.calls, typed.calls, "{piece}");
+            assert_eq!(r.calls.len(), 1);
+            assert_eq!(r.calls[0].name, "shell_command");
+            assert_eq!(r.stop.as_deref(), Some("completed"));
+            assert!(r.quota.contains_key("x-codex-primary-used-percent"));
+        }
+        let bom = [b"\xEF\xBB\xBF".as_slice(), LIVE.as_bytes()].concat();
+        let r = feed(Agent::Codex, &[], &bom, 1, true);
+        assert!(!r.partial && r.usage == want);
+        // оборванный поток без типа — `partial`, разобранное до обрыва остаётся
+        let cut = &LIVE.as_bytes()[..LIVE.find("event: response.completed").unwrap()];
+        let r = feed(Agent::Codex, &[], cut, 5, false);
+        assert!(r.partial && r.calls.len() == 1 && r.usage == Usage::default());
+    }
+
+    /// Д2 живой проверки (i:01M9DAB8N1EZQTZ20RPKQ2PZGE): клиент закрыл соединение сразу после
+    /// завершающего события — передача кончилась `end(false)`, но разбор полон: не `partial`.
+    /// Обрыв до завершающего события и оборванная копия JSON — `partial`, как прежде.
+    #[test]
+    fn closed_after_final_event_not_partial() {
+        const LIVE: &str =
+            include_str!("../../../../tests/fixtures/proxy/responses_sse_chatgpt.txt");
+        let r = feed(Agent::Codex, SSE, LIVE.as_bytes(), 11, false);
+        assert!(!r.partial);
+        assert_eq!(r.usage.output, 410);
+        // хвост после завершающего события оборван посреди строки — тоже не `partial`
+        let tail = [LIVE.as_bytes(), b"event: keepalive\ndata: {"].concat();
+        let r = feed(Agent::Codex, SSE, &tail, 11, false);
+        assert!(!r.partial && r.usage.output == 410);
+        let cut = &LIVE.as_bytes()[..LIVE.len() - 40];
+        assert!(feed(Agent::Codex, SSE, cut, 11, false).partial);
+        let json = [("content-type", "application/json")];
+        assert!(feed(Agent::Claude, &json, JSON.as_bytes(), 11, false).partial);
+    }
+
+    /// Сжатый ответ без типа: вид — по распакованному телу (JSON Anthropic в gzip).
+    #[test]
+    fn compressed_without_content_type() {
+        let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        e.write_all(JSON.as_bytes()).unwrap();
+        let gz = e.finish().unwrap();
+        let r = feed(Agent::Claude, &[("content-encoding", "gzip")], &gz, 7, true);
+        assert!(!r.partial);
+        assert_eq!(r.text.as_deref(), Some("Читаю."));
+        assert_eq!(r.usage.cache_read, 2000);
+        // сжатая страница без типа — не протокол: у ответа 2xx — `partial`
+        let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        e.write_all(b"<html>proxy</html>").unwrap();
+        let gz = e.finish().unwrap();
+        let r = feed(Agent::Claude, &[("content-encoding", "gzip")], &gz, 7, true);
+        assert!(r.partial && r.text.is_none());
     }
 }

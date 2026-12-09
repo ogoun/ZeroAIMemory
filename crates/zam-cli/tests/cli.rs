@@ -455,3 +455,50 @@ fn log_prints_entry_warnings() {
         String::from_utf8_lossy(&o.stdout)
     );
 }
+
+/// Поправка 0.0.36.x (Д3 живой проверки): `zam recall <событие>` — `POST /api/v1/recall` с
+/// событием и полями, текст пакета в stdout; `post_tool` без `--error` — отказ до запроса (код 6).
+#[test]
+fn recall_posts_event_and_prints_text() {
+    let (url, seen) = common::stub_body(Arc::new(|_: &str, p: &str, _: usize, _: &Value| {
+        let body = if p.ends_with("/recall") {
+            json!({"text": "### Задачи\nZeroAIMemory: [open] пример — k:01J0", "hints": []})
+        } else {
+            json!({})
+        };
+        (200, body.to_string(), Duration::ZERO)
+    }));
+    let d = common::sandbox("cli", "recall");
+    let o = zam(
+        &url,
+        &d,
+        &["recall", "brief", "--task", "почини парсер"],
+        b"",
+    );
+    assert!(o.status.success(), "{}", err(&o));
+    assert_eq!(
+        String::from_utf8_lossy(&o.stdout),
+        "### Задачи\nZeroAIMemory: [open] пример — k:01J0\n"
+    );
+    let posted: Vec<Value> = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(m, p, _)| m == "POST" && p.ends_with("/recall"))
+        .map(|(_, _, b)| b.clone())
+        .collect();
+    assert_eq!(
+        posted,
+        vec![json!({"event": "brief", "task": "почини парсер"})]
+    );
+    let o = zam(&url, &d, &["recall", "post_tool"], b"");
+    assert_eq!(o.status.code(), Some(6), "{}", err(&o));
+    assert!(err(&o).contains("--error"), "{}", err(&o));
+    let n = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, p, _)| p.ends_with("/recall"))
+        .count();
+    assert_eq!(n, 1, "отказ — без запроса");
+}

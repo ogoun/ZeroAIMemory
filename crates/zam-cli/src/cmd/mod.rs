@@ -20,6 +20,7 @@ pub mod note_export;
 pub mod proxy;
 pub mod question;
 pub mod read;
+pub mod recall;
 pub mod refs;
 pub mod release;
 pub mod report;

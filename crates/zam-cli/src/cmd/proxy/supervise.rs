@@ -174,6 +174,22 @@ pub struct Failed {
     /// человеку; `false` — возврат сделала команда без терминала, заметку покажет ближайший хук.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub noted: Option<bool>,
+    /// Только `failed.handled.json` (поправка 0.0.36.x, Д7 живой проверки): сессия, в вывод хука
+    /// которой ушла заметка. Показанной (`noted: true`) её отмечает следующий хук той же сессии —
+    /// сессия жива, вывод дошёл; сессия упала — заметку снова берёт хук другой сессии.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shown_in: Option<String>,
+}
+
+/// Кому идёт заметка о возврате ([`handle_failed`], [`take_note`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoteTo<'a> {
+    /// Никому (команда без терминала): заметка остаётся отложенной.
+    Nobody,
+    /// Терминал человека: показана сразу.
+    Terminal,
+    /// Вывод хука сессии `id`: показанной её отметит следующий хук той же сессии.
+    Session(&'a str),
 }
 
 /// Итог аварийного возврата ([`handle_failed`]).
@@ -578,6 +594,7 @@ impl Supervisor {
                 reason: clean_reason(reason),
                 at: now_rfc3339(),
                 noted: None,
+                shown_in: None,
             };
             if let Err(e) = write_state(&self.paths.failed(), &f) {
                 log(&self.paths, &format!("failed.json не записан: {e}"));
@@ -951,6 +968,7 @@ fn read_state(path: &Path) -> Option<Failed> {
             reason: String::new(),
             at: String::new(),
             noted: None,
+            shown_in: None,
         }),
     )
 }
@@ -977,7 +995,7 @@ pub fn read_failed(paths: &ProxyPaths) -> Option<Failed> {
 /// — `None`. `agents.lock` не взят за `wait` (хук — [`HOOK_LOCK_WAIT`], команда —
 /// `agents::files::LOCK_WAIT`) — `None`, `failed.json` не тронут: возврат повторит следующий хук
 /// или команда (решение контроллера M9.1). Сбои — в журнал посредника.
-pub fn handle_failed(home: &Path, wait: Duration, noted: bool) -> Option<Fallback> {
+pub fn handle_failed(home: &Path, wait: Duration, to: NoteTo<'_>) -> Option<Fallback> {
     let paths = ProxyPaths::new(home);
     read_failed(&paths)?;
     let lock = match agents::files::lock_within(&paths, wait) {
@@ -1043,13 +1061,18 @@ pub fn handle_failed(home: &Path, wait: Duration, noted: bool) -> Option<Fallbac
         // возвращены все — отметка «возврат сделан» с отметкой заметки
         match zam_core::fsx::rename_over(&paths.failed(), &paths.failed_handled()) {
             Ok(()) => {
-                // заметки нет — показывать нечего
+                // заметки нет — показывать нечего; в вывод хука — показанной её отметит
+                // следующий хук той же сессии
                 let handled = Failed {
-                    noted: Some(noted || !fb.had),
+                    noted: Some(to == NoteTo::Terminal || !fb.had),
+                    shown_in: match to {
+                        NoteTo::Session(id) if fb.had => Some(id.to_string()),
+                        _ => None,
+                    },
                     ..f
                 };
                 match write_state(&paths.failed_handled(), &handled) {
-                    Ok(()) => fb.noted = noted && fb.had,
+                    Ok(()) => fb.noted = to != NoteTo::Nobody && fb.had,
                     Err(e) => log(&paths, &format!("failed.handled.json не записан: {e}")),
                 }
                 log(
@@ -1084,22 +1107,46 @@ pub fn handle_failed(home: &Path, wait: Duration, noted: bool) -> Option<Fallbac
 }
 
 /// Отложенная заметка о возврате (модуль, решение контроллера M9.1): `failed.handled.json` с
-/// `noted: false` — возврат сделала команда без терминала. Под `agents.lock` (ожидание до `wait`)
-/// отметка ставится в `noted: true`, итог — текст заметки: её показывают один раз. Заметки нет
-/// или блокировка не взята — `None` (покажет следующий). Отметка не записалась — строка в журнал,
-/// заметка всё равно показывается.
-pub fn take_note(home: &Path, wait: Duration) -> Option<String> {
+/// `noted: false` — возврат сделала команда без терминала или заметка ушла в вывод хука, но ещё
+/// не подтверждена. Под `agents.lock` (ожидание до `wait`):
+/// - [`NoteTo::Terminal`] — отметка `noted: true`, итог — текст заметки: её показывают один раз;
+/// - [`NoteTo::Session`] — заметка уже в выводе хука этой сессии (`shown_in`): сессия жива,
+///   отметка `noted: true`, итог — `None` (без повтора); иначе — `shown_in` этой сессии, итог —
+///   текст (поправка 0.0.36.x: хук упавшей сессии больше не теряет заметку);
+/// - [`NoteTo::Nobody`] — `None`, файл не трогается.
+///
+/// Заметки нет или блокировка не взята — `None` (покажет следующий). Отметка не записалась —
+/// строка в журнал, заметка всё равно показывается.
+pub fn take_note(home: &Path, wait: Duration, to: NoteTo<'_>) -> Option<String> {
+    if to == NoteTo::Nobody {
+        return None;
+    }
     let paths = ProxyPaths::new(home);
     let pending = || read_state(&paths.failed_handled()).filter(|f| f.noted == Some(false));
     pending()?;
     let lock = agents::files::lock_within(&paths, wait).ok().flatten()?;
     let mut f = pending()?;
-    f.noted = Some(true);
+    let text = match to {
+        NoteTo::Session(id) if f.shown_in.as_deref() == Some(id) => {
+            f.noted = Some(true);
+            f.shown_in = None;
+            None
+        }
+        NoteTo::Session(id) => {
+            f.shown_in = Some(id.to_string());
+            Some(failed_note(&clean_reason(&f.reason)))
+        }
+        NoteTo::Terminal | NoteTo::Nobody => {
+            f.noted = Some(true);
+            f.shown_in = None;
+            Some(failed_note(&clean_reason(&f.reason)))
+        }
+    };
     if let Err(e) = write_state(&paths.failed_handled(), &f) {
         log(&paths, &format!("failed.handled.json не записан: {e}"));
     }
     drop(lock);
-    Some(failed_note(&clean_reason(&f.reason)))
+    text
 }
 
 /// Заметка о возврате не дошла до человека (решение контроллера M9.1: хук контрольной группы
@@ -1115,8 +1162,11 @@ pub fn unnote(home: &Path, wait: Duration) {
         );
         return;
     };
-    if let Some(mut f) = read_state(&paths.failed_handled()).filter(|f| f.noted == Some(true)) {
+    if let Some(mut f) = read_state(&paths.failed_handled())
+        .filter(|f| f.noted == Some(true) || f.shown_in.is_some())
+    {
         f.noted = Some(false);
+        f.shown_in = None;
         if let Err(e) = write_state(&paths.failed_handled(), &f) {
             log(&paths, &format!("failed.handled.json не записан: {e}"));
         }
@@ -1196,7 +1246,7 @@ pub fn wait_health(home: &Path, wait: Duration) -> Option<u16> {
 /// включает снова), автозапуск, надзиратель и ожидание `/_zam/health` до [`START_WAIT`]; строки
 /// отчёта (предупреждения — с [`WARN`]).
 pub fn bring_up(home: &Path) -> Vec<String> {
-    let _ = take_note(home, agents::files::LOCK_WAIT);
+    let _ = take_note(home, agents::files::LOCK_WAIT, NoteTo::Terminal);
     let mut lines = Vec::new();
     let auto = match procs::own_exe() {
         Ok(exe) => match autostart::install(&exe) {

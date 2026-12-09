@@ -1645,7 +1645,9 @@ pub fn run(o: Opts) -> Result<(), CliError> {
     if !o.no_mcp && o.agent.kimi() && agent_ok {
         println!(
             "MCP Kimi Code (.kimi-code/mcp.json) — stdio-прокси zam mcp; Kimi берёт файл проекта \
-             после доверия проекту."
+             только после доверия проекту: запустите kimi в каталоге проекта и выберите «Trust \
+             and continue» (или KIMI_CODE_TRUST_WORKSPACE=1). Без доверия MCP памяти нет — память \
+             только через хуки и zam."
         );
     }
     // хуки и `zam mcp` агент запускает по имени `zam` (абсолютный путь в файлы проекта не
@@ -1671,6 +1673,26 @@ pub fn run(o: Opts) -> Result<(), CliError> {
             "MCP Codex (.codex/config.toml) — stdio-прокси zam mcp; Codex читает файл проекта \
              только в доверенном проекте. Перезапустите агента."
         );
+    }
+    // доверие Codex к проекту (поправка 0.0.36.x, Д3 живой проверки): без него проектный
+    // `.codex/` не читается — ни хуков, ни MCP памяти
+    if codex && agent_ok {
+        let codex_dir = codex_mcp::codex_home(&home);
+        match codex_mcp::trust(&codex_dir, &root) {
+            codex_mcp::Trust::Trusted => {}
+            codex_mcp::Trust::Untrusted => eprintln!(
+                "предупреждение: Codex: проект отмечен недоверенным (trust_level = \"untrusted\" \
+                 в {}) — хуки и MCP памяти из .codex/ проекта Codex не загрузит. Смените на \
+                 \"trusted\" и перезапустите Codex.",
+                codex_dir.join("config.toml").display()
+            ),
+            codex_mcp::Trust::Unknown => eprintln!(
+                "предупреждение: Codex ещё не доверяет проекту {} — хуки и MCP памяти из .codex/ \
+                 проекта он не загрузит, а память через одни команды zam дороже. Запустите codex \
+                 в каталоге проекта и подтвердите доверие (или codex exec --trust).",
+                root.display()
+            ),
+        }
     }
     // встроенная память агентов (M8.7 §7.2): перенос, выключение, советы
     if let Some(m) = &memory_out {

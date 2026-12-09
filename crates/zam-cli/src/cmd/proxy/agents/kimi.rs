@@ -703,10 +703,69 @@ pub fn revert(
     changed
 }
 
+/// Аварийный возврат Kimi Code (поправка 0.0.36.x, i:01M9DDS3YJEAH8JBCSJX42R917): адрес провайдера
+/// посредника `zam-kimi` — прежний `base_url` провайдера подписки (прямо к API); алиасы `zam/…` и
+/// `default_model` — на месте. Kimi Code перечитывает `config.toml` при каждом его изменении
+/// (`configService.ts`, наблюдение за файлом): без провайдера открытая сессия с моделью `zam/…`
+/// ответила бы «model … does not resolve to a configured provider», а с прямым адресом она
+/// работает мимо посредника. Итог — новый текст файла и отпечаток провайдера посредника; нет
+/// провайдера подписки или провайдера посредника — что не так (тогда возврат — полный, по копии
+/// или ключам).
+pub fn retarget(path: &Path, text: &str) -> Result<(String, String), String> {
+    let (bom, body, crlf) = toml_split(text);
+    let mut doc = toml_doc(path, body).map_err(|e| e.msg)?;
+    let direct = subscription(&doc)?
+        .table
+        .get("base_url")
+        .and_then(Item::as_str)
+        .map(str::to_string)
+        .ok_or_else(|| format!("у [providers.\"{MANAGED}\"] нет base_url"))?;
+    let ours = doc
+        .get_mut("providers")
+        .and_then(|p| p.get_mut(ZAM_PROVIDER))
+        .and_then(Item::as_table_mut)
+        .ok_or_else(|| format!("нет таблицы [providers.\"{ZAM_PROVIDER}\"]"))?;
+    put_str(ours, "base_url", &direct);
+    let sha = sha_of(ours);
+    Ok((toml_join(bom, &doc, crlf), sha))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use toml_edit::Value;
+
+    /// Д7 живой проверки (i:01M9DDS3YJEAH8JBCSJX42R917): аварийный возврат переводит провайдер
+    /// посредника на адрес подписки — алиас `zam/a`, `default_model`, CRLF и BOM на месте;
+    /// без провайдера посредника или подписки — отказ.
+    #[test]
+    fn retarget_points_provider_direct() {
+        let text = "\u{feff}default_model = \"zam/a\"\r\n\r\n\
+                    [providers.\"managed:kimi-code\"]\r\ntype = \"kimi\"\r\n\
+                    base_url = \"https://api.example.test/coding/v1\"\r\n\r\n\
+                    [providers.\"zam-kimi\"]\r\ntype = \"kimi\"\r\n\
+                    base_url = \"http://127.0.0.1:7811/k/KEY/kimi/api.example.test/coding/v1\"\r\n\r\n\
+                    [models.\"zam/a\"]\r\nprovider = \"zam-kimi\"\r\nmodel = \"a\"\r\n";
+        let path = Path::new("config.toml");
+        let (out, sha) = retarget(path, text).unwrap();
+        assert!(out.starts_with('\u{feff}') && !out.replace("\r\n", "").contains('\n'));
+        let doc: DocumentMut = out.trim_start_matches('\u{feff}').parse().unwrap();
+        let p = doc["providers"]["zam-kimi"].as_table().unwrap();
+        assert_eq!(
+            p["base_url"].as_str(),
+            Some("https://api.example.test/coding/v1")
+        );
+        assert_eq!(sha, sha_of(p));
+        assert_eq!(doc["default_model"].as_str(), Some("zam/a"));
+        assert_eq!(
+            doc["models"]["zam/a"]["provider"].as_str(),
+            Some("zam-kimi")
+        );
+        assert!(!out.contains("127.0.0.1"));
+        let no_ours = "[providers.\"managed:kimi-code\"]\nbase_url = \"https://h.test/v1\"\n";
+        assert!(retarget(path, no_ours).is_err());
+        assert!(retarget(path, "[providers.\"zam-kimi\"]\nbase_url = \"x\"\n").is_err());
+    }
 
     /// Значение без оформления.
     fn plain(v: &Value) -> String {

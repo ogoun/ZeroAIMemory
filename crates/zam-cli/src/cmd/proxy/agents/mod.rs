@@ -207,7 +207,7 @@ fn unique(agents: &[Agent]) -> Vec<Agent> {
 }
 
 /// Аргумент `zam proxy enable|disable` агента (для подсказок).
-fn arg(a: Agent) -> &'static str {
+pub fn arg(a: Agent) -> &'static str {
     match a {
         Agent::Claude => "claude",
         Agent::Codex => "codex",
@@ -381,6 +381,25 @@ pub fn enable(
     };
     let _lock = files::lock(&paths)?;
     let mut af = read_agents(&paths).map_err(|e| CliError::config(e.to_string()))?;
+    // Kimi Code после аварийного возврата: сначала файл — как до включения, затем включение с
+    // новой копией (поправка 0.0.36.x); не вернулся — отказ без записи. Запись агента — сразу:
+    // сбой плана дальше не оставит её «переведённой» при возвращённом файле
+    let mut lines = Vec::new();
+    let mut undone = false;
+    for agent in &named {
+        let Some(e) = af.agents.get_mut(agent.name()).filter(|e| e.retargeted) else {
+            continue;
+        };
+        let (mut l, keep_backup) = revert(*agent, e)
+            .map_err(|why| CliError::config(format!("{}: {why}", title(*agent))))?;
+        lines.append(&mut l);
+        clear_entry(e, keep_backup);
+        undone = true;
+    }
+    if undone {
+        write_agents(&paths, &af)
+            .map_err(|e| CliError::config(format!("{}: {e}", paths.agents().display())))?;
+    }
     let before = af.clone();
     // названные и включённые с прежним портом или ключом
     let mut list: Vec<(Agent, bool)> = named.iter().map(|a| (*a, true)).collect();
@@ -390,7 +409,6 @@ pub fn enable(
         }
     }
     // 1. план: всё читается и проверяется до первой записи
-    let mut lines = Vec::new();
     let mut plans = Vec::new();
     // порт и отпечаток ключа можно записать: адреса всех включённых будут с ними
     let mut all_current = true;
@@ -627,26 +645,48 @@ pub fn disable_locked(
     let mut lines = Vec::new();
     let mut failed = false;
     for agent in unique(agents) {
-        let Some(e) = af.agents.get_mut(agent.name()).filter(|e| e.enabled) else {
+        let Some(e) = af.agents.get_mut(agent.name()) else {
             lines.push(format!("{}: не включён", title(agent)));
             continue;
         };
+        // аварийный возврат уже сделан: повторный — ничего; явное выключение — полный возврат
+        // переведённого Kimi Code и снятие отметки (поправка 0.0.36.x)
+        if !e.enabled && (auto_reason.is_some() || !e.retargeted) {
+            let cleared = auto_reason.is_none() && e.auto_disabled.take().is_some();
+            lines.push(if cleared {
+                format!(
+                    "{}: не включён; отметка аварийного возврата снята",
+                    title(agent)
+                )
+            } else {
+                format!("{}: не включён", title(agent))
+            });
+            continue;
+        }
+        // аварийный возврат Kimi Code — провайдер посредника на прямой адрес: Kimi перечитывает
+        // config.toml, и открытые сессии с моделью zam/… иначе перестали бы отвечать (Д7 живой
+        // проверки 2026-12-09); не вышло — полный возврат
+        if let Some(why) = auto_reason.filter(|_| agent == Agent::Kimi) {
+            match retarget_kimi(e) {
+                Ok(line) => {
+                    lines.push(line);
+                    e.enabled = false;
+                    e.auto_disabled = Some(why.to_string());
+                    e.retargeted = true;
+                    continue;
+                }
+                Err(not) => lines.push(format!(
+                    "{WARN}{}: провайдер посредника не переведён на прямой адрес ({not}) — \
+                     полный возврат файла",
+                    title(agent)
+                )),
+            }
+        }
         match revert(agent, e) {
             Ok((mut l, keep_backup)) => {
                 lines.append(&mut l);
-                e.enabled = false;
+                clear_entry(e, keep_backup);
                 e.auto_disabled = auto_reason.map(str::to_string);
-                e.saved.clear();
-                e.ours.clear();
-                e.sha_after.clear();
-                // файла настроек нет — копия до включения остаётся на диске (единственная), её
-                // путь — в строке отчёта (решение контроллера M9.1, рецензия задачи 9, раунд 2, a)
-                if keep_backup {
-                    e.backup.clear();
-                } else {
-                    forget_backup(e);
-                }
-                e.created = false;
             }
             Err(why) => {
                 failed = true;
@@ -662,6 +702,47 @@ pub fn disable_locked(
         return Err(CliError::config(lines.join("\n")));
     }
     Ok(lines)
+}
+
+/// Запись агента после возврата файла: на прямом пути, без наших ключей и отпечатков. Файла
+/// настроек нет (`keep_backup`) — копия до включения остаётся на диске (единственная), её путь — в
+/// строке отчёта (решение контроллера M9.1, рецензия задачи 9, раунд 2, a).
+fn clear_entry(e: &mut AgentEntry, keep_backup: bool) {
+    e.enabled = false;
+    e.saved.clear();
+    e.ours.clear();
+    e.sha_after.clear();
+    if keep_backup {
+        e.backup.clear();
+    } else {
+        forget_backup(e);
+    }
+    e.created = false;
+    e.retargeted = false;
+}
+
+/// Аварийный возврат Kimi Code ([`kimi::retarget`]): провайдер посредника — на прямой адрес, файл
+/// записан, в записи — отпечаток нового провайдера. Файл не менялся после включения — отпечаток
+/// файла новый (полный возврат потом — побайтно из копии); менялся — прежний (возврат по ключам).
+/// Строка отчёта или что не так.
+fn retarget_kimi(e: &mut AgentEntry) -> Result<String, String> {
+    let path = PathBuf::from(&e.file);
+    let bytes = files::read_bytes(&path)?.ok_or_else(|| format!("{} нет", path.display()))?;
+    let unchanged = sha256_hex(&bytes) == e.sha_after;
+    let text = String::from_utf8(bytes).map_err(|_| "не UTF-8".to_string())?;
+    let (new, provider_sha) = kimi::retarget(&path, &text)?;
+    files::write_settings(&path, new.as_bytes()).map_err(|err| err.to_string())?;
+    e.ours
+        .insert(keys::toml_key(&["providers", "zam-kimi"]), provider_sha);
+    if unchanged {
+        e.sha_after = sha256_hex(new.as_bytes());
+    }
+    Ok(format!(
+        "{}: {} — провайдер zam-kimi направлен прямо к API модели: открытые сессии с моделями \
+         zam/… продолжают работу мимо посредника; вернуть файл как был — zam proxy disable kimi",
+        title(Agent::Kimi),
+        path.display()
+    ))
 }
 
 /// Вернуть файл настроек включённого агента `agent` по его записи `e` (см. модуль): строки

@@ -63,8 +63,9 @@
 //! - `GET /sessions?solution=&limit=&tokens=&parent=` → `{items}` — свои, свежие первыми (50, до
 //!   500); `tokens=true` — у каждой ещё `tokens`, `hints_shown` и `hints_opened`, как в
 //!   `GET /sessions/{id}` (`zam sessions tokens --last N`, `cargo xtask ab`, страница сессий
-//!   WebUI); у сессии со снимком (M6 §8а) — `snapshot_at`
-//!   (момент снимка; сам снимок — `GET /sessions/{id}/snapshot`, [`super::snapshot`]);
+//!   WebUI); у сессии со снимком (M6 §8а) или шагами посредника (M9.1 §8.4) — `snapshot_at`
+//!   (момент снимка — поздний из снимка хука и начала последнего шага, как `taken_at` у
+//!   `GET /sessions/{id}/snapshot`, [`super::snapshot`]);
 //!   `parent=<id>` (M7 §5.8 п. 1, признак `sessions_parent`) — только сессии субагентов сессии
 //!   `<id>` и их субагентов (потомки по `parent_id`, без самой сессии — самоссылка и цикл её не
 //!   добавляют): `zam sessions tokens --subagents`, `cargo xtask ab`, WebUI; некорректный id —
@@ -677,8 +678,15 @@ pub async fn list(
                 v["hints_shown"] = json!(shown);
                 v["hints_opened"] = json!(opened);
             }
-            if let Some(at) = snaps.get(&s.id) {
-                v["snapshot_at"] = json!(zam_store::time::fmt_ts(*at));
+            // момент снимка — как у `GET …/snapshot`: поздний из снимка хука и шагов посредника
+            // (поправка 0.0.36.x, Д4 живой проверки 2026-12-09: у сессии только с шагами поля не
+            // было, и WebUI не предлагал её снимок)
+            let at = match (snaps.get(&s.id).copied(), s.last_step_at) {
+                (Some(h), Some(st)) => Some(h.max(st)),
+                (h, st) => h.or(st),
+            };
+            if let Some(at) = at {
+                v["snapshot_at"] = json!(zam_store::time::fmt_ts(at));
             }
             v
         })
