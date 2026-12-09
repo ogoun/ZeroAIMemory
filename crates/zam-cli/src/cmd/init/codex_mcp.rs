@@ -144,7 +144,7 @@ fn trust_roots(root: &Path) -> Vec<PathBuf> {
 }
 
 /// Доверие Codex к проекту `root` по `[projects."<путь>"] trust_level` в `config.toml` каталога
-/// `codex_home` (поправка 0.0.36.x, Д3 живой проверки 2026-12-09, i:01M9D982YMEZ79CHNKFH2BV8E2):
+/// `codex_home` (0.0.37-m9.1.1, Д3 живой проверки 2026-12-09, i:01M9D982YMEZ79CHNKFH2BV8E2):
 /// без доверия Codex не читает проектный `.codex/` — хуков и MCP памяти нет, и протокол памяти
 /// через командную строку стоит около четверти сессии. Файла нет или он не TOML — `Unknown`.
 pub fn trust(codex_home: &Path, root: &Path) -> Trust {

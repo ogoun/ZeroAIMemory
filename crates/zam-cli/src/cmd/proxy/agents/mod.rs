@@ -382,7 +382,7 @@ pub fn enable(
     let _lock = files::lock(&paths)?;
     let mut af = read_agents(&paths).map_err(|e| CliError::config(e.to_string()))?;
     // Kimi Code после аварийного возврата: сначала файл — как до включения, затем включение с
-    // новой копией (поправка 0.0.36.x); не вернулся — отказ без записи. Запись агента — сразу:
+    // новой копией (поправка 0.0.37-m9.1.1); не вернулся — отказ без записи. Запись агента — сразу:
     // сбой плана дальше не оставит её «переведённой» при возвращённом файле
     let mut lines = Vec::new();
     let mut undone = false;
@@ -650,7 +650,7 @@ pub fn disable_locked(
             continue;
         };
         // аварийный возврат уже сделан: повторный — ничего; явное выключение — полный возврат
-        // переведённого Kimi Code и снятие отметки (поправка 0.0.36.x)
+        // переведённого Kimi Code и снятие отметки (поправка 0.0.37-m9.1.1)
         if !e.enabled && (auto_reason.is_some() || !e.retargeted) {
             let cleared = auto_reason.is_none() && e.auto_disabled.take().is_some();
             lines.push(if cleared {

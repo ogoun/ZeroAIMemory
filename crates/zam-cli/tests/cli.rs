@@ -456,7 +456,7 @@ fn log_prints_entry_warnings() {
     );
 }
 
-/// Поправка 0.0.36.x (Д3 живой проверки): `zam recall <событие>` — `POST /api/v1/recall` с
+/// Поправка 0.0.37-m9.1.1 (Д3 живой проверки): `zam recall <событие>` — `POST /api/v1/recall` с
 /// событием и полями, текст пакета в stdout; `post_tool` без `--error` — отказ до запроса (код 6).
 #[test]
 fn recall_posts_event_and_prints_text() {

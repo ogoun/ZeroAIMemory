@@ -1204,7 +1204,7 @@ fn test_panic_after_emit() {
     output::on_emitted(move || env.log("после паники"));
 }
 
-/// Хук агента `agent` запущен не агентом, а моделью командой оболочки (поправка 0.0.36.x): у Codex
+/// Хук агента `agent` запущен не агентом, а моделью командой оболочки (0.0.37-m9.1.1): у Codex
 /// — есть непустая [`zam_core::CODEX_TOOL_CALL_ENV`] (её Codex ставит командам модели, хукам —
 /// нет: их окружение — снимок сессии без неё, `shell_snapshot.rs`). У прочих агентов признака
 /// нет — `false`.
@@ -1377,7 +1377,7 @@ pub(crate) fn session_var(v: Option<String>) -> Option<String> {
 /// сессии), иначе при запуске агентом — `KIMI_CODE_SESSION_ID` (M8.3: id сессии самого агента
 /// Kimi Code, точнее общего для агентов проекта `session.json`; без неё запись `zam log` из
 /// `Bash` Kimi шла без сессии, `memory_writes` сессии хуков не рос и `checkpoint` напоминал
-/// зря), `CODEX_SESSION_ID` (поправка 0.0.36.x: id корневой сессии Codex — тот же, что у его
+/// зря), `CODEX_SESSION_ID` (поправка 0.0.37-m9.1.1: id корневой сессии Codex — тот же, что у его
 /// хуков; без доверия проекту хуков нет, и сессию команды знают только по нему), затем `current` (свежий `session.json` сессии хуков, ≤ 12 ч) и запасной
 /// `CLAUDE_CODE_SESSION_ID` (⚠️ переменная из журнала изменений Claude Code 2.1.132, в
 /// справочнике не описана; fix round 2); человек — без сессии.
@@ -1652,7 +1652,7 @@ mod tests {
         // рабочая область Kimi без id сессии — не признак
         let ws: &[(&str, &str)] = &[("KIMI_CODE_WORKSPACE_ID", "wd_x")];
         assert_eq!(agent_session_from(env(ws), &names(ws), cur), None);
-        // поправка 0.0.36.x: команда модели Codex — сессия корня `CODEX_SESSION_ID` раньше
+        // поправка 0.0.37-m9.1.1: команда модели Codex — сессия корня `CODEX_SESSION_ID` раньше
         // `session.json` хуков
         let cx: &[(&str, &str)] = &[
             ("CODEX_THREAD_ID", "019e-th"),

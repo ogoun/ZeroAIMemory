@@ -16,7 +16,7 @@
 //!   `output_tokens_details.reasoning_tokens`. Запись в кэш — `cache_write_tokens` (в `usage` или
 //!   `input_tokens_details`) с разбивкой `cache_write_tokens_details`: `ttl_30m_tokens` — в
 //!   короткий срок (`cache_write_5m`), `ttl_12h_tokens` — в долгий (`cache_write_1h`); остаток
-//!   без разбивки — в короткий (поправка 0.0.36.x по живой проверке 2026-12-09,
+//!   без разбивки — в короткий (поправка 0.0.37-m9.1.1 по живой проверке 2026-12-09,
 //!   i:01M9DAZBSWETYT94V6Z93SW4ZD).
 //! - **Причина остановки** — `incomplete_details.reason`, иначе `status`.
 //! - Текст — сообщения через пустую строку **[решение исполнителя M9.1]**.

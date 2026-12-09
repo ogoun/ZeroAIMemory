@@ -102,12 +102,12 @@ pub const AGENT_ENV_VARS: [&str; 9] = [
 
 /// Id корневой сессии Codex в окружении команд модели (Codex 0.174.0 `inject_session_env`; у
 /// корневого потока — тот же id, что `session_id` во входе его хуков, у субагента — id корня):
-/// сессия записи команд `zam` из Codex (поправка 0.0.36.x, `agent_session_from`).
+/// сессия записи команд `zam` из Codex (поправка 0.0.37-m9.1.1, `agent_session_from`).
 pub const CODEX_SESSION_ENV: &str = "CODEX_SESSION_ID";
 
 /// Id вызова инструмента в окружении команды модели Codex (Codex 0.174.0
 /// `set_tool_call_id_env_var`); хукам Codex её не ставит. Есть — `zam hook … --agent codex`
-/// запустила модель командой, а не Codex хуком (поправка 0.0.36.x).
+/// запустила модель командой, а не Codex хуком (поправка 0.0.37-m9.1.1).
 pub const CODEX_TOOL_CALL_ENV: &str = "CODEX_TOOL_CALL_ID";
 
 /// Заголовок ответа Markdown `POST /search` с числами усечения выдачи `budget=N; weak=M` (M6.6

@@ -470,7 +470,7 @@ fn init_codex_writes_codex_hooks() {
         out(&o)
     );
     assert!(!out(&o).contains("~/.codex/config.toml"), "{}", out(&o));
-    // доверия в настройках Codex пользователя нет — предупреждение (поправка 0.0.36.x, Д3)
+    // доверия в настройках Codex пользователя нет — предупреждение (поправка 0.0.37-m9.1.1, Д3)
     assert!(
         err(&o).contains("Codex ещё не доверяет проекту"),
         "{}",

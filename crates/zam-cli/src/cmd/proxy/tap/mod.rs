@@ -7,7 +7,7 @@
 //! - **Тело:** `text/event-stream` без сжатия разбирается потоком ([`sse`]); JSON (`Content-Type`
 //!   с `json`) и сжатый ответ копятся до конца и распаковываются [`super::decode`] с пределом
 //!   `max_copy`. Без `Content-Type` или с другим типом вид тела определяется по его началу
-//!   ([`sniff`]): Codex по входу ChatGPT шлёт поток SSE без `Content-Type` (поправка 0.0.36.x,
+//!   ([`sniff`]): Codex по входу ChatGPT шлёт поток SSE без `Content-Type` (поправка 0.0.37-m9.1.1,
 //!   i:01M9D9P8JEEN49YWSBQSGZ01NM). Не SSE и не JSON (страница прокси, пустое тело) — не
 //!   разбирается.
 //! - **`partial`** — разбор не завершён:
@@ -435,7 +435,7 @@ impl Tap for ProtoTap {
         self.ended = true;
         // поток дошёл до завершающего события — разбор полон: обрыв после него (Codex закрывает
         // соединение сразу после `response.completed`, хвост сверху не дочитан) — не `partial`
-        // (поправка 0.0.36.x, i:01M9DAB8N1EZQTZ20RPKQ2PZGE)
+        // (поправка 0.0.37-m9.1.1, i:01M9DAB8N1EZQTZ20RPKQ2PZGE)
         let finished = matches!(self.body, Body::Stream(_)) && self.proto.done();
         if !complete && !finished {
             self.partial = true;
@@ -649,7 +649,7 @@ mod tests {
         assert!(!r.partial && r.text.is_none() && r.status == 502);
     }
 
-    /// Поправка 0.0.36.x (i:01M9D9P8JEEN49YWSBQSGZ01NM): вид тела без типа — по началу: пробелы и
+    /// В 0.0.37-m9.1.1 (i:01M9D9P8JEEN49YWSBQSGZ01NM): вид тела без типа — по началу: пробелы и
     /// BOM пропускаются, поле SSE, разрезанное границей куска, ждёт следующих байт.
     #[test]
     fn sniff_body_form() {

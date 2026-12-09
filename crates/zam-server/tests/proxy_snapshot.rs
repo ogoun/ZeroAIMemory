@@ -121,7 +121,7 @@ async fn session_json(a: &Api, tok: &str, id: &str) -> Value {
     r.json()
 }
 
-/// `snapshot_at` сессии `id` в списке `GET /sessions` (поправка 0.0.36.x, Д4); поля нет — `None`.
+/// `snapshot_at` сессии `id` в списке `GET /sessions` (0.0.37-m9.1.1, Д4); поля нет — `None`.
 async fn list_snapshot_at(a: &Api, tok: &str, id: &str) -> Option<String> {
     let r = a
         .tok(tok, Method::GET, "/api/v1/sessions?limit=500", None)
