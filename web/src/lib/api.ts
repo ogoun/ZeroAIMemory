@@ -2357,7 +2357,7 @@ export type ProxyMode = 'normal' | 'limit' | 'memory';
 export type ProxyAgent = 'claude-code' | 'codex' | 'kimi-code';
 
 /** Выбор пользователя для проекта — тело `PUT /solutions/{guid}/proxy`: режим для всех агентов,
- * замены по агентам и лимит режима `limit` по агентам (с этапа 2). */
+ * замены по агентам и лимит режима `limit` по агентам. */
 export interface ProjectModes {
   default: ProxyMode;
   agents: Partial<Record<ProxyAgent, ProxyMode>>;

@@ -13,7 +13,7 @@ const FULL = {
   agents: { codex: 'normal' },
   modes: { 'claude-code': 'normal', codex: 'normal', 'kimi-code': 'normal' },
   limit_tokens: {},
-  available: ['normal'],
+  available: ['normal', 'limit', 'memory'],
   rev: 2,
 };
 
@@ -44,7 +44,7 @@ test('parse_settings', () => {
   assert.deepEqual(Object.keys(s.modes), ['claude-code', 'codex', 'kimi-code']);
   assert.equal(s.default, 'normal');
   assert.deepEqual(s.agents, { codex: 'normal' });
-  assert.deepEqual(s.available, ['normal']);
+  assert.deepEqual(s.available, ['normal', 'limit', 'memory']);
   assert.equal(s.rev, 2);
   assert.equal(s.solution, GUID);
   // незнакомые агент, режим в `available` и лишние поля ответа отбрасываются

@@ -25,8 +25,8 @@ export const AGENT_LABEL: Record<ProxyAgent, string> = {
   'kimi-code': 'Kimi Code',
 };
 
-/** Пояснение к режиму вне `available` (§6.3): виден, но недоступен. */
-export const SOON_TEXT = 'появится на этапе 2';
+/** Пояснение к режиму вне `available`: виден, но недоступен. */
+export const UNAVAILABLE_TEXT = 'недоступен в этой версии сервера';
 
 /** Класс запроса словами (§7.3); незнакомый — как есть. */
 export const CLASS_LABEL: Record<string, string> = {

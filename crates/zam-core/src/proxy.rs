@@ -46,8 +46,8 @@ impl ProxyMode {
     }
 }
 
-/// Режимы, которые принимает эта версия (§6.1): на этапе 1 — только «Обычный».
-pub const AVAILABLE: &[ProxyMode] = &[ProxyMode::Normal];
+/// Режимы, которые принимает эта версия (§6.1).
+pub const AVAILABLE: &[ProxyMode] = &[ProxyMode::Normal, ProxyMode::Limit, ProxyMode::Memory];
 
 /// Агенты посредника — имена как у хуков (`zam-cli`, `cmd::hook::Agent::name`).
 pub const AGENTS: [&str; 3] = ["claude-code", "codex", "kimi-code"];
@@ -74,7 +74,7 @@ pub struct ProjectModes {
     /// Замены для отдельных агентов: имя агента → режим.
     #[serde(default)]
     pub agents: BTreeMap<String, ProxyMode>,
-    /// Лимит токенов режима `limit` по агентам (с этапа 2).
+    /// Лимит токенов режима `limit` по агентам.
     #[serde(default)]
     pub limit_tokens: BTreeMap<String, u64>,
 }
@@ -89,7 +89,7 @@ impl ProjectModes {
     /// (ответ 400):
     /// - агент в `agents` или `limit_tokens` не из [`AGENTS`] — `незнакомый агент «<имя>»: …`
     ///   со списком известных;
-    /// - режим `default` или замены вне `available` — `режим «<имя>» появится на этапе 2`.
+    /// - режим `default` или замены вне `available` — `режим «<имя>» не поддерживается`.
     ///
     /// Текст об агенте и проверка ключей `limit_tokens` — **[решение исполнителя M9.1]**.
     pub fn validate(&self, available: &[ProxyMode]) -> Result<(), String> {
@@ -102,7 +102,7 @@ impl ProjectModes {
         }
         let mut modes = std::iter::once(&self.default).chain(self.agents.values());
         match modes.find(|m| !available.contains(m)) {
-            Some(m) => Err(format!("режим «{}» появится на этапе 2", m.as_str())),
+            Some(m) => Err(format!("режим «{}» не поддерживается", m.as_str())),
             None => Ok(()),
         }
     }
@@ -252,6 +252,23 @@ pub struct Step {
     pub quota: Quota,
 }
 
+/// Детерминированный пакет памяти сессии (`GET /api/v1/sessions/{id}/context`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionContext {
+    /// Версия формата пакета.
+    pub version: u16,
+    /// Текст, который посредник вставляет в контекст модели.
+    pub pack: String,
+    /// Последний шаг сессии, включённый в выборку сервера.
+    pub through_seq: u64,
+    /// SHA-256 `pack`, hex в нижнем регистре.
+    pub sha256: String,
+    /// Оценка размера `pack` общим счётчиком токенов проекта.
+    pub tokens: usize,
+    /// Пакет сокращён до серверного предела токенов.
+    pub truncated: bool,
+}
+
 /// Пачка шагов `POST /api/v1/sessions/{id}/steps` (§8.3): до [`limits::BATCH_MAX`] шагов.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StepsBatch {
@@ -354,21 +371,22 @@ mod tests {
     }
 
     #[test]
-    fn project_modes_validate_stage1() {
+    fn project_modes_validate_available() {
         assert_eq!(ProjectModes::default().validate(AVAILABLE), Ok(()));
-        let limit = ProjectModes {
-            default: ProxyMode::Limit,
-            ..ProjectModes::default()
-        };
-        let err = limit.validate(AVAILABLE).unwrap_err();
-        assert!(err.contains("появится на этапе 2"), "{err}");
-        assert!(err.contains("«limit»"), "{err}");
+        for mode in [ProxyMode::Normal, ProxyMode::Limit, ProxyMode::Memory] {
+            let modes = ProjectModes {
+                default: mode,
+                ..ProjectModes::default()
+            };
+            assert_eq!(modes.validate(AVAILABLE), Ok(()));
+        }
         let memory_for_codex = ProjectModes {
             agents: BTreeMap::from([("codex".to_string(), ProxyMode::Memory)]),
             ..ProjectModes::default()
         };
-        let err = memory_for_codex.validate(AVAILABLE).unwrap_err();
-        assert!(err.contains("появится на этапе 2"), "{err}");
+        assert_eq!(memory_for_codex.validate(AVAILABLE), Ok(()));
+        let err = memory_for_codex.validate(&[ProxyMode::Normal]).unwrap_err();
+        assert!(err.contains("не поддерживается"), "{err}");
         let gemini = ProjectModes {
             agents: BTreeMap::from([("gemini".to_string(), ProxyMode::Normal)]),
             ..ProjectModes::default()

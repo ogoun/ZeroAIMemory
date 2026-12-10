@@ -21,12 +21,9 @@
 //!   ([`SessionState`]) читается и пишется на каждый шаг. Запрос без id сессии — шаг без
 //!   содержимого из временного состояния, `session_hex` пустой (получатель запишет только расход)
 //!   **[решение исполнителя M9.1]**.
-//! - **Режим проекта** ([`super::settings`], M9.1 §6.2) — только на границе хода
-//!   ([`super::step::new_turn`]). Режимы проекта ([`ModesFn`]) поток спрашивает у каждого запроса
-//!   (решения контроллера M9.1): ответ сразу из памяти, сети поток не ждёт; срок кэша прошёл —
-//!   обновление с сервера заказывается и идёт в своём потоке. Новый режим выбирает лишь запрос,
-//!   который открывает ход ([`mode_at_turn`]); посреди хода и у субагентов — режим сессии. Режим
-//!   вне [`zam_core::proxy::AVAILABLE`] — «Обычный» и одна строка в журнал на сессию.
+//! - **Режим проекта** ([`super::settings`], M9.1 §6.2) выбирает перехват на границе хода и
+//!   передаёт в задании вместе с общим состоянием сессии. Поток разбора не ходит в сеть и не
+//!   выбирает режим повторно: эпоха сформированного контекста остаётся неизменной.
 //! - **Передача** (решение контроллера M9.1, §9.5): приём закрыт (`closed`, его ставит
 //!   [`super::listen`]) — задания из очереди разбираются, но состояние сессий на диск не пишется:
 //!   его ведёт новый `serve`.
@@ -34,19 +31,19 @@
 //! - Получатель итогов — [`super::record::sink`]: строка формы шага ([`step_line`]: номер,
 //!   класс, статус, признаки, без текстов) в `proxy.log` и запись шага или расхода на сервер.
 use std::panic::AssertUnwindSafe;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use serde_json::Value;
-use zam_core::proxy::{ProjectModes, Step};
+use zam_core::proxy::{ProxyMode, Step};
 
 use super::classify::{ReqInfo, classify_body};
 use super::decode;
 use super::history::{Delta, branch_key, delta, history_items};
 use super::log::log;
 use super::paths::{ProxyPaths, hex16};
-use super::settings::{ModesFn, mode_at_turn, unsupported_line};
+
 use super::state::SessionState;
 use super::step::{build_step, is_content};
 use super::tap::TapResult;
@@ -75,6 +72,12 @@ pub struct Job {
     pub started_at: String,
     /// Длительность передачи, мс.
     pub ms: u64,
+    /// То же состояние, которым пользовалась пересборка запроса.
+    pub state: Option<Arc<Mutex<SessionState>>>,
+    /// Режим, выбранный до передачи на границе хода.
+    pub mode: ProxyMode,
+    /// Счётчик локального сжатия уже зарезервирован перехватом.
+    pub compaction_reserved: bool,
 }
 
 /// Итог разбора задания (получатель — [`super::record::sink`]).
@@ -146,13 +149,11 @@ impl PipelineTx {
     }
 }
 
-/// Запустить поток разбора (модуль): режимы проекта — от `modes` (у каждого запроса, новый
-/// режим — на границе хода), итоги — получателю `sink`; `closed` — приём закрыт (состояние
-/// сессий больше не пишется). Поток завершается, когда очередь закрыта (все [`PipelineTx`]
-/// удалены) и разобрана.
+/// Запустить поток разбора (модуль): итоги — получателю `sink`; `closed` — приём закрыт
+/// (состояние сессий больше не пишется). Поток завершается, когда очередь закрыта (все
+/// [`PipelineTx`] удалены) и разобрана.
 pub fn spawn_pipeline(
     paths: ProxyPaths,
-    mut modes: ModesFn,
     mut sink: Box<dyn FnMut(PipelineOut) + Send>,
     closed: Arc<AtomicBool>,
 ) -> PipelineTx {
@@ -162,7 +163,7 @@ pub fn spawn_pipeline(
     let p = paths.clone();
     let spawned = std::thread::Builder::new()
         .name("zam-proxy-pipeline".into())
-        .spawn(move || run(&p, &rx, &q, &mut *modes, &mut *sink, &closed));
+        .spawn(move || run(&p, &rx, &q, &mut *sink, &closed));
     if let Err(e) = spawned {
         // очередь без потока: задания отбрасываются в `send` со строкой в журнал
         log(&paths, &format!("поток разбора не запущен: {e}"));
@@ -181,16 +182,14 @@ fn run(
     paths: &ProxyPaths,
     rx: &Receiver<Job>,
     queued: &AtomicUsize,
-    modes: &mut dyn FnMut(&ReqInfo) -> ProjectModes,
     sink: &mut dyn FnMut(PipelineOut),
     closed: &AtomicBool,
 ) {
     for job in rx {
         queued.fetch_sub(job.body.len(), Ordering::SeqCst);
         let keep = !closed.load(Ordering::SeqCst);
-        let done = std::panic::catch_unwind(AssertUnwindSafe(|| {
-            process(paths, job, &mut *modes, &mut *sink, keep)
-        }));
+        let done =
+            std::panic::catch_unwind(AssertUnwindSafe(|| process(paths, job, &mut *sink, keep)));
         if done.is_err() {
             log(paths, "разбор шага упал: шаг пропущен");
         }
@@ -212,8 +211,8 @@ fn parse_body(headers: &[(String, Vec<u8>)], body: &[u8]) -> Option<Value> {
 }
 
 /// Шаг запроса `info` с телом `body` (JSON; `None` — без дельты) и разбором ответа `tap` в
-/// режиме сессии `st.mode` (его выбирает [`mode_at_turn`] до вызова); ветка истории сохраняется
-/// в `st` (модуль).
+/// режиме `mode` (его выбирает перехват до вызова); ветка истории сохраняется в `st` (модуль).
+#[allow(clippy::too_many_arguments)]
 fn advance(
     st: &mut SessionState,
     info: &ReqInfo,
@@ -221,6 +220,8 @@ fn advance(
     tap: &TapResult,
     started_at: &str,
     ms: u64,
+    mode: ProxyMode,
+    compaction_reserved: bool,
 ) -> Step {
     let d = match body {
         Some(v) if is_content(info) => {
@@ -232,20 +233,12 @@ fn advance(
         }
         _ => Delta::default(),
     };
-    let mode = st.mode;
-    build_step(info, &d, tap, st, mode, started_at, ms)
+    build_step(info, &d, tap, st, mode, started_at, ms, compaction_reserved)
 }
 
-/// Разбор задания (модуль): тело, сведения, состояние сессии, режим на границе хода (режимы
-/// проекта — от `modes` у каждого запроса, новый режим — только у запроса, который открывает
-/// ход), шаг — получателю; `save` — записать состояние сессии на диск.
-fn process(
-    paths: &ProxyPaths,
-    job: Job,
-    modes: &mut dyn FnMut(&ReqInfo) -> ProjectModes,
-    sink: &mut dyn FnMut(PipelineOut),
-    save: bool,
-) {
+/// Разбор задания (модуль): тело, сведения, общее состояние сессии и выбранный перехватом режим;
+/// шаг — получателю; `save` — записать состояние сессии на диск.
+fn process(paths: &ProxyPaths, job: Job, sink: &mut dyn FnMut(PipelineOut), save: bool) {
     let Job {
         agent,
         head_headers,
@@ -254,6 +247,9 @@ fn process(
         tap,
         started_at,
         ms,
+        state,
+        mode,
+        compaction_reserved,
     } = job;
     let json = parse_body(&head_headers, &body);
     drop(body);
@@ -263,24 +259,32 @@ fn process(
         json.as_ref().unwrap_or(&Value::Null),
     );
     let session_hex = info.session_id.as_deref().map(|s| hex16(agent.name(), s));
-    let mut st = match &session_hex {
-        Some(h) => SessionState::load(paths, h),
-        None => SessionState::default(),
+    let mut owned;
+    let mut shared;
+    let st = match &state {
+        Some(state) => {
+            shared = state.lock().unwrap_or_else(PoisonError::into_inner);
+            &mut *shared
+        }
+        None => {
+            owned = session_hex
+                .as_deref()
+                .map(|hex| SessionState::load(paths, hex))
+                .unwrap_or_default();
+            &mut owned
+        }
     };
     let body = json.as_ref().filter(|_| session_hex.is_some());
-    // [решение контроллера M9.1] режимы проекта — у каждого запроса (ответ из памяти, без сети;
-    // срок кэша прошёл — обновление заказывается сразу, к ближайшей границе хода оно свежее),
-    // новый режим — только на границе хода (§6.2, `mode_at_turn`)
-    let warned = st.mode_unsupported;
-    let m = modes(&info);
-    mode_at_turn(&mut st, &info, &m);
-    if warned.is_none()
-        && let Some(m) = st.mode_unsupported
-    {
-        let hex = session_hex.as_deref().unwrap_or("без сессии");
-        log(paths, &unsupported_line(hex, m));
-    }
-    let mut step = advance(&mut st, &info, body, &tap, &started_at, ms);
+    let mut step = advance(
+        st,
+        &info,
+        body,
+        &tap,
+        &started_at,
+        ms,
+        mode,
+        compaction_reserved,
+    );
     step.partial |= json.is_none();
     drop(json);
     // [решение контроллера M9.1] приём закрыт — состояние сессии ведёт новый `serve`
@@ -413,6 +417,8 @@ mod tests {
             &tap1,
             "2026-12-07T10:00:00Z",
             5,
+            ProxyMode::Normal,
+            false,
         );
         assert_eq!(s1.seq, 1);
         assert_eq!(s1.prompt.as_deref(), Some("покажи файлы"));
@@ -434,6 +440,8 @@ mod tests {
             &tap2,
             "2026-12-07T10:00:01Z",
             7,
+            ProxyMode::Normal,
+            false,
         );
         assert_eq!(s2.seq, 2);
         assert_eq!(s2.prompt, None);
@@ -503,6 +511,8 @@ mod tests {
             &reply(Some("Готово."), &[]),
             "2026-12-07T10:00:00Z",
             3,
+            ProxyMode::Normal,
+            false,
         );
         assert_eq!(s.prompt.as_deref(), Some("исправь тест в модуле B"));
     }
@@ -536,6 +546,8 @@ mod tests {
             &tap1,
             "2026-12-07T10:00:00Z",
             5,
+            ProxyMode::Normal,
+            false,
         );
         assert!(s1.calls.is_empty(), "результата call_0 никто не ждал");
         assert_eq!(st.pending.len(), 1);
@@ -550,6 +562,8 @@ mod tests {
             &reply(Some("Два файла."), &[]),
             "2026-12-07T10:00:01Z",
             7,
+            ProxyMode::Normal,
+            false,
         );
         assert!(s2.history_reset);
         assert_eq!(s2.calls.len(), 1, "{:?}", s2.calls);
@@ -587,7 +601,16 @@ mod tests {
         };
         let main = body("главный вопрос", None);
         let i = req(Agent::Kimi, &meta("main", "turn_start"), &main);
-        advance(&mut st, &i, Some(&main), &reply(None, &[]), "t", 1);
+        advance(
+            &mut st,
+            &i,
+            Some(&main),
+            &reply(None, &[]),
+            "t",
+            1,
+            ProxyMode::Normal,
+            false,
+        );
         assert_eq!(st.turn_key.as_deref(), Some("input-fx-1"));
         let mut steps = Vec::new();
         for (task, call, step_reason) in [
@@ -609,7 +632,16 @@ mod tests {
             } else {
                 Vec::new()
             };
-            steps.push(advance(&mut st, &i, Some(&b), &reply(None, &calls), "t", 1));
+            steps.push(advance(
+                &mut st,
+                &i,
+                Some(&b),
+                &reply(None, &calls),
+                "t",
+                1,
+                ProxyMode::Normal,
+                false,
+            ));
         }
         assert!(steps.iter().all(|s| !s.history_reset), "{steps:?}");
         assert_eq!(steps[0].prompt.as_deref(), Some("задание A"));
@@ -646,6 +678,9 @@ mod tests {
             tap: reply(Some("ок"), &[]),
             started_at: "2026-12-07T10:00:00Z".to_string(),
             ms: 3,
+            state: None,
+            mode: ProxyMode::Normal,
+            compaction_reserved: false,
         }
     }
 
@@ -660,7 +695,6 @@ mod tests {
         let g = Arc::clone(&got);
         let tx = spawn_pipeline(
             paths.clone(),
-            Box::new(|_: &ReqInfo| ProjectModes::default()),
             Box::new(move |out: PipelineOut| g.lock().unwrap().push(out)),
             Arc::new(AtomicBool::new(false)),
         );

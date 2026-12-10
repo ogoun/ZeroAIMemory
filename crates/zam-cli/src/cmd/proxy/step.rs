@@ -176,6 +176,7 @@ pub fn new_turn(st: &SessionState, info: &ReqInfo) -> bool {
 /// Шаг запроса `info` с дельтой истории `d` и разбором ответа `tap`; состояние `st` — номер
 /// шага, ход, счётчик сжатий, режим, вызовы без результата (модуль). Ветку истории (`d.next`)
 /// сохраняет вызывающий. `mode` — действующий режим сессии ([`super::settings::mode_at_turn`]).
+#[allow(clippy::too_many_arguments)]
 pub fn build_step(
     info: &ReqInfo,
     d: &Delta,
@@ -184,15 +185,16 @@ pub fn build_step(
     mode: ProxyMode,
     started_at: &str,
     ms: u64,
+    compaction_reserved: bool,
 ) -> Step {
     if new_turn(st, info) {
         if let Some(k) = &info.turn_key {
             st.turn_key = Some(k.clone());
         }
-        st.compactions_in_turn = 0;
+        st.compactions_in_turn = u32::from(compaction_reserved);
     }
-    // [решение контроллера M9.1] счётчик — по признаку сжатия, а не только по классу
-    if info.compaction {
+    // Зарезервированный при подготовке запрос уже учтён; остальные учитываются здесь.
+    if info.compaction && !compaction_reserved {
         st.compactions_in_turn = st.compactions_in_turn.saturating_add(1);
     }
     st.mode = mode;
@@ -332,6 +334,7 @@ mod tests {
             ProxyMode::Normal,
             "2026-12-07T10:00:00Z",
             12,
+            false,
         );
         let p = step.prompt.expect("запрос");
         assert!(!p.contains(&key), "{p}");
@@ -349,6 +352,7 @@ mod tests {
             ProxyMode::Normal,
             "2026-12-07T10:00:00Z",
             12,
+            false,
         );
         let a = step.answer.expect("итог");
         assert!(!a.contains(&key), "{a}");
@@ -491,6 +495,7 @@ mod tests {
             ProxyMode::Normal,
             "2026-12-07T10:00:00Z",
             1,
+            false,
         );
         let p = step.prompt.unwrap();
         assert!(
@@ -516,6 +521,7 @@ mod tests {
             ProxyMode::Normal,
             "2026-12-07T10:00:01Z",
             1,
+            false,
         );
         let c = &step.calls[0];
         assert!(c.result_head.len() <= RESULT_EDGE && text.starts_with(&c.result_head));
@@ -570,6 +576,7 @@ mod tests {
             ProxyMode::Normal,
             "2026-12-07T10:00:00Z",
             3,
+            false,
         );
         assert_eq!(step.prompt, None);
         assert!(step.calls.is_empty());
@@ -599,6 +606,7 @@ mod tests {
                 ProxyMode::Normal,
                 "2026-12-07T10:00:00Z",
                 1,
+                false,
             )
         };
         step(&mut st, &info(Agent::Claude, RequestClass::Main, "t1"));

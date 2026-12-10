@@ -331,8 +331,9 @@ fn proxy_request_body_zstd_identical() {
 
 /// §7.2: hop-by-hop не передаётся ни вверх (`Connection` и названный в нём заголовок,
 /// `Keep-Alive`, `Proxy-Authorization`, `TE`, `Upgrade`), ни клиенту (`Keep-Alive`,
-/// `Proxy-Authenticate`, `Trailer`); `Authorization` доходит без изменений, `Host` —
-/// вышестоящий; значений секретов нет в журнале.
+/// `Proxy-Authenticate`, `Trailer`); `Authorization`, все повторы `anthropic-beta` (в том числе
+/// OAuth-capability) и `anthropic-version` доходят без изменений, `Host` — вышестоящий; значений
+/// секретов нет в журнале.
 #[test]
 fn proxy_hop_by_hop_filtered() {
     let script = Scripted {
@@ -350,11 +351,17 @@ fn proxy_hop_by_hop_filtered() {
     // фиктивные секреты — склейкой во время выполнения
     let auth = ["Bearer ", "sk-ant-", "fake-", "0123456789"].concat();
     let proxy_auth = ["Basic ", "dXNlcjpw", "YXNzd29yZA=="].concat();
+    let beta = [
+        "claude-code-test,oauth-test-capability",
+        "future-capability-test",
+    ];
     let raw = format!(
         "POST /k/{key}/claude/v1/messages HTTP/1.1\r\nHost: client.example\r\n\
          Connection: keep-alive, X-Drop-Me\r\nKeep-Alive: timeout=5\r\n\
          Proxy-Authorization: {proxy_auth}\r\nAuthorization: {auth}\r\nX-Drop-Me: 1\r\n\
-         TE: trailers\r\nUpgrade: h2c\r\nX-Keep: 1\r\nContent-Length: 2\r\n\r\n{{}}"
+         anthropic-beta: {}\r\nAnthropic-Beta: {}\r\nanthropic-version: 2023-06-01\r\n\
+         TE: trailers\r\nUpgrade: h2c\r\nX-Keep: 1\r\nContent-Length: 2\r\n\r\n{{}}",
+        beta[0], beta[1]
     );
     let r = send_raw(p.port, raw.as_bytes());
     assert_eq!(r.status, 200, "{}", r.text());
@@ -380,6 +387,14 @@ fn proxy_hop_by_hop_filtered() {
         );
     }
     assert_eq!(up.header("authorization"), Some(auth.as_str()));
+    assert_eq!(up.header("anthropic-version"), Some("2023-06-01"));
+    let got_beta: Vec<&str> = up
+        .headers
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("anthropic-beta"))
+        .map(|(_, value)| value.as_str())
+        .collect();
+    assert_eq!(got_beta, beta, "capabilities переданы без allowlist");
     assert_eq!(up.header("x-keep"), Some("1"));
     assert_eq!(up.header("host"), base.strip_prefix("http://"));
     let log = log_with(&p, "/k/***/claude/v1/messages");

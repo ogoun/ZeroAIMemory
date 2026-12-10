@@ -708,3 +708,251 @@ async fn steps_parent_registers_child_session() {
     ok(&r, StatusCode::OK);
     assert_eq!(parent_of(&a, "s-child").await, "s-parent");
 }
+
+async fn get_context(a: &Api, token: &str, session: &str) -> common::api::Resp {
+    a.tok(
+        token,
+        Method::GET,
+        &format!("/api/v1/sessions/{session}/context"),
+        None,
+    )
+    .await
+}
+
+async fn create_project(a: &Api, guid: &str) {
+    let r = a
+        .t(
+            Method::POST,
+            "/api/v1/solutions",
+            Some(json!({"agent_solution_id": guid, "name": "Пакет памяти"})),
+        )
+        .await;
+    ok(&r, StatusCode::CREATED);
+}
+
+/// Пакет содержит полные шаги, незавершённый ответ, задачи и записи проекта; повтор детерминирован.
+#[tokio::test]
+async fn context_pack_complete_and_stable() {
+    let a = api("proxy-context-complete", |_| {}).await;
+    create_project(&a, G).await;
+    let mut first = step(1, "2026-12-07T10:00:00Z");
+    first["prompt"] = json!("Полный вопрос с деталями");
+    first["answer"] = json!("Полный ответ с деталями");
+    first["calls"][0]["result_tail"] = json!("хвост результата");
+    let mut pending = step(2, "2026-12-07T10:00:05Z");
+    pending["prompt"] = json!("Продолжи работу");
+    pending["answer"] = Value::Null;
+    let r = post_steps(
+        &a,
+        &a.token,
+        "s-context",
+        json!({"agent": "codex", "solution": G, "steps": [first, pending]}),
+    )
+    .await;
+    ok(&r, StatusCode::OK);
+    for kind in ["decision", "gotcha"] {
+        let r = a
+            .t(
+                Method::POST,
+                &format!("/api/v1/spaces/{G}/entries"),
+                Some(json!({"kind": "insight", "title": format!("Запись {kind}"),
+                            "body": format!("Подробности {kind}"), "data": {"kind": kind}})),
+            )
+            .await;
+        ok(&r, StatusCode::CREATED);
+    }
+    let r = a
+        .tok_h(
+            &a.token,
+            Method::POST,
+            &format!("/api/v1/spaces/{G}/entries"),
+            Some(json!({"kind": "task", "title": "Завершить посредник",
+                        "data": {"next_step": "проверить на Kimi"}})),
+            &[("x-zam-session", "s-context")],
+        )
+        .await;
+    ok(&r, StatusCode::CREATED);
+    let task = r.json()["id"].as_str().unwrap().to_string();
+    let r = a
+        .tok_h(
+            &a.token,
+            Method::PATCH,
+            &format!("/api/v1/entries/{task}"),
+            Some(json!({"status": "in_progress"})),
+            &[("x-zam-session", "s-context"), ("if-match", "1")],
+        )
+        .await;
+    ok(&r, StatusCode::OK);
+
+    let first = get_context(&a, &a.token, "s-context").await;
+    ok(&first, StatusCode::OK);
+    let one = first.json();
+    assert_eq!(one["version"], 1);
+    assert_eq!(one["through_seq"], 2);
+    assert_eq!(one["truncated"], false);
+    assert_eq!(one["sha256"].as_str().unwrap().len(), 64);
+    let pack = one["pack"].as_str().unwrap();
+    for text in [
+        "Полный вопрос с деталями",
+        "Полный ответ с деталями",
+        "ls -la 'папка с пробелом'",
+        "хвост результата",
+        "ответ ещё не получен",
+        "Завершить посредник",
+        "проверить на Kimi",
+        "Запись decision",
+        "Подробности gotcha",
+    ] {
+        assert!(pack.contains(text), "нет {text:?} в {pack}");
+    }
+    let repeat = get_context(&a, &a.token, "s-context").await;
+    ok(&repeat, StatusCode::OK);
+    assert_eq!(repeat.json(), one);
+
+    let r = post_steps(
+        &a,
+        &a.token,
+        "s-context",
+        json!({"agent": "codex", "steps": [step(3, "2026-12-07T10:00:10Z")]}),
+    )
+    .await;
+    ok(&r, StatusCode::OK);
+    let next = get_context(&a, &a.token, "s-context").await;
+    ok(&next, StatusCode::OK);
+    assert_eq!(next.json()["through_seq"], 3);
+    assert_ne!(next.json()["sha256"], one["sha256"]);
+}
+
+/// Секреты повторно маскируются и в шагах, и в задачах, и в записях проекта.
+#[tokio::test]
+async fn context_pack_masks_every_source() {
+    let a = api("proxy-context-secrets", |_| {}).await;
+    create_project(&a, G).await;
+    let key = format!("{}{}", "AKIA", "QWERTYUIOPASDFGH");
+    let mut s = step(1, "2026-12-07T10:00:00Z");
+    s["prompt"] = json!(format!("шаг {key}"));
+    let r = post_steps(
+        &a,
+        &a.token,
+        "s-context-secret",
+        json!({"agent": "codex", "solution": G, "steps": [s]}),
+    )
+    .await;
+    ok(&r, StatusCode::OK);
+    let r = a
+        .tok_h(
+            &a.token,
+            Method::POST,
+            &format!("/api/v1/spaces/{G}/entries"),
+            Some(json!({"kind": "task", "title": format!("Задача {key}"),
+                        "data": {"next_step": format!("проверить {key}")}})),
+            &[("x-zam-session", "s-context-secret")],
+        )
+        .await;
+    ok(&r, StatusCode::CREATED);
+    let task = r.json()["id"].as_str().unwrap().to_string();
+    let r = a
+        .tok_h(
+            &a.token,
+            Method::PATCH,
+            &format!("/api/v1/entries/{task}"),
+            Some(json!({"status": "in_progress"})),
+            &[("x-zam-session", "s-context-secret"), ("if-match", "1")],
+        )
+        .await;
+    ok(&r, StatusCode::OK);
+    let r = a
+        .t(
+            Method::POST,
+            &format!("/api/v1/spaces/{G}/entries"),
+            Some(json!({"kind": "insight", "title": format!("Решение {key}"),
+                        "body": "тело", "data": {"kind": "decision"}})),
+        )
+        .await;
+    ok(&r, StatusCode::CREATED);
+    let r = get_context(&a, &a.token, "s-context-secret").await;
+    ok(&r, StatusCode::OK);
+    let text = r.text();
+    assert!(!text.contains(&key), "{text}");
+    assert!(text.contains("‹secret"), "{text}");
+}
+
+/// Жёсткий предел не разрывает UTF-8 и оставляет незавершённый последний шаг.
+#[tokio::test]
+async fn context_pack_hard_token_limit() {
+    let a = api("proxy-context-limit", |_| {}).await;
+    let steps: Vec<Value> = (1..=5)
+        .map(|i| {
+            let mut s = step(i, &format!("2026-12-07T10:00:0{i}Z"));
+            s["prompt"] = json!(format!("шаг {i}: {}", "я".repeat(20_000)));
+            s["answer"] = if i < 5 {
+                json!("длинный ответ ".repeat(1000))
+            } else {
+                Value::Null
+            };
+            s
+        })
+        .collect();
+    let r = post_steps(
+        &a,
+        &a.token,
+        "s-context-long",
+        json!({"agent": "codex", "steps": steps}),
+    )
+    .await;
+    ok(&r, StatusCode::OK);
+    let r = get_context(&a, &a.token, "s-context-long").await;
+    ok(&r, StatusCode::OK);
+    let j = r.json();
+    assert!(j["tokens"].as_u64().unwrap() <= 6000, "{j}");
+    assert_eq!(j["truncated"], true);
+    let pack = j["pack"].as_str().unwrap();
+    assert!(pack.contains("Шаг 5"), "{pack}");
+    assert!(pack.contains("ответ ещё не получен"), "{pack}");
+    assert!(pack.contains("более старые не включены"), "{pack}");
+}
+
+/// Чужой пользователь получает 404, ограниченный токен другого проекта — 403.
+#[tokio::test]
+async fn context_pack_scope() {
+    let a = api("proxy-context-scope", |_| {}).await;
+    let (uid, full) = a.new_user("владелец").await;
+    for (guid, name) in [(G, "Икс"), (G2, "Игрек")] {
+        let r = a
+            .tok(
+                &full,
+                Method::POST,
+                "/api/v1/solutions",
+                Some(json!({"agent_solution_id": guid, "name": name})),
+            )
+            .await;
+        ok(&r, StatusCode::CREATED);
+    }
+    let r = post_steps(
+        &a,
+        &full,
+        "s-context-scope",
+        json!({"agent": "codex", "solution": G2,
+               "steps": [step(1, "2026-12-07T10:00:00Z")]}),
+    )
+    .await;
+    ok(&r, StatusCode::OK);
+    let r = a
+        .adm(
+            Method::POST,
+            &format!("/api/v1/admin/users/{uid}/tokens"),
+            Some(json!({"name": "только Икс", "access": "rw",
+                        "scope": {"solutions": [G], "knowledge": false}})),
+            None,
+        )
+        .await;
+    ok(&r, StatusCode::CREATED);
+    let scoped = r.json()["plaintext"].as_str().unwrap().to_string();
+    let r = get_context(&a, &scoped, "s-context-scope").await;
+    problem(&r, StatusCode::FORBIDDEN, "token-scope");
+    let (_, other) = a.new_user("другой").await;
+    let r = get_context(&a, &other, "s-context-scope").await;
+    ok(&r, StatusCode::NOT_FOUND);
+    let r = get_context(&a, &full, "s-context-scope").await;
+    ok(&r, StatusCode::OK);
+}

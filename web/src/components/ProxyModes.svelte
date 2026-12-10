@@ -2,7 +2,7 @@
   // «Контекст агентов» проекта в «Решениях» (M9.1 §6.1, §6.3; признак `memory_proxy`; ленивый чанк
   // `routes/Solutions.svelte`): режим контекста посредника памяти для всех агентов проекта и замены
   // для Claude Code, Codex, Kimi Code. Выбор — пользователя: у каждого участника решения свой.
-  // Режимы вне `available` видны, но недоступны, с пояснением «появится на этапе 2». Сохранение —
+  // Режимы вне `available` видны, но недоступны, с пояснением. Сохранение —
   // `PUT /solutions/{guid}/proxy` всем выбором: `putProxySettings` шлёт только `default`, `agents`,
   // `limit_tokens` (тело у сервера строгое); лимиты режима `limit` здесь не правятся и уходят
   // прежними. Отказ (403, 404, 400 с пояснением сервера) — строкой у формы, у сбоя загрузки — с
@@ -16,7 +16,7 @@
     type ProxyMode,
     type ProxySettings,
   } from '../lib/api';
-  import { AGENT_LABEL, MODE_LABEL, PROXY_AGENTS, PROXY_MODES, SOON_TEXT, parseProxySettings } from '../lib/proxy';
+  import { AGENT_LABEL, MODE_LABEL, PROXY_AGENTS, PROXY_MODES, UNAVAILABLE_TEXT, parseProxySettings } from '../lib/proxy';
 
   let { guid, onexpired }: { guid: string; onexpired: () => void } = $props();
 
@@ -105,7 +105,7 @@
       {#each PROXY_MODES as m (m)}
         <label class="opt">
           <input type="radio" name="proxy-default-{guid}" value={m} bind:group={def} disabled={!avail(m)} />
-          {MODE_LABEL[m]}{#if !avail(m)}<span class="muted small">{' '}— {SOON_TEXT}</span>{/if}
+          {MODE_LABEL[m]}{#if !avail(m)}<span class="muted small">{' '}— {UNAVAILABLE_TEXT}</span>{/if}
         </label>
       {/each}
     </fieldset>
@@ -120,7 +120,7 @@
                 <select bind:value={over[a]} disabled={busy} aria-label="Режим {AGENT_LABEL[a]}">
                   <option value="">как для всех</option>
                   {#each PROXY_MODES as m (m)}
-                    <option value={m} disabled={!avail(m)}>{MODE_LABEL[m]}{avail(m) ? '' : ` — ${SOON_TEXT}`}</option>
+                    <option value={m} disabled={!avail(m)}>{MODE_LABEL[m]}{avail(m) ? '' : ` — ${UNAVAILABLE_TEXT}`}</option>
                   {/each}
                 </select>
               </td>
