@@ -58,6 +58,7 @@ pub mod agents;
 pub mod agents_file;
 pub mod autostart;
 pub mod classify;
+pub mod context;
 pub mod control;
 pub mod decode;
 pub mod history;
@@ -130,11 +131,11 @@ pub enum ProxyCmd {
         agent: Option<AgentArg>,
     },
     /// Режимы контекста проекта текущего каталога; с агентом и режимом — сменить замену агента
-    /// (этап 1: normal; менять — только в WebUI: токену сервер отвечает 403, будет подсказка)
+    /// (менять — только в WebUI: токену сервер отвечает 403, будет подсказка)
     Mode {
         /// Агент: claude-code (claude), codex, kimi-code (kimi)
         agent: Option<String>,
-        /// Режим: normal (limit и memory — с этапа 2)
+        /// Режим: normal, limit или memory
         mode: Option<String>,
         #[command(flatten)]
         common: Common,

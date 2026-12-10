@@ -32,6 +32,7 @@
 //!   413, 431, 503) — `shutdown(Write)` и дочитывание входа клиента, не дольше [`LINGER_WAIT`] и
 //!   не больше [`LINGER_BYTES`]: закрытие с непрочитанными байтами — RST, и клиент получил бы
 //!   сбой соединения вместо ответа.
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
@@ -42,21 +43,26 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use super::agents_file::AgentsCache;
-use super::classify;
+use super::classify::{self, classify_body};
+use super::context;
 use super::control::{self, RunInfo, Stats, Traffic, VERSION, bump, write_run};
+use super::decode;
 use super::http::{self, BODY_MAX, HttpError, ReqHead, error_json};
 use super::log::log;
 use super::net::{self, NetCache};
-use super::paths::{ProxyPaths, try_lock_file};
+use super::paths::{ProxyPaths, hex16, try_lock_file};
 use super::pipeline::{self, Job, PipelineOut, PipelineTx};
 use super::project::Projects;
 use super::record::{self, RecordStats, RecorderOpts};
 use super::route::{self, Route, RouteError};
-use super::settings;
+use super::settings::{self, ModeSource};
+use super::state::SessionState;
+use super::step;
 use super::tap::{self, ProtoTap};
-use super::upstream::{self, NullTap};
+use super::upstream::{self, Forwarded, NullTap, Tap};
 use crate::client::{CliError, EXIT_CONFIG, EXIT_CONFLICT};
 use crate::cmd::hook::procs;
+use zam_core::proxy::ProxyMode;
 
 /// Наибольшее число открытых соединений (§10.1).
 pub const MAX_CONN: usize = 256;
@@ -122,8 +128,8 @@ pub(crate) trait Handler: Send + Sync {
 /// или напрямую.
 ///
 /// Запрос к модели ([`pipeline::is_model_call`]) идёт с отводом [`ProtoTap`] (разбор копии
-/// ответа); до передачи — место подмены тела режимом сессии ([`settings::intercept`], этап 2;
-/// на этапе 1 тело уходит как пришло); после передачи — в том числе оборванной клиентом —
+/// ответа); до передачи режим `memory` пересобирает его контекст, а режимы `memory` и `limit`
+/// обслуживают сжатие локально ([`context`]); после передачи — в том числе оборванной клиентом —
 /// запрос и итог разбора уходят заданием в поток разбора ([`pipeline`]) без ожидания. Итоги
 /// разбора получает [`record::sink`]: шаг или расход — в поток записи на сервер zam
 /// ([`record`]); класс запроса — в счётчик [`Traffic`] ([`counted`]). Прочие запросы — с
@@ -139,6 +145,13 @@ struct AgentRoutes {
     pipeline: RwLock<Option<PipelineTx>>,
     /// Запросы к модели для `/_zam/status`.
     traffic: Arc<Traffic>,
+    projects: Arc<Projects>,
+    modes: Arc<ModeSource>,
+    /// Общее состояние перехвата и потока разбора; сеть выполняется вне его замка.
+    sessions: Mutex<HashMap<String, Arc<Mutex<SessionState>>>>,
+    home: PathBuf,
+    env: Vec<(String, String)>,
+    closed: Arc<AtomicBool>,
 }
 
 /// Получатель итогов разбора `sink` со счётом класса запроса в `traffic` (задача 11).
@@ -175,11 +188,15 @@ impl AgentRoutes {
         );
         // регистрации сессий — общие у режимов проекта и получателя итогов
         let projects = Arc::new(Projects::new(paths.clone()));
+        let modes = Arc::new(ModeSource::for_serve(
+            paths.clone(),
+            home.to_path_buf(),
+            features,
+        ));
         let sink = counted(
             record::sink(paths.clone(), Arc::clone(&projects), tx),
             Arc::clone(&traffic),
         );
-        let modes = settings::modes_fn(paths.clone(), projects, home.to_path_buf(), features);
         AgentRoutes {
             key: key.to_string(),
             paths: paths.clone(),
@@ -187,11 +204,56 @@ impl AgentRoutes {
             net: NetCache::new(home, net::process_env(), paths),
             pipeline: RwLock::new(Some(pipeline::spawn_pipeline(
                 paths.clone(),
-                modes,
                 sink,
-                closed,
+                Arc::clone(&closed),
             ))),
             traffic,
+            projects,
+            modes,
+            sessions: Mutex::new(HashMap::new()),
+            home: home.to_path_buf(),
+            env: crate::cmd::zam_env(),
+            closed,
+        }
+    }
+
+    fn session(&self, hex: &str) -> Arc<Mutex<SessionState>> {
+        let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+        if sessions.len() >= 1024
+            && !sessions.contains_key(hex)
+            && let Some(key) = sessions.keys().next().cloned()
+        {
+            sessions.remove(&key);
+        }
+        Arc::clone(
+            sessions
+                .entry(hex.to_string())
+                .or_insert_with(|| Arc::new(Mutex::new(SessionState::load(&self.paths, hex)))),
+        )
+    }
+
+    fn save_session(&self, hex: &str, state: &Arc<Mutex<SessionState>>) {
+        if self.closed.load(Ordering::SeqCst) {
+            return;
+        }
+        let st = state.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Err(e) = st.save(&self.paths, hex) {
+            log(
+                &self.paths,
+                &format!("состояние сессии {hex} не записано: {}", e.kind()),
+            );
+        }
+    }
+
+    fn send_job(&self, job: Job) {
+        // постановка в очередь не ждёт (`try_send`); закрытая очередь — шаг не пишется
+        if let Some(q) = self
+            .pipeline
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+        {
+            q.send(job);
         }
     }
 }
@@ -257,15 +319,247 @@ impl Handler for AgentRoutes {
         };
         let via_proxy = ua.config().proxy().is_some();
         let fw = if pipeline::is_model_call(agent, &head.method, &rest) {
-            let info = classify::classify_headers(agent, &head.headers);
+            let mut info = classify::classify_headers(agent, &head.headers);
             let started_at = crate::cmd::hook::cache::now_rfc3339();
             let t0 = Instant::now();
             let mut tap = ProtoTap::new(agent, tap::COPY_MAX);
-            // подмена запроса режимом сессии (этап 2); при «Обычном» — тело как пришло
-            let swapped = settings::intercept_state(&self.paths, &info)
-                .and_then(|(st, mode)| settings::intercept(&head, &body, &st, mode));
-            let up = swapped.as_deref().unwrap_or(&body);
-            let sent = upstream::forward(&ua, &url, &head, up, out, &mut tap, !keep);
+            let encoding = head
+                .header("content-encoding")
+                .and_then(|v| std::str::from_utf8(v).ok())
+                .filter(|v| !v.is_empty());
+            let parse_json = || {
+                decode::decode(encoding, &body, pipeline::BODY_PLAIN_MAX)
+                    .ok()
+                    .and_then(|plain| serde_json::from_slice::<serde_json::Value>(&plain).ok())
+            };
+            // Обычный Claude и Codex с id в заголовке идут вверх без распаковки тела. Kimi и Codex
+            // без id разбираются для привязки сессии; выбранные режимы и свои маркеры — ниже.
+            let mut json = (agent == crate::cmd::hook::Agent::Kimi
+                || (agent == crate::cmd::hook::Agent::Codex && info.session_id.is_none()))
+            .then(parse_json)
+            .flatten();
+            if let Some(value) = &json {
+                classify_body(&mut info, &head.headers, value);
+            }
+            let session_hex = info.session_id.as_deref().map(|s| hex16(agent.name(), s));
+            let state = session_hex.as_ref().map(|hex| self.session(hex));
+            let registration = self.projects.lookup_for(&info);
+            let modes = registration
+                .as_ref()
+                .map(|reg| self.modes.modes(reg))
+                .unwrap_or_default();
+            let (mode, previous, blocked, unsupported) = if let Some(state) = &state {
+                let mut st = state.lock().unwrap_or_else(PoisonError::into_inner);
+                let boundary = step::new_turn(&st, &info);
+                let was_unsupported = st.mode_unsupported;
+                let mode = settings::mode_at_turn(&mut st, &info, &modes);
+                let unsupported = (was_unsupported.is_none())
+                    .then_some(st.mode_unsupported)
+                    .flatten();
+                if boundary {
+                    if let Some(key) = &info.turn_key {
+                        st.turn_key = Some(key.clone());
+                    }
+                    st.compactions_in_turn = 0;
+                }
+                let blocked = !boundary && st.epoch.as_ref().is_some_and(|e| e.disabled);
+                let previous = st.epoch.as_ref().filter(|e| !e.disabled).cloned();
+                if mode == ProxyMode::Normal {
+                    st.epoch = None;
+                }
+                (mode, previous, blocked, unsupported)
+            } else {
+                (ProxyMode::Normal, None, false, None)
+            };
+            let restore = agent == crate::cmd::hook::Agent::Codex
+                && state.as_ref().is_some_and(|state| {
+                    state
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .local_packs
+                });
+            if json.is_none() && (mode != ProxyMode::Normal || restore) {
+                json = parse_json();
+                if let Some(value) = &json {
+                    classify_body(&mut info, &head.headers, value);
+                }
+            }
+            let compaction_reserved = mode != ProxyMode::Normal
+                && info.compaction
+                && info.sub_id.is_none()
+                && !blocked
+                && state.as_ref().is_some_and(|state| {
+                    let mut st = state.lock().unwrap_or_else(PoisonError::into_inner);
+                    let reserved = st.compactions_in_turn < 3;
+                    if reserved {
+                        st.compactions_in_turn += 1;
+                    }
+                    reserved
+                });
+            if let (Some(hex), Some(mode)) = (&session_hex, unsupported) {
+                log(&self.paths, &settings::unsupported_line(hex, mode));
+            }
+
+            let restored = match (agent, json.as_ref()) {
+                (crate::cmd::hook::Agent::Codex, Some(value)) => {
+                    context::restore_codex(value, |id| context::load_pack(&self.paths, id))
+                }
+                _ => None,
+            };
+            let working = restored.as_ref().or(json.as_ref());
+            let encode_body = |value: &serde_json::Value| {
+                serde_json::to_vec(value)
+                    .ok()
+                    .and_then(|plain| decode::encode(encoding, &plain).ok())
+            };
+            let mut swapped = restored.as_ref().and_then(encode_body);
+            if mode == ProxyMode::Memory
+                && !blocked
+                && let Some(value) = working
+            {
+                let reg = registration.clone();
+                let session_id = info.session_id.clone();
+                let rewrite = context::rewrite(agent, value, &info, previous.as_ref(), |dropped| {
+                    let local = context::build_pack(agent, dropped, |id| {
+                        context::load_pack(&self.paths, id)
+                    });
+                    let server = match (reg.as_ref(), session_id.as_deref()) {
+                        (Some(reg), Some(id)) => {
+                            match settings::fetch_context(reg, id, &self.env, &self.home) {
+                                Ok(pack) if pack.version == 1 && !pack.pack.trim().is_empty() => {
+                                    Some(pack)
+                                }
+                                Ok(_) => {
+                                    log(
+                                        &self.paths,
+                                        "пакет памяти сервера пропущен: незнакомая версия или пустой пакет",
+                                    );
+                                    None
+                                }
+                                Err(e) => {
+                                    log(
+                                        &self.paths,
+                                        &format!(
+                                            "пакет памяти сервера не получен: {e}; используется локальная выжимка"
+                                        ),
+                                    );
+                                    None
+                                }
+                            }
+                        }
+                        _ => None,
+                    };
+                    let through_seq = server.as_ref().map_or(0, |pack| pack.through_seq);
+                    Some(context::FetchedPack {
+                        pack: context::merge_packs(
+                            server.as_ref().map(|pack| pack.pack.as_str()),
+                            &local,
+                        ),
+                        through_seq,
+                    })
+                });
+                if let Some(rewrite) = rewrite
+                    && let Some(bytes) = encode_body(&rewrite.body)
+                {
+                    swapped = Some(bytes);
+                    if let Some(state) = &state {
+                        state.lock().unwrap_or_else(PoisonError::into_inner).epoch =
+                            Some(rewrite.epoch);
+                    }
+                }
+            }
+            let local = if compaction_reserved {
+                working.and_then(|value| {
+                    context::local_compaction(agent, value, |id| {
+                        context::load_pack(&self.paths, id)
+                    })
+                    .and_then(|reply| {
+                        if let Some(id) = &reply.pack_id
+                            && let Err(e) = context::save_pack(&self.paths, &reply.pack)
+                        {
+                            log(
+                                &self.paths,
+                                &format!("пакет локального сжатия {id} не записан: {}", e.kind()),
+                            );
+                            return None;
+                        }
+                        if reply.pack_id.is_some()
+                            && let Some(state) = &state
+                        {
+                            state
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .local_packs = true;
+                        }
+                        Some(reply)
+                    })
+                })
+            } else {
+                None
+            };
+            if let (Some(hex), Some(state)) = (&session_hex, &state) {
+                self.save_session(hex, state);
+            }
+
+            let (sent, fw) = if let Some(local) = local {
+                let headers = vec![("Content-Type".to_string(), "text/event-stream".to_string())];
+                tap.head(200, &headers);
+                tap.chunk(&local.sse);
+                tap.end(true);
+                let sent =
+                    http::write_response(out, 200, "text/event-stream", &[], &local.sse, !keep);
+                let ms = u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX);
+                (
+                    sent,
+                    Forwarded {
+                        status: 200,
+                        ttfb_ms: ms,
+                        total_ms: ms,
+                        complete: true,
+                        upstream_error: None,
+                        fallback: false,
+                    },
+                )
+            } else {
+                match upstream::forward_with_retry(
+                    &ua,
+                    &url,
+                    &head,
+                    &body,
+                    swapped.as_deref(),
+                    out,
+                    &mut tap,
+                    !keep,
+                ) {
+                    Ok(fw) => (Ok(()), fw),
+                    Err(e) => (
+                        Err(e),
+                        Forwarded {
+                            status: 0,
+                            ttfb_ms: 0,
+                            total_ms: 0,
+                            complete: false,
+                            upstream_error: None,
+                            fallback: false,
+                        },
+                    ),
+                }
+            };
+            if fw.fallback
+                && let (Some(hex), Some(state)) = (&session_hex, &state)
+            {
+                {
+                    let mut st = state.lock().unwrap_or_else(PoisonError::into_inner);
+                    if let Some(epoch) = st.epoch.as_mut().filter(|epoch| {
+                        info.turn_key
+                            .as_ref()
+                            .is_some_and(|key| epoch.turn_key == *key)
+                    }) {
+                        epoch.disabled = true;
+                    }
+                }
+                self.save_session(hex, state);
+            }
             let job = Job {
                 agent,
                 head_headers: pipeline::job_headers(&head.headers),
@@ -274,17 +568,13 @@ impl Handler for AgentRoutes {
                 tap: tap.finish(),
                 started_at,
                 ms: u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX),
+                state,
+                mode,
+                compaction_reserved,
             };
-            // постановка в очередь не ждёт (`try_send`); закрытая очередь — шаг не пишется
-            if let Some(q) = self
-                .pipeline
-                .read()
-                .unwrap_or_else(PoisonError::into_inner)
-                .as_ref()
-            {
-                q.send(job);
-            }
-            sent?
+            self.send_job(job);
+            sent?;
+            fw
         } else {
             upstream::forward(&ua, &url, &head, &body, out, &mut NullTap, !keep)?
         };

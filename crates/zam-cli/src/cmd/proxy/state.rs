@@ -1,6 +1,6 @@
 //! Состояние сессии посредника на диске `~/.zeroaimemory/proxy/sessions/<hex16>.json`
 //! (M9.1 §7.5, §10.3, §11): номер шага, ветки истории, вызовы без результата, ход, режим, счётчик
-//! сжатий хода и место под эпоху этапа 2.
+//! сжатий хода и эпоху сформированного контекста.
 //!
 //! - Формат — с полем `v` ([`STATE_V`]). Нет файла, он больше [`STATE_MAX`], не разбирается или
 //!   другой версии — новое состояние: посредник работает дальше, сессия начинается заново.
@@ -39,6 +39,26 @@ pub struct PendingCall {
     pub args: String,
 }
 
+/// Неизменная голова и пакет памяти одного хода. Хвост текущего хода каждый раз берётся из запроса.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Epoch {
+    /// Индекс элемента исходного массива истории, с которого начинается текущий запрос.
+    pub anchor: usize,
+    /// Число элементов неизменной головы запроса.
+    pub head_n: usize,
+    /// SHA-256 канонической формы головы: смена клиента начинает новую эпоху.
+    pub head_sha256: String,
+    /// Ключ хода, для которого собрана эпоха.
+    pub turn_key: String,
+    /// Сформированный и замаскированный пакет памяти.
+    pub pack: String,
+    /// Последний серверный шаг, включённый в пакет.
+    pub through_seq: u64,
+    /// Отказ API на переписанном запросе: до следующего хода отправлять оригинал.
+    pub disabled: bool,
+}
+
 /// Состояние сессии (модуль).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -59,12 +79,14 @@ pub struct SessionState {
     /// Режим проекта вне [`zam_core::proxy::AVAILABLE`], впервые встреченный в сессии: сессия
     /// работает как «Обычный», строка в журнал о нём уже есть (одна на сессию, M9.1 §6.1).
     pub mode_unsupported: Option<ProxyMode>,
-    /// Запросы сжатия в текущем ходу — задел стража цикла этапа 2 (§11).
+    /// Локальные сжатия в текущем ходу; сверх трёх запрос передаётся API.
     pub compactions_in_turn: u32,
+    /// У Codex есть локальные пакеты: в обычном режиме тело разбирается для восстановления маркеров.
+    pub local_packs: bool,
     /// Время начала последнего шага, RFC 3339 UTC.
     pub last_at: String,
-    /// Эпоха этапа 2 (§11): якорь, голова, пакет; на этапе 1 — `None`.
-    pub epoch: Option<Value>,
+    /// Эпоха сформированного контекста; в обычном режиме — `None`.
+    pub epoch: Option<Epoch>,
 }
 
 impl Default for SessionState {
@@ -78,6 +100,7 @@ impl Default for SessionState {
             mode: ProxyMode::Normal,
             mode_unsupported: None,
             compactions_in_turn: 0,
+            local_packs: false,
             last_at: String::new(),
             epoch: None,
         }
@@ -190,8 +213,17 @@ mod tests {
             }],
             turn_key: Some("turn-fx-1".to_string()),
             compactions_in_turn: 2,
+            local_packs: true,
             last_at: "2026-12-07T10:00:00Z".to_string(),
-            epoch: Some(serde_json::json!({"anchor": 3})),
+            epoch: Some(Epoch {
+                anchor: 3,
+                head_n: 2,
+                head_sha256: "abcd".to_string(),
+                turn_key: "turn-fx-1".to_string(),
+                pack: "<session-memory version=\"1\">память</session-memory>".to_string(),
+                through_seq: 7,
+                disabled: false,
+            }),
             ..SessionState::default()
         };
         st.save(&p, hex).unwrap();

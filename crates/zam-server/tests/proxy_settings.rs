@@ -161,7 +161,7 @@ async fn session_start(a: &Api, solution: Option<&str>) -> Value {
     r.json()
 }
 
-/// §6.1: нет строки — «Обычный» у всех трёх агентов, `rev` 0, доступен только `normal`; без
+/// §6.1: нет строки — «Обычный» у всех трёх агентов, `rev` 0, доступны все режимы этапа 2; без
 /// `solution` и с не-GUID — 400, незнакомый параметр — 400; решения нет в реестре — 404.
 #[tokio::test]
 async fn get_default_normal() {
@@ -176,7 +176,7 @@ async fn get_default_normal() {
             "agents": {},
             "modes": {"claude-code": "normal", "codex": "normal", "kimi-code": "normal"},
             "limit_tokens": {},
-            "available": ["normal"],
+            "available": ["normal", "limit", "memory"],
             "rev": 0
         })
     );
@@ -258,21 +258,20 @@ async fn put_normal_ok_then_get() {
     );
 }
 
-/// §6.1: на этапе 1 `available = ["normal"]` — `limit` и `memory` (и в замене агента) — 400 с
-/// пояснением «появится на этапе 2»; незнакомый агент и незнакомый режим — 400; ничего не
-/// записано.
+/// §6.1: `limit` и `memory` (в том числе в замене агента) сохраняются и попадают в аудит;
+/// незнакомый агент и незнакомый режим — 400 без изменения выбора, ревизии и аудита.
 #[tokio::test]
-async fn put_limit_400_stage2_text() {
+async fn put_stage2_modes_ok_unknown_400() {
     let a = server("put-limit").await;
+    for (rev, body) in [
+        (1, json!({"default": "limit"})),
+        (2, json!({"agents": {"codex": "memory"}})),
+    ] {
+        let r = a.adm(Method::PUT, &put_uri(), Some(body), None).await;
+        ok(&r, StatusCode::OK);
+        assert_eq!(r.json()["rev"], rev);
+    }
     for (body, text) in [
-        (
-            json!({"default": "limit"}),
-            "режим «limit» появится на этапе 2",
-        ),
-        (
-            json!({"agents": {"codex": "memory"}}),
-            "режим «memory» появится на этапе 2",
-        ),
         (json!({"agents": {"gemini": "normal"}}), "незнакомый агент"),
         (json!({"default": "turbo"}), "некорректное тело"),
     ] {
@@ -282,8 +281,15 @@ async fn put_limit_400_stage2_text() {
         ok(&r, StatusCode::BAD_REQUEST);
         assert!(r.text().contains(text), "{body}: {}", r.text());
     }
-    assert_eq!(get_settings(&a, &a.token, G).await.json()["rev"], 0);
-    assert!(audits(&a).await.is_empty());
+    let j = get_settings(&a, &a.token, G).await.json();
+    assert_eq!(j["rev"], 2);
+    assert_eq!(j["default"], "normal");
+    assert_eq!(j["agents"], json!({"codex": "memory"}));
+    assert_eq!(
+        j["modes"],
+        json!({"claude-code": "normal", "codex": "memory", "kimi-code": "normal"})
+    );
+    assert_eq!(audits(&a).await.len(), 2);
 }
 
 /// Решение контроллера M9.1: тело `PUT` — весь выбор, разбор строгий. Незнакомое поле (опечатка
@@ -416,7 +422,7 @@ async fn recall_session_start_has_hooks_proxy() {
     assert_eq!(
         j["hooks"]["proxy"],
         json!({"modes": {"default": "normal", "agents": {}, "limit_tokens": {}},
-               "available": ["normal"]}),
+               "available": ["normal", "limit", "memory"]}),
         "{j}"
     );
     let r = a

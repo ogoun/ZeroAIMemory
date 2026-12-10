@@ -13,7 +13,9 @@
 //! - **Запрос** ([`forward`]): заголовки как есть, кроме hop-by-hop (`Connection` и названные в
 //!   нём, `Keep-Alive`, `Proxy-*`, `TE`, `Trailer`, `Transfer-Encoding`, `Upgrade`); `Host` —
 //!   вышестоящий, `Content-Length` пересчитывается, `Expect` не передаётся (`100 Continue` уже
-//!   ответил приём). Тело — побайтно, включая zstd у Codex.
+//!   ответил приём). Обычный `forward` передаёт тело побайтно, включая zstd у Codex. Режим
+//!   «Чистая память» может пересобрать его; при ответе API 400/422 посредник один раз отправляет
+//!   исходное тело, не показывая клиенту первый ответ.
 //! - **Ответ**: статус и заголовки как есть, кроме hop-by-hop; тело — потоком: каждый прочитанный
 //!   кусок сразу уходит клиенту (с `Content-Length` вверху — тем же `Content-Length`, иначе
 //!   `chunked`), затем его копия — отводу [`Tap`] (у запроса к модели — разбор
@@ -83,6 +85,8 @@ pub struct Forwarded {
     /// Ответ — не от API, а от посредника (502, 400): вид сбоя для журнала, без значений
     /// **[решение исполнителя M9.1]**.
     pub upstream_error: Option<String>,
+    /// Переписанный запрос отклонён API; клиенту отправлен оригинал.
+    pub fallback: bool,
 }
 
 /// Агент ureq для передачи вверх (модуль): `proxy` — HTTP(S)-прокси агента ([`super::net`]),
@@ -152,6 +156,7 @@ fn own_reply(
         total_ms: ms,
         complete: true,
         upstream_error: Some(code.to_string()),
+        fallback: false,
     })
 }
 
@@ -210,6 +215,22 @@ pub fn forward(
     tap: &mut dyn Tap,
     close: bool,
 ) -> std::io::Result<Forwarded> {
+    forward_with_retry(agent, url, head, body, None, out, tap, close)
+}
+
+/// Передать переписанное тело, если оно есть. Ответ API 400/422 на такое тело не попадает
+/// клиенту и отводу: ровно один раз отправляется оригинал.
+#[allow(clippy::too_many_arguments)]
+pub fn forward_with_retry(
+    agent: &ureq::Agent,
+    url: &str,
+    head: &ReqHead,
+    original: &[u8],
+    rewritten: Option<&[u8]>,
+    out: &mut TcpStream,
+    tap: &mut dyn Tap,
+    close: bool,
+) -> std::io::Result<Forwarded> {
     let t0 = Instant::now();
     let Ok(uri) = url.parse::<Uri>() else {
         let msg = "неверный вышестоящий адрес в ~/.zeroaimemory/proxy/agents.json";
@@ -219,7 +240,7 @@ pub fn forward(
         return own_reply(out, tap, t0, 400, "bad_request", "неверный метод", close);
     };
     let listed = head.tokens("connection");
-    let mut b = ureq::http::Request::builder().method(method).uri(uri);
+    let mut headers = Vec::new();
     for (name, value) in &head.headers {
         let drop = hop_by_hop(name, &listed)
             || ["host", "content-length", "expect"]
@@ -242,19 +263,28 @@ pub fn forward(
                 close,
             );
         };
-        b = b.header(n, v);
+        headers.push((n, v));
     }
     // тело — если клиент его обозначил (`Content-Length`, в том числе 0, или `chunked`): иначе
     // ureq не добавляет `Content-Length: 0` к GET
     let framed =
         head.header("content-length").is_some() || head.header("transfer-encoding").is_some();
     let watch = Watch::start(out);
-    let sent = if framed {
-        b.body(body).map(|r| agent.run(r))
-    } else {
-        b.body(()).map(|r| agent.run(r))
+    let send = |body: &[u8]| {
+        let mut b = ureq::http::Request::builder()
+            .method(method.clone())
+            .uri(uri.clone());
+        for (name, value) in &headers {
+            b = b.header(name.clone(), value.clone());
+        }
+        if framed {
+            b.body(body).map(|r| agent.run(r))
+        } else {
+            b.body(()).map(|r| agent.run(r))
+        }
     };
-    let resp = match sent {
+    let sent = send(rewritten.unwrap_or(original));
+    let mut resp = match sent {
         Err(_) => {
             return own_reply(out, tap, t0, 400, "bad_request", "запрос не собран", close);
         }
@@ -271,6 +301,28 @@ pub fn forward(
         }
         Ok(Ok(r)) => r,
     };
+    let mut fallback = false;
+    if rewritten.is_some() && matches!(resp.status().as_u16(), 400 | 422) {
+        drop(resp);
+        resp = match send(original) {
+            Err(_) => {
+                return own_reply(out, tap, t0, 400, "bad_request", "запрос не собран", close);
+            }
+            Ok(Err(_)) if watch.gone() => {
+                tap.end(false);
+                return Err(client_gone());
+            }
+            Ok(Err(e)) => {
+                let kind = failure_kind(&e);
+                let msg = format!("API модели недоступен ({kind})");
+                let mut fw = own_reply(out, tap, t0, 502, "upstream", &msg, close)?;
+                fw.upstream_error = Some(kind);
+                return Ok(fw);
+            }
+            Ok(Ok(r)) => r,
+        };
+        fallback = true;
+    }
     let ttfb_ms = elapsed_ms(t0);
     let status = resp.status().as_u16();
     let (parts, resp_body) = resp.into_parts();
@@ -378,6 +430,7 @@ pub fn forward(
         total_ms: elapsed_ms(t0),
         complete,
         upstream_error: None,
+        fallback,
     })
 }
 

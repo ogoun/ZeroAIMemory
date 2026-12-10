@@ -462,6 +462,7 @@ fn service_routes(cfg: &ServerConfig) -> Router<AppState> {
                 .post(proxy_steps::add)
                 .layer(DefaultBodyLimit::max(proxy_steps::STEPS_BODY_MAX)),
         )
+        .route("/api/v1/sessions/{id}/context", get(proxy_steps::context))
         .route(
             "/api/v1/usage/models",
             get(proxy_steps::usage).post(proxy_steps::add_usage),

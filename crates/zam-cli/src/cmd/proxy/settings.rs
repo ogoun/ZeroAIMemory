@@ -1,6 +1,6 @@
 //! Режим контекста проекта у посредника памяти (M9.1 §6.1, §6.2, §11): откуда посредник берёт
-//! режимы проекта ([`ModeSource`]), когда новый режим вступает в силу ([`mode_at_turn`]), подмена
-//! запроса режимом ([`intercept`]) и команда `zam proxy mode` ([`run_mode`]).
+//! режимы проекта ([`ModeSource`]), когда новый режим вступает в силу ([`mode_at_turn`]), получение
+//! пакета памяти ([`fetch_context`]) и команда `zam proxy mode` ([`run_mode`]).
 //!
 //! - **Источник режимов** ([`ModeSource`], §6.2) отвечает сразу, без сети: последний ответ
 //!   сервера, его нет — режимы регистрации сессии (`modes`, их пишет хук по ответу
@@ -28,12 +28,12 @@
 //! - **Граница хода** ([`mode_at_turn`]) — та же, что у шагов **[решение контроллера M9.1]**:
 //!   запрос главной ветки с новым ключом хода или с признаком начала хода (Kimi Code
 //!   `step_reason=turn_start` и при прежнем `user_input_id`). Посреди хода и у субагентов режим
-//!   прежний: смена посреди эпохи теряет рассуждения модели (§6.2). Режим вне [`AVAILABLE`]
-//!   (значение пришло после отката с этапа 2) — «Обычный» и одна строка в журнал на сессию
+//!   прежний: смена посреди эпохи теряет рассуждения модели (§6.2). Незнакомый этой версии режим
+//!   вне [`AVAILABLE`] — «Обычный» и одна строка в журнал на сессию
 //!   (§6.1).
-//! - **Подмена запроса** ([`intercept`]) — место режимов `limit` и `memory` этапа 2: на этапе 1
-//!   ([`AVAILABLE`] — только «Обычный») состояние сессии не читается ([`intercept_state`]), тело
-//!   уходит вверх как пришло.
+//! - **Пакет памяти** ([`fetch_context`]) получает перехват при создании эпохи: короткий общий
+//!   срок, без повторов и вне замка состояния сессии. При сбое перехват использует локальную
+//!   выжимку исходного запроса.
 //! - **`zam proxy mode [агент режим]`** ([`run_mode`]) — режимы проекта текущего каталога
 //!   (`GET /proxy/settings`); с агентом и режимом — правка замены агента (`PUT
 //!   /solutions/{guid}/proxy` со всем выбором). Менять режим — только в WebUI: правку сервер
@@ -46,13 +46,12 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
-use zam_core::proxy::{AGENTS, AVAILABLE, FEATURE, ProjectModes, ProxyMode};
+use zam_core::proxy::{AGENTS, AVAILABLE, FEATURE, ProjectModes, ProxyMode, SessionContext};
 
 use super::classify::ReqInfo;
-use super::http::ReqHead;
 use super::log::log;
-use super::paths::{ProxyPaths, hex16};
-use super::project::{Projects, Registration};
+use super::paths::ProxyPaths;
+use super::project::Registration;
 use super::record;
 use super::state::SessionState;
 use super::step::new_turn;
@@ -64,6 +63,8 @@ pub const MODES_TTL: Duration = Duration::from_secs(60);
 /// Срок обновления режимов одного корня — признак сервера и `GET /proxy/settings` вместе
 /// **[решение контроллера M9.1]**: зависший сервер одного корня не держит остальные дольше.
 pub const MODES_DEADLINE: Duration = Duration::from_secs(10);
+/// Срок получения пакета памяти новой эпохи: сбой сервера не должен задерживать запрос агента.
+const CONTEXT_DEADLINE: Duration = Duration::from_secs(2);
 /// Предел числа запомненных корней **[решение исполнителя M9.1]**: сверх — забываются все, кроме
 /// корней с запросом в полёте.
 const KNOWN_MAX: usize = 1024;
@@ -77,10 +78,6 @@ pub const PUT_HINT: &str = "менять режим — в WebUI: Решения
 /// в потоке разбора): `Ok(Some)` — режимы; `Ok(None)` — у сервера режимов нет (без признака
 /// `memory_proxy` или 404); `Err` — сбой, текст для журнала.
 pub type Fetch = Box<dyn FnMut(&Registration) -> Result<Option<ProjectModes>, String> + Send>;
-
-/// Режимы проекта запроса для потока разбора ([`super::pipeline::spawn_pipeline`]): вызывается у
-/// каждого запроса, ответ — сразу.
-pub type ModesFn = Box<dyn FnMut(&ReqInfo) -> ProjectModes + Send>;
 
 /// Ключ режимов — корень и решение регистрации **[решение исполнителя M9.1]**: у корней одного
 /// решения могут быть разные настройки сервера и токена.
@@ -168,15 +165,6 @@ impl ModeSource {
         }
         out
     }
-
-    /// Режимы проекта запроса `info` (модуль): регистрация сессии из `projects`; её нет —
-    /// «Обычный» без запроса.
-    pub fn modes_for(&self, projects: &Projects, info: &ReqInfo) -> ProjectModes {
-        match projects.lookup_for(info) {
-            Some(reg) => self.modes(&reg),
-            None => ProjectModes::default(),
-        }
-    }
 }
 
 /// Поток обновления режимов: запросы очереди `rx` по порядку, итог — в `known` (следующее
@@ -230,18 +218,6 @@ fn refresh_loop(
             log(paths, &l);
         }
     }
-}
-
-/// Режимы проекта для потока разбора `serve`: источник [`ModeSource::for_serve`], регистрации —
-/// общие с получателем итогов, признак серверов `features` — общий с записью.
-pub fn modes_fn(
-    paths: ProxyPaths,
-    projects: Arc<Projects>,
-    home: PathBuf,
-    features: record::Features,
-) -> ModesFn {
-    let src = ModeSource::for_serve(paths, home, features);
-    Box::new(move |info: &ReqInfo| src.modes_for(&projects, info))
 }
 
 /// Тестовая подмена срока свежести режимов ([`ModeSource::for_serve`]).
@@ -319,7 +295,7 @@ pub fn modes_of(v: &Value) -> Result<ProjectModes, String> {
 /// Действующий режим сессии `st` у запроса `info` с режимами проекта `modes` (модуль): новый
 /// режим принимается только на границе хода ([`new_turn`]: главная ветка, новый ключ хода или
 /// признак начала хода), иначе — прежний `st.mode`. Режим вне [`AVAILABLE`] — «Обычный»; первый
-/// такой режим сессии отмечается в `st.mode_unsupported` (строку в журнал пишет поток разбора).
+/// такой режим сессии отмечается в `st.mode_unsupported` (строку в журнал пишет перехват).
 pub fn mode_at_turn(st: &mut SessionState, info: &ReqInfo, modes: &ProjectModes) -> ProxyMode {
     // [решение контроллера M9.1] граница хода — общая с шагами (`step::new_turn`)
     if !new_turn(st, info) {
@@ -337,39 +313,30 @@ pub fn mode_at_turn(st: &mut SessionState, info: &ReqInfo, modes: &ProjectModes)
     st.mode
 }
 
+/// Пакет памяти сессии для новой эпохи. Сеть выполняет вызывающий вне замка состояния;
+/// сбой сервера обрабатывается локальной выжимкой запроса.
+pub fn fetch_context(
+    reg: &Registration,
+    session_id: &str,
+    env: &[(String, String)],
+    home: &Path,
+) -> Result<SessionContext, String> {
+    let (mut client, _) = record::session_client(reg, env, home)?;
+    client.set_timeouts(Timeouts::Deadline(Instant::now() + CONTEXT_DEADLINE));
+    client.set_retry(Retry::Off);
+    let value = client
+        .get(&format!("/sessions/{session_id}/context"), &[])
+        .and_then(read_json)
+        .map_err(|e| record::clean(&e.msg))?;
+    serde_json::from_value(value).map_err(|e| format!("неверный пакет памяти сервера: {e}"))
+}
+
 /// Строка журнала о режиме `m` вне [`AVAILABLE`] у сессии `hex` (§6.1).
 pub fn unsupported_line(hex: &str, m: ProxyMode) -> String {
     format!(
         "сессия {hex}: режим «{}» не поддерживается этой версией посредника — работает «Обычный»",
         m.as_str()
     )
-}
-
-/// Состояние и режим сессии запроса `info` для подмены (модуль): только «Обычный» в
-/// [`AVAILABLE`] (этап 1) — `None` без чтения файла состояния; режим сессии «Обычный» — `None`.
-/// Id сессии — из заголовков: у Kimi Code он только в теле, и подмене этапа 2 нужен разбор тела
-/// до передачи.
-pub fn intercept_state(paths: &ProxyPaths, info: &ReqInfo) -> Option<(SessionState, ProxyMode)> {
-    if AVAILABLE.iter().all(|m| *m == ProxyMode::Normal) {
-        return None;
-    }
-    let id = info.session_id.as_deref()?;
-    let st = SessionState::load(paths, &hex16(info.agent.name(), id));
-    let mode = st.mode;
-    (mode != ProxyMode::Normal).then_some((st, mode))
-}
-
-/// Подмена запроса режимом `mode` сессии `st` (модуль, этап 2): `Some(тело)` — уйдёт вверх
-/// вместо `body` (в кодировке исходного: `Content-Encoding` запроса сохраняется, длину считает
-/// передача); `None` — тело как пришло. Вызывается до передачи только при режиме не «Обычный»
-/// ([`intercept_state`]); на этапе 1 — всегда `None`.
-pub(crate) fn intercept(
-    _head: &ReqHead,
-    _body: &[u8],
-    _st: &SessionState,
-    _mode: ProxyMode,
-) -> Option<Vec<u8>> {
-    None
 }
 
 /// Имя агента посредника по аргументу `zam proxy mode`: полные имена ([`AGENTS`]) и короткие
@@ -613,19 +580,14 @@ mod tests {
         );
         assert_eq!(step(&mut st, &codex("t2", true), &limit), ProxyMode::Normal);
         assert_eq!(st.mode_unsupported, None);
-        // новый ход: `limit` недоступен на этапе 1 — «Обычный» и отметка
-        assert_eq!(
-            step(&mut st, &codex("t2", false), &limit),
-            ProxyMode::Normal
-        );
-        assert_eq!(st.mode_unsupported, Some(ProxyMode::Limit));
+        assert_eq!(step(&mut st, &codex("t2", false), &limit), ProxyMode::Limit);
         let memory = codex_mode(ProxyMode::Memory);
         assert_eq!(
             step(&mut st, &codex("t3", false), &memory),
-            ProxyMode::Normal
+            ProxyMode::Memory
         );
-        assert_eq!(st.mode_unsupported, Some(ProxyMode::Limit), "отметка одна");
-        assert_eq!(st.mode, ProxyMode::Normal);
+        assert_eq!(st.mode_unsupported, None);
+        assert_eq!(st.mode, ProxyMode::Memory);
 
         let mut st = SessionState::default();
         assert!(new_turn(&st, &kimi("turn_start", "in-1")));
@@ -646,9 +608,9 @@ mod tests {
         assert!(new_turn(&st, &kimi("turn_start", "in-1")), "тот же ключ");
         assert_eq!(
             step(&mut st, &kimi("turn_start", "in-1"), &kimi_limit),
-            ProxyMode::Normal
+            ProxyMode::Limit
         );
-        assert_eq!(st.mode_unsupported, Some(ProxyMode::Limit));
+        assert_eq!(st.mode_unsupported, None);
     }
 
     /// Ждать конца обновлений источника `src` (не дольше 10 с).
@@ -821,24 +783,6 @@ mod tests {
         assert_eq!(m.effective("kimi-code"), ProxyMode::Normal);
         assert_eq!(m.limit_tokens.get("codex"), Some(&120_000));
         assert!(modes_of(&json!({"rev": 1})).is_err());
-    }
-
-    /// Этап 1: подмены нет — состояние сессии не читается, тело уходит как пришло.
-    #[test]
-    fn intercept_stage1_none() {
-        let home = tmp("proxy-settings-intercept");
-        let paths = ProxyPaths::new(&home);
-        let i = codex("t1", false);
-        assert!(intercept_state(&paths, &i).is_none());
-        let head = ReqHead {
-            method: "POST".into(),
-            target: "/responses".into(),
-            version_minor: 1,
-            headers: Vec::new(),
-        };
-        let st = SessionState::default();
-        assert_eq!(intercept(&head, b"{}", &st, ProxyMode::Limit), None);
-        assert!(!paths.log().exists());
     }
 
     /// Выбор для `PUT` из ответа сервера: `default`, `agents`, `limit_tokens`; действующие

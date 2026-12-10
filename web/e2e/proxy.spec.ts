@@ -1,6 +1,6 @@
 // Посредник памяти в WebUI (M9.1 §6.3, признак `memory_proxy`): умолчание администратора
 // «Посредник памяти: включать при подключении проекта» в «Настройках»; «Контекст агентов» проекта
-// в «Моих решениях» пользователя (три агента, режимы этапа 2 недоступны, сохранение со статусом,
+// в «Моих решениях» пользователя (три агента, выбор и сохранение всех режимов со статусом,
 // тело `PUT` — только `default`, `agents`, `limit_tokens`); раздел «Посредник памяти» на
 // «Подключении агента»; расход модели по шагам в карточке сессии и за 7 дней по агентам на
 // «Сессиях»; без признака — ничего нового и ни одного запроса посредника.
@@ -122,41 +122,51 @@ test('proxy_context_user', async ({ page, browser }) => {
     await expect(agents.locator('tbody tr')).toHaveCount(3);
     for (const a of ['Claude Code', 'Codex', 'Kimi Code']) await expect(agents).toContainText(a);
     await expect(agents.getByTestId('proxy-effective')).toHaveText(['Обычный', 'Обычный', 'Обычный']);
-    // режимы этапа 2 видны, но недоступны, с пояснением
     await expect(ctx.getByRole('radio', { name: /Обычный/ })).toBeChecked();
-    await expect(ctx.getByRole('radio', { name: /Чистая память/ })).toBeDisabled();
-    await expect(ctx.getByRole('radio', { name: /Сжатие по лимиту токенов/ })).toBeDisabled();
-    // подпись радиокнопки, а не пункт списка замены (у <option> тот же текст)
-    await expect(ctx.locator('label', { hasText: 'Чистая память' })).toContainText('Чистая память — появится на этапе 2');
-    const codex = ctx.getByRole('combobox', { name: 'Режим Codex' });
-    // свойство пункта, а не `toBeDisabled`: у <option> Playwright 1.64 смотрит не туда
-    // (i:01M96C8JRWEERRR979P3ANPNE7)
-    await expect(codex.locator('option[value="memory"]')).toHaveJSProperty('disabled', true);
-    // без правки сохранять нечего
+    const memory = ctx.getByRole('radio', { name: /Чистая память/ });
+    const limit = ctx.getByRole('radio', { name: /Сжатие по лимиту токенов/ });
+    await expect(memory).toBeEnabled();
+    await expect(limit).toBeEnabled();
     const save = ctx.getByRole('button', { name: 'Сохранить' });
     await expect(save).toBeDisabled();
-    // замена Codex — «Обычный»: статус; тело — только выбор (строгий разбор сервера)
-    await codex.selectOption('normal');
-    const put = up.waitForRequest((r) => r.method() === 'PUT' && new URL(r.url()).pathname.endsWith(`/solutions/${o.guid}/proxy`));
+    // «Чистая память» — реальный выбор и строгое тело PUT без служебных полей ответа
+    await memory.check();
+    const putMemory = up.waitForRequest(
+      (r) => r.method() === 'PUT' && new URL(r.url()).pathname.endsWith(`/solutions/${o.guid}/proxy`),
+    );
     await save.click();
-    const body = JSON.parse((await put).postData() ?? '{}') as Record<string, unknown>;
-    expect(Object.keys(body).sort()).toEqual(['agents', 'default', 'limit_tokens']);
-    expect(body).toEqual({ default: 'normal', agents: { codex: 'normal' }, limit_tokens: {} });
+    const bodyMemory = JSON.parse((await putMemory).postData() ?? '{}') as Record<string, unknown>;
+    expect(Object.keys(bodyMemory).sort()).toEqual(['agents', 'default', 'limit_tokens']);
+    expect(bodyMemory).toEqual({ default: 'memory', agents: {}, limit_tokens: {} });
     await expect(ctx.getByRole('status')).toHaveText('Сохранено. Новый режим действует с ближайшего нового сообщения агенту.');
+    await expect(agents.getByTestId('proxy-effective')).toHaveText(['Чистая память', 'Чистая память', 'Чистая память']);
+    const settings = async () => {
+      const r = await o.ctx.request.get(`${base()}api/v1/proxy/settings?solution=${o.guid}`, {
+        headers: { Authorization: `Bearer ${o.token}` },
+      });
+      expect(r.ok()).toBe(true);
+      return (await r.json()) as { default: string; rev: number };
+    };
+    expect(await settings()).toMatchObject({ default: 'memory', rev: 1 });
+    // «Сжатие по лимиту» — следующее сохранение, ревизия выбора увеличивается
+    await limit.check();
+    const putLimit = up.waitForRequest(
+      (r) => r.method() === 'PUT' && new URL(r.url()).pathname.endsWith(`/solutions/${o.guid}/proxy`),
+    );
+    await save.click();
+    const bodyLimit = JSON.parse((await putLimit).postData() ?? '{}') as Record<string, unknown>;
+    expect(bodyLimit).toEqual({ default: 'limit', agents: {}, limit_tokens: {} });
     await expect(save).toBeDisabled();
-    // выбор сохранён у пользователя — его токен видит то же
-    const r = await o.ctx.request.get(`${base()}api/v1/proxy/settings?solution=${o.guid}`, {
-      headers: { Authorization: `Bearer ${o.token}` },
-    });
-    expect(r.ok()).toBe(true);
-    const s = (await r.json()) as { agents: Record<string, string>; rev: number };
-    expect(s.agents).toEqual({ codex: 'normal' });
-    expect(s.rev).toBe(1);
-    // после перезагрузки — замена на месте
+    expect(await settings()).toMatchObject({ default: 'limit', rev: 2 });
+    // после перезагрузки — выбранный режим и действующие значения на месте
     await up.reload();
     await up.locator(`tr[data-solution="${o.guid}"]`).getByRole('button', { name: 'Контекст агентов' }).click();
-    await expect(up.getByRole('combobox', { name: 'Режим Codex' })).toHaveValue('normal');
-    await expect(up.getByRole('combobox', { name: 'Режим Claude Code' })).toHaveValue('');
+    await expect(up.getByRole('radio', { name: /Сжатие по лимиту токенов/ })).toBeChecked();
+    await expect(up.getByTestId('proxy-effective')).toHaveText([
+      'Сжатие по лимиту токенов',
+      'Сжатие по лимиту токенов',
+      'Сжатие по лимиту токенов',
+    ]);
     expect(problems, problems.join('\n')).toEqual([]);
   } finally {
     await uctx.close();

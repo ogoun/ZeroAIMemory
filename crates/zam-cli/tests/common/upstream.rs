@@ -6,7 +6,7 @@
 //! - Ответ [`Scripted`]: статус, заголовки, куски тела с паузой перед каждым; `Content-Length` или
 //!   `chunked`; после ответа — `Connection: close` и закрытие.
 //! - Тело запроса читается по `Content-Length` (ureq посредника шлёт тело с длиной); в
-//!   [`SeenReq`] — его sha256.
+//!   [`SeenReq`] — его байты и sha256.
 //! - **Обрыв** ([`SeenReq::aborted`]): во время пауз заглушка слушает сокет — другая сторона
 //!   закрыла соединение (конец потока, сбой) или запись не удалась — признак ставится сразу.
 use std::io::{BufRead, BufReader, Read, Write};
@@ -43,6 +43,8 @@ pub struct SeenReq {
     pub path: String,
     /// Заголовки как пришли.
     pub headers: Vec<(String, String)>,
+    /// Тело как пришло (до распаковки Content-Encoding).
+    pub body: Vec<u8>,
     /// sha256 тела, hex.
     pub body_sha256: String,
     /// Другая сторона закрыла соединение до конца ответа (модуль).
@@ -131,6 +133,7 @@ fn serve_one(conn: TcpStream, seen: &SeenReqs, script: &[Scripted]) {
             path,
             headers,
             body_sha256: sha256_hex(&body),
+            body,
             aborted: Arc::clone(&aborted),
         });
         script[n.min(script.len() - 1)].clone()

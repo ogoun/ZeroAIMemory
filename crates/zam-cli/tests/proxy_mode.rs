@@ -12,8 +12,8 @@
 //!   границе хода после ответа сервера. Конец обновления тест узнаёт по следующему запросу к
 //!   заглушке: на корень один запрос в полёте.
 //! - Сервер без признака `memory_proxy` или с ответом 404 — режимов нет, молча «Обычный».
-//! - На этапе 1 доступен только «Обычный»: режим `limit` с сервера на новом ходу — шаги
-//!   `mode: normal` и одна строка журнала на сессию.
+//! - Режимы `normal`, `limit` и `memory` доступны; `limit` применяется к шагам с нового хода,
+//!   не меняя уже начатый.
 //! - Release: срок кэша режимов `ZAM_TEST_PROXY_MODES_TTL_MS` читает только отладочная сборка
 //!   (ловушка i:01M9B4J4VCEEYA2K7ENREM9Q12) — тесты, которые на нём строят обновление режима, в
 //!   release пропускаются (`ignore`, решение контроллера M9.1 i:01M9B9NHQNEW1TA1QJ4S1EHP6Z).
@@ -240,7 +240,7 @@ fn steps(seen: &common::Seen, session: &str) -> Vec<Value> {
 fn settings_body(mode: &str) -> String {
     json!({"solution": G, "default": mode, "agents": {},
            "modes": {"claude-code": mode, "codex": mode, "kimi-code": mode},
-           "limit_tokens": {}, "available": ["normal"], "rev": 1})
+           "limit_tokens": {}, "available": ["normal", "limit", "memory"], "rev": 1})
     .to_string()
 }
 
@@ -298,12 +298,11 @@ fn zam_stub_with(
 /// П10, §6.2 (решения контроллера M9.1): обновление режимов заказывает любой запрос сессии (срок
 /// кэша прошёл), новый режим применяется только на границе хода — ближайшей после ответа сервера.
 /// - Codex: ход t1 при «Обычном»; режим проекта стал `limit`. Запросы того же хода заказывают
-///   обновления (число `GET` растёт от снятого перед ними), но посреди хода режим не применён:
-///   строки в журнал нет, хотя `limit` уже получен. Ближайшая граница хода t2 — новый режим:
-///   `limit` недоступен — «Обычный» и строка журнала; дальше строка на сессию одна.
+///   обновления (число `GET` растёт от снятого перед ними), но посреди хода режим не применён.
+///   Ближайшая граница хода t2 и следующий ход t3 — `limit`.
 /// - Kimi Code (свой проект): `tool_results` — не граница, режим не применён; `turn_start` при
-///   том же `user_input_id` — граница: строка журнала сразу.
-/// - Все шаги — `mode: normal`.
+///   том же `user_input_id` — граница: следующий шаг — `limit`.
+/// - Строк о неподдерживаемом режиме нет.
 #[test]
 #[cfg_attr(
     not(debug_assertions),
@@ -360,20 +359,14 @@ fn mode_changes_only_at_turn_boundary() {
         "посреди хода режим не применён: {}",
         p.log()
     );
-    // ближайшая граница хода — новый режим: `limit` недоступен — «Обычный» и строка
+    // ближайшая граница хода — настоящий `limit`, без отката и предупреждения
     codex(&p, cx, "t2", "второй ход");
     seq += 1;
     s.wait_seq("codex", cx, seq);
-    assert_eq!(
-        lines(&p, &cline),
-        1,
-        "режим — с ближайшей границы хода: {}",
-        p.log()
-    );
     codex(&p, cx, "t3", "третий ход");
     seq += 1;
     s.wait_seq("codex", cx, seq);
-    assert_eq!(lines(&p, &cline), 1, "{}", p.log());
+    assert_eq!(lines(&p, &cline), 0, "{}", p.log());
     let requests = usize::try_from(seq).unwrap();
     assert!(
         settings_gets(&seen, G) <= requests,
@@ -405,25 +398,32 @@ fn mode_changes_only_at_turn_boundary() {
         "tool_results — режим не применён: {}",
         p.log()
     );
-    // ход, начатый системой с прежним user_input_id, — граница: строка сразу
+    // ход, начатый системой с прежним user_input_id, — граница: следующий шаг уже `limit`
     kimi(&p, km, "turn_start", "in-1", "goal_continuation");
     kseq += 1;
     s.wait_seq("kimi-code", km, kseq);
-    assert_eq!(
-        lines(&p, &kline),
-        1,
-        "turn_start при том же ключе — граница хода: {}",
-        p.log()
-    );
+    assert_eq!(lines(&p, &kline), 0, "{}", p.log());
 
-    // все шаги — «Обычный»
-    let all = wait_for("все шаги на сервере", || {
+    let (codex_steps, kimi_steps) = wait_for("все шаги на сервере", || {
         let (a, b) = (steps(&seen, cx), steps(&seen, km));
         let done = a.len() as u64 >= seq && b.len() as u64 >= kseq;
-        done.then(|| a.into_iter().chain(b).collect::<Vec<_>>())
+        done.then_some((a, b))
     });
-    for st in &all {
-        assert_eq!(st["mode"], "normal", "{st}");
+    let codex_limit = codex_steps.len() - 2;
+    for (n, st) in codex_steps.iter().enumerate() {
+        assert_eq!(
+            st["mode"],
+            if n < codex_limit { "normal" } else { "limit" },
+            "{st}"
+        );
+    }
+    let kimi_limit = kimi_steps.len() - 1;
+    for (n, st) in kimi_steps.iter().enumerate() {
+        assert_eq!(
+            st["mode"],
+            if n < kimi_limit { "normal" } else { "limit" },
+            "{st}"
+        );
     }
 }
 
@@ -571,7 +571,7 @@ fn zam_proxy_mode_put_403_hint() {
     let lines: Vec<&str> = out.lines().collect();
     assert!(lines.contains(&"codex: normal (режим проекта)"), "{out}");
     assert!(lines.contains(&"kimi-code: normal"), "{out}");
-    assert!(lines.contains(&"доступны: normal"), "{out}");
+    assert!(lines.contains(&"доступны: normal, limit, memory"), "{out}");
     let get = seen
         .lock()
         .unwrap()

@@ -1,12 +1,12 @@
-//! Распаковка копии тела запроса или ответа — только для разбора (M9.1 §7.4, §12): агенту и API
-//! байты идут как пришли.
+//! Распаковка тела запроса или ответа для разбора и обратное кодирование пересобранного запроса
+//! (M9.1 §7.4, §12). Неизменённые запросы и ответы передаются исходными байтами.
 //!
 //! - `identity` (и нет `Content-Encoding`), `gzip` (`x-gzip` — его старое имя, RFC 9110 §8.4.1.3;
 //!   flate2, несколько членов подряд), `zstd` (несколько кадров подряд) — с пределом размера
 //!   результата: распаковка сверх предела прерывается, бомба не раздувает память.
 //! - `br`, `deflate`, цепочка кодировок и прочее — [`DecodeError::Unsupported`]: разбор такой копии
 //!   отмечается `partial` (решение плана M9.1: новых библиотек не добавлять).
-use std::io::Read;
+use std::io::{Read, Write};
 
 /// Почему копия не распакована.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,6 +76,20 @@ pub fn decode(encoding: Option<&str>, bytes: &[u8], max: usize) -> Result<Vec<u8
     }
 }
 
+/// Закодировать пересобранное тело той же кодировкой, что была у исходного запроса.
+pub fn encode(encoding: Option<&str>, bytes: &[u8]) -> Result<Vec<u8>, DecodeError> {
+    match coding(encoding).ok_or(DecodeError::Unsupported)? {
+        Coding::Identity => Ok(bytes.to_vec()),
+        Coding::Gzip => {
+            let mut encoder =
+                flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            encoder.write_all(bytes).map_err(|_| DecodeError::Corrupt)?;
+            encoder.finish().map_err(|_| DecodeError::Corrupt)
+        }
+        Coding::Zstd => zstd::encode_all(bytes, 3).map_err(|_| DecodeError::Corrupt),
+    }
+}
+
 /// Всё из `r`, но не больше `max` байт: на байт больше — [`DecodeError::TooLarge`].
 fn read_capped(r: impl Read, max: usize) -> Result<Vec<u8>, DecodeError> {
     let cap = u64::try_from(max).unwrap_or(u64::MAX).saturating_add(1);
@@ -92,7 +106,6 @@ fn read_capped(r: impl Read, max: usize) -> Result<Vec<u8>, DecodeError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
 
     fn gzip(b: &[u8]) -> Vec<u8> {
         let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
@@ -140,5 +153,23 @@ mod tests {
             decode(Some("zstd"), &zs[..zs.len() / 2], n),
             Err(DecodeError::Corrupt)
         );
+    }
+
+    #[test]
+    fn encode_roundtrip() {
+        let body = r#"{"messages":[{"role":"user","content":"текст"}]}"#
+            .as_bytes()
+            .repeat(100);
+        for encoding in [
+            None,
+            Some("identity"),
+            Some("gzip"),
+            Some("x-gzip"),
+            Some("zstd"),
+        ] {
+            let encoded = encode(encoding, &body).unwrap();
+            assert_eq!(decode(encoding, &encoded, body.len()).unwrap(), body);
+        }
+        assert_eq!(encode(Some("br"), &body), Err(DecodeError::Unsupported));
     }
 }

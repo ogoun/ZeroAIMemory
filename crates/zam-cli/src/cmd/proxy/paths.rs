@@ -75,6 +75,11 @@ impl ProxyPaths {
         self.root.join("sessions")
     }
 
+    /// Пакеты локальных сжатий Codex `packs/<id>.json`.
+    pub fn packs_dir(&self) -> PathBuf {
+        self.root.join("packs")
+    }
+
     /// Неотправленные шаги `spool/<hex16>.jsonl` и расход `spool/usage.jsonl`.
     pub fn spool_dir(&self) -> PathBuf {
         self.root.join("spool")
@@ -160,6 +165,7 @@ mod tests {
             (p.failed_handled(), "failed.handled.json"),
             (p.reg_dir(), "reg"),
             (p.sessions_dir(), "sessions"),
+            (p.packs_dir(), "packs"),
             (p.spool_dir(), "spool"),
         ] {
             assert_eq!(got, d.join(name));

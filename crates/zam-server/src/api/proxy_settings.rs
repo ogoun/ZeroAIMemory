@@ -290,7 +290,7 @@ mod tests {
         );
         assert_eq!(v["default"], "normal");
         assert_eq!(v["agents"], json!({"codex": "memory"}));
-        assert_eq!(v["available"], json!(["normal"]));
+        assert_eq!(v["available"], json!(["normal", "limit", "memory"]));
         assert_eq!(v["rev"], 2);
         assert_eq!(v["solution"], g.as_str());
     }
