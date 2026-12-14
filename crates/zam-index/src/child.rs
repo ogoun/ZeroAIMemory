@@ -5,7 +5,7 @@
 //! - Linux: `pre_exec_hook` (только Linux) — `PR_SET_PDEATHSIG` (`SIGKILL`) со сверкой `getppid()` и, по
 //!   желанию, `RLIMIT_AS`. Сигнал приходит при смерти **потока**, сделавшего `fork`, поэтому
 //!   запускать дочерний процесс нужно из долгоживущего потока;
-//! - Windows: [`KillJob`] — свой Job Object с `KILL_ON_JOB_CLOSE` и, по желанию, лимитом памяти
+//! - Windows: `KillJob` — свой Job Object с `KILL_ON_JOB_CLOSE` и, по желанию, лимитом памяти
 //!   процесса (`JOB_OBJECT_LIMIT_PROCESS_MEMORY`); `process-wrap` лимита памяти не умеет;
 //! - журнал: [`parse_json_line`] — строка JSON-журнала `tracing` дочернего процесса.
 

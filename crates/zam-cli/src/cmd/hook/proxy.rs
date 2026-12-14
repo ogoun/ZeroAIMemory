@@ -413,8 +413,12 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn claude_git_root_local_settings_win() {
-        let base = std::env::temp_dir().join(format!(
-            "zam-claude-git-root-settings-{}",
+        let target = std::env::var_os("CARGO_TARGET_DIR").map_or_else(
+            || Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target"),
+            PathBuf::from,
+        );
+        let base = target.join(format!(
+            "test-tmp/zam-claude-git-root-settings-{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&base);

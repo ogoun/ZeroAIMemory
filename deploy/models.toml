@@ -192,7 +192,7 @@ license = "Apache-2.0"
 bundle = true
 extends = "ppocr-ru"
 files = [
-    { url = "https://huggingface.co/PaddlePaddle/cyrillic_PP-OCRv5_mobile_rec_onnx/resolve/2cef88145434beb8afa9dd82d77d799eb1ad7b29/inference.onnx", path = "rec.onnx", size = 8048799, sha256 = "5371ee1ddaa7983cc62d0818d99e982b6804638c85e4f960d59a574094a172e5" },
+    { url = "https://huggingface.co/PaddlePaddle/cyrillic_PP-OCRv5_mobile_rec_onnx/resolve/2cef88145434beb8afa9dd82d77d799eb1ad7b29/inference.onnx", path = "rec.onnx", size = 8048799, sha256 = "5371ee1ddaa7983cc62d0818d99e982b6804638c85e4f960d59a574094e172e5" },
     { url = "https://huggingface.co/PaddlePaddle/cyrillic_PP-OCRv5_mobile_rec_onnx/resolve/2cef88145434beb8afa9dd82d77d799eb1ad7b29/inference.yml", path = "rec.yml", size = 6991, sha256 = "5c76cc91fa98410178a09f498db10050d0ec1634a660053d3005ab7be581f501" },
 ]
 [model.spec]

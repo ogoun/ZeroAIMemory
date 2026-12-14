@@ -469,7 +469,16 @@ fn secure_string_values(text: &str) -> Vec<(Range<usize>, Range<usize>)> {
     let parts = ps_parts(text);
     let mut out = Vec::new();
     for (part_no, part) in parts.iter().enumerate() {
-        let found: Vec<_> = SECURE_STRING_RE.find_iter(&text[part.clone()]).collect();
+        let found: Vec<_> = SECURE_STRING_RE
+            .find_iter(&text[part.clone()])
+            .filter(|m| {
+                let before = text[part.start..part.start + m.start()].trim_end();
+                !before
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_alphanumeric() || matches!(c, '-' | '_'))
+            })
+            .collect();
         for (match_no, m) in found.iter().enumerate() {
             let cmd = part.start + m.start();
             let after = part.start + m.end();
@@ -943,6 +952,18 @@ mod tests {
         ] {
             assert!(v(t).is_empty(), "{t:?}: {:?}", v(t));
         }
+    }
+
+    #[test]
+    fn secure_string_name_in_value_is_not_boundary() {
+        let text =
+            "ConvertTo-SecureString ё-Password --password ConvertTo-SecureString  -AsPlainText";
+        let once = mask_flags(text);
+        assert_eq!(
+            once,
+            format!("ConvertTo-SecureString {SECRET_MARK} --password {SECRET_MARK}  -AsPlainText")
+        );
+        assert_eq!(mask_flags(&once), once);
     }
 
     /// Сканер Markdown использует те же правила PowerShell; маскировка повторно ничего не меняет.
