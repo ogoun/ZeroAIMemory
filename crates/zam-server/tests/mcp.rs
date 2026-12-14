@@ -6685,3 +6685,74 @@ async fn log_supersedes_marks_without_rev_names_supersedes_rev() {
         );
     }
 }
+
+#[tokio::test]
+async fn mcp_team_share_log_and_write_guard() {
+    let a = api("mcp-team", |_| {}).await;
+    a.st.system
+        .update_setting("team", |_| {
+            (
+                Some(json!(zam_store::TeamSettings {
+                    enabled: true,
+                    ..zam_store::TeamSettings::default()
+                })),
+                (),
+            )
+        })
+        .await
+        .unwrap();
+    let created = ok(
+        &a,
+        &a.token,
+        &[],
+        "memory_log",
+        json!({"kind": "insight", "title": "Источник для команды", "body": "Проверенный текст.",
+               "data": {"kind": "gotcha"}, "scope": "global", "format": "json"}),
+    )
+    .await;
+    let source = created.json();
+    let source = format!("i:{}", source["id"].as_str().unwrap());
+    let shared = ok(
+        &a,
+        &a.token,
+        &[],
+        "memory_update_entry",
+        json!({"id": source, "action": "share", "reason": "Пригодится всем участникам команды.",
+               "format": "json"}),
+    )
+    .await;
+    let proposal = shared.json();
+    assert!(proposal["proposal"].as_str().unwrap().starts_with("o:"));
+    assert_eq!(proposal["status"], "proposed");
+
+    let logged = ok(
+        &a,
+        &a.token,
+        &[],
+        "memory_log",
+        json!({"kind": "insight", "title": "Сразу предложено команде", "body": "Общее знание.",
+               "data": {"kind": "experiment"}, "scope": "team",
+               "share_reason": "Проверка полезна всем участникам команды.", "format": "json"}),
+    )
+    .await;
+    let logged = logged.json();
+    assert_eq!(logged["entry"]["kind"], "insight");
+    assert!(
+        logged["team"]["proposal"]
+            .as_str()
+            .unwrap()
+            .starts_with("o:")
+    );
+
+    let denied = tool(
+        &a,
+        &a.token,
+        &[],
+        "memory_write",
+        json!({"path": "team:/запрещено", "content": "# Прямая запись"}),
+    )
+    .await;
+    assert!(denied.is_error, "{}", denied.text);
+    assert!(denied.text.contains("team-write"), "{}", denied.text);
+    ok(&a, &a.token, &[], "memory_tree", json!({"space": "team"})).await;
+}

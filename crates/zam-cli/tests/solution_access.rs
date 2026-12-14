@@ -310,6 +310,7 @@ fn token_scope_refusal_is_explained() {
     let scope = zam_store::TokenScope {
         solutions: vec![],
         knowledge: true,
+        team: false,
     };
     let (url, a, _) = start_scoped("token-scope", Some(scope));
     let root = tmp("token-scope-cwd");

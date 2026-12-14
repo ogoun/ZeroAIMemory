@@ -97,8 +97,26 @@ const SKIP_TEXT: Record<string, string> = {
 /** Причина пропуска повтора по-русски: свои тексты, затем причины неудачи, иначе код как есть. */
 export const skipText = (reason: string): string => SKIP_TEXT[reason] ?? ERROR_TEXT[reason] ?? reason;
 
-/** Состояние извлечения вложения по-русски (с причиной неудачи и «нужно распознавание»). */
-export function stateText(a: Pick<Attachment, 'extract_state' | 'extract_error' | 'ocr_needed'>): string {
+/** Состояние извлечения вложения по-русски, включая постраничный OCR. */
+export function stateText(
+  a: Pick<Attachment, 'extract_state' | 'extract_error' | 'ocr_needed' | 'ocr_state' | 'ocr_error' | 'ocr_pages'>,
+): string {
+  const pages = a.ocr_pages;
+  const total = pages?.total ?? 0;
+  const done = (pages?.done ?? 0) + (pages?.empty ?? 0);
+  if (a.ocr_state === 'pending' || a.ocr_state === 'running') {
+    return `распознаётся: ${done} из ${total} стр.`;
+  }
+  if (a.ocr_state === 'done') return `распознано (OCR): ${total} стр.`;
+  if (a.ocr_state === 'partial') {
+    return `распознано частично: ${done} из ${total}, ошибок — ${pages?.failed ?? 0}`;
+  }
+  if (a.ocr_state === 'failed') return `распознавание не удалось: ${a.ocr_error ?? 'ошибка OCR'}`;
+  if (a.ocr_state === 'unavailable') {
+    return a.ocr_error === 'ocr_disabled'
+      ? 'распознавание выключено'
+      : 'распознавание недоступно: набор моделей OCR не найден или повреждён — zam-server models fetch';
+  }
   let s = STATE_TEXT[a.extract_state] ?? a.extract_state;
   if (a.extract_state === 'failed' && a.extract_error) {
     const code = errorCode(a.extract_error);

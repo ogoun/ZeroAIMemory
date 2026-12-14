@@ -6,6 +6,7 @@
 //!   результата: распаковка сверх предела прерывается, бомба не раздувает память.
 //! - `br`, `deflate`, цепочка кодировок и прочее — [`DecodeError::Unsupported`]: разбор такой копии
 //!   отмечается `partial` (решение плана M9.1: новых библиотек не добавлять).
+use std::borrow::Cow;
 use std::io::{Read, Write};
 
 /// Почему копия не распакована.
@@ -63,15 +64,100 @@ pub fn supported(encoding: Option<&str>) -> bool {
 
 /// Тело `bytes` в кодировке `encoding` (значение `Content-Encoding`, `None` — без сжатия),
 /// распакованное не больше чем в `max` байт (модуль).
-pub fn decode(encoding: Option<&str>, bytes: &[u8], max: usize) -> Result<Vec<u8>, DecodeError> {
+pub fn decode<'a>(
+    encoding: Option<&str>,
+    bytes: &'a [u8],
+    max: usize,
+) -> Result<Cow<'a, [u8]>, DecodeError> {
     match coding(encoding).ok_or(DecodeError::Unsupported)? {
         Coding::Identity if bytes.len() > max => Err(DecodeError::TooLarge),
-        Coding::Identity => Ok(bytes.to_vec()),
-        Coding::Gzip => read_capped(flate2::read::MultiGzDecoder::new(bytes), max),
+        Coding::Identity => Ok(Cow::Borrowed(bytes)),
+        Coding::Gzip => read_capped(flate2::read::MultiGzDecoder::new(bytes), max).map(Cow::Owned),
         Coding::Zstd => {
             let d = zstd::stream::read::Decoder::with_buffer(bytes)
                 .map_err(|_| DecodeError::Corrupt)?;
-            read_capped(d, max)
+            read_capped(d, max).map(Cow::Owned)
+        }
+    }
+}
+
+/// Потоковая распаковка ответа: выданные байты забираются после каждого куска.
+pub struct StreamDecoder {
+    inner: StreamInner,
+    decoded: usize,
+}
+
+enum StreamInner {
+    Gzip(Box<flate2::write::MultiGzDecoder<Vec<u8>>>),
+    Zstd(zstd::stream::write::Decoder<'static, Vec<u8>>),
+}
+
+impl std::fmt::Debug for StreamInner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            StreamInner::Gzip(_) => "Gzip",
+            StreamInner::Zstd(_) => "Zstd",
+        })
+    }
+}
+
+impl std::fmt::Debug for StreamDecoder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StreamDecoder")
+            .field("inner", &self.inner)
+            .field("decoded", &self.decoded)
+            .finish()
+    }
+}
+
+impl StreamDecoder {
+    pub fn new(encoding: &str) -> Result<Self, DecodeError> {
+        let inner = match coding(Some(encoding)).ok_or(DecodeError::Unsupported)? {
+            Coding::Identity => return Err(DecodeError::Unsupported),
+            Coding::Gzip => {
+                StreamInner::Gzip(Box::new(flate2::write::MultiGzDecoder::new(Vec::new())))
+            }
+            Coding::Zstd => StreamInner::Zstd(
+                zstd::stream::write::Decoder::new(Vec::new()).map_err(|_| DecodeError::Corrupt)?,
+            ),
+        };
+        Ok(Self { inner, decoded: 0 })
+    }
+
+    pub fn push(&mut self, bytes: &[u8], max: usize) -> Result<Vec<u8>, DecodeError> {
+        let out = match &mut self.inner {
+            StreamInner::Gzip(d) => {
+                d.write_all(bytes).map_err(|_| DecodeError::Corrupt)?;
+                d.flush().map_err(|_| DecodeError::Corrupt)?;
+                std::mem::take(d.get_mut())
+            }
+            StreamInner::Zstd(d) => {
+                d.write_all(bytes).map_err(|_| DecodeError::Corrupt)?;
+                d.flush().map_err(|_| DecodeError::Corrupt)?;
+                std::mem::take(d.get_mut())
+            }
+        };
+        self.cap(out, max)
+    }
+
+    pub fn finish(self, max: usize) -> Result<Vec<u8>, DecodeError> {
+        let out = match self.inner {
+            StreamInner::Gzip(d) => d.finish().map_err(|_| DecodeError::Corrupt)?,
+            StreamInner::Zstd(d) => d.finish().map_err(|_| DecodeError::Corrupt)?,
+        };
+        if self.decoded.saturating_add(out.len()) > max {
+            Err(DecodeError::TooLarge)
+        } else {
+            Ok(out)
+        }
+    }
+
+    fn cap(&mut self, out: Vec<u8>, max: usize) -> Result<Vec<u8>, DecodeError> {
+        self.decoded = self.decoded.saturating_add(out.len());
+        if self.decoded > max {
+            Err(DecodeError::TooLarge)
+        } else {
+            Ok(out)
         }
     }
 }
@@ -120,6 +206,7 @@ mod tests {
         let body = "тело ответа ".repeat(1000).into_bytes();
         let n = body.len();
         assert_eq!(decode(None, &body, n).unwrap(), body);
+        assert!(matches!(decode(None, &body, n), Ok(Cow::Borrowed(_))));
         assert_eq!(decode(Some(" Identity "), &body, n).unwrap(), body);
         assert_eq!(decode(None, &body, n - 1), Err(DecodeError::TooLarge));
         let gz = gzip(&body);

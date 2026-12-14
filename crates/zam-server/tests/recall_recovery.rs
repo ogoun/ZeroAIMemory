@@ -222,15 +222,15 @@ async fn recovery_package_order_and_budget() {
     assert!(t.contains("### Ответы человека"), "{t}");
 }
 
-/// `session_start` с `source: compact | resume` — тот же пакет; `startup` и `clear` — обычный
-/// дайджест (без раздела решений, уведомления — первыми).
+/// `session_start` с `source: compact` и первый `resume` — полный пакет; `startup` и `clear` —
+/// обычный дайджест (без раздела решений, уведомления — первыми).
 #[tokio::test]
 async fn session_start_compact_is_recovery() {
     let (a, _, _, _) = seeded("compact").await;
-    for src in ["compact", "resume"] {
+    for (src, session) in [("compact", "s1"), ("resume", "resume-first")] {
         let j = recall(
             &a,
-            "s1",
+            session,
             json!({"event": "session_start", "solution": G, "source": src,
                    "agent_block_version": 1}),
         )
@@ -252,6 +252,75 @@ async fn session_start_compact_is_recovery() {
         assert!(!t.contains("### Решения"), "{src}: {t}");
         assert!(pos(t, "устарел") < pos(t, "### Задачи"), "{src}: {t}");
     }
+}
+
+/// Повторный resume отдаёт только новые записи и записи с ревизией выше уже показанной;
+/// последующий compact снова восстанавливает полный контекст.
+#[tokio::test]
+async fn session_start_resume_returns_only_changes() {
+    let (a, tasks, q, _) = seeded("resume-delta").await;
+    let body = json!({"event": "session_start", "solution": G, "source": "resume"});
+    let first = recall(&a, "resume-delta", body.clone()).await;
+    let first_text = text(&first);
+    assert!(first_text.contains("Моя задача"), "{first}");
+    assert!(first_text.contains(&format!("q:{q}")), "{first}");
+
+    let second = recall(&a, "resume-delta", body.clone()).await;
+    let second_text = text(&second);
+    assert!(!second_text.contains("Моя задача"), "{second}");
+    assert!(!second_text.contains("Чужая задача"), "{second}");
+    assert!(!second_text.contains(&format!("q:{q}")), "{second}");
+    assert!(second_text.len() < first_text.len(), "{second}");
+
+    let added = created(
+        a.t(
+            Method::POST,
+            KN,
+            Some(json!({"kind": "task", "title": "Новая после resume",
+                        "data": {"next_step": "проверить дельту"}})),
+        )
+        .await,
+    )
+    .await;
+    // В пакет входят задачи в работе; открытая без захвата остаётся только в общем счётчике.
+    let r = a
+        .tok_rev(
+            &a.token,
+            Method::PATCH,
+            &format!("/api/v1/entries/{added}"),
+            Some(json!({"status": "in_progress"})),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let r = a
+        .tok_rev(
+            &a.token,
+            Method::PATCH,
+            &format!("/api/v1/entries/{}", tasks[1]),
+            Some(json!({"body": "Изменённый план"})),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+
+    let delta = recall(&a, "resume-delta", body).await;
+    let delta_text = text(&delta);
+    assert!(delta_text.contains(&added), "{delta}");
+    assert!(delta_text.contains("Новая после resume"), "{delta}");
+    assert!(delta_text.contains("Моя задача"), "{delta}");
+    assert!(!delta_text.contains("Чужая задача"), "{delta}");
+    assert!(!delta_text.contains(&format!("q:{q}")), "{delta}");
+
+    let compact = recall(
+        &a,
+        "resume-delta",
+        json!({"event": "session_start", "solution": G, "source": "compact"}),
+    )
+    .await;
+    let compact_text = text(&compact);
+    assert!(compact_text.contains("Моя задача"), "{compact}");
+    assert!(compact_text.contains("Чужая задача"), "{compact}");
+    assert!(compact_text.contains(&format!("q:{q}")), "{compact}");
+    assert!(compact_text.contains("### Решения"), "{compact}");
 }
 
 /// Ответ, уже показанный сессии, в обычном дайджесте не повторяется, а в пакете

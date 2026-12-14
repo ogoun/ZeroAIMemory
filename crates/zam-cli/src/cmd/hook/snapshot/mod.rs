@@ -192,6 +192,11 @@ pub struct Snapshot {
 /// Адаптер формата журнала: строки — по порядку файла, от старых к новым.
 pub trait TranscriptAdapter: Send {
     fn accept_line(&mut self, line: &str);
+    /// Строка больше общего предела: адаптер может разобрать её без сохранения гигантских полей.
+    /// `false` — строка считается пропущенной.
+    fn accept_long_line(&mut self, _line: &str) -> bool {
+        false
+    }
     /// Строк, прошедших предфильтр, но не разобранных (битый JSON, не тот тип поля).
     fn skipped(&self) -> u32;
     fn session_hint(&self) -> Option<String>;
@@ -381,7 +386,12 @@ fn build(path: &Path, o: &TakeOpts, start: Instant) -> Taken {
             // признак может стоять в начале записи (Claude: `type` до `message`) или в конце
             let head = String::from_utf8_lossy(&raw[..PREFIX_PROBE]);
             let end = String::from_utf8_lossy(&raw[raw.len() - PREFIX_PROBE..]);
-            skipped += u32::from(passes(&head) || passes(&end));
+            if passes(&head) || passes(&end) {
+                let accepted = std::str::from_utf8(raw)
+                    .ok()
+                    .is_some_and(|line| adapter.accept_long_line(line.trim_end_matches('\r')));
+                skipped += u32::from(!accepted);
+            }
             continue;
         }
         let Ok(line) = std::str::from_utf8(raw) else {

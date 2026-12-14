@@ -8437,24 +8437,28 @@ checksum = "9440ea3e5aeabb0ac63af70daf835274065238cdd0cec83418f417eae38bacee"
 
 [[package]]
 name = "xtask"
-version = "0.0.38-m9.2"
+version = "0.0.40"
 dependencies = [
  "anyhow",
  "blake3",
  "clap",
  "flate2",
  "half 2.7.1",
+ "image",
  "jiff",
  "pdf_oxide",
+ "resvg",
  "rusqlite",
  "rust-stemmers",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "tar",
+ "tiny-skia",
  "tokenizers",
  "toml",
  "ureq",
+ "usvg",
  "windows",
  "zam-code",
  "zam-core",
@@ -8505,7 +8509,7 @@ dependencies = [
 
 [[package]]
 name = "zam-cli"
-version = "0.0.38-m9.2"
+version = "0.0.40"
 dependencies = [
  "assert_cmd",
  "axum",
@@ -8515,6 +8519,7 @@ dependencies = [
  "globset",
  "httparse",
  "jiff",
+ "process-wrap",
  "regex",
  "rpassword",
  "rusqlite",
@@ -8539,7 +8544,7 @@ dependencies = [
 
 [[package]]
 name = "zam-code"
-version = "0.0.38-m9.2"
+version = "0.0.40"
 dependencies = [
  "blake3",
  "proptest",
@@ -8559,7 +8564,7 @@ dependencies = [
 
 [[package]]
 name = "zam-core"
-version = "0.0.38-m9.2"
+version = "0.0.40"
 dependencies = [
  "rand 0.9.5",
  "rusqlite",
@@ -8571,23 +8576,30 @@ dependencies = [
 
 [[package]]
 name = "zam-docs"
-version = "0.0.38-m9.2"
+version = "0.0.40"
 dependencies = [
  "encoding_rs",
  "fast_image_resize",
+ "fax 0.2.7",
  "flate2",
  "image",
+ "ort",
  "pdfium-render",
  "proptest",
  "quick-xml 0.42.0",
+ "serde",
+ "serde_json",
  "thiserror 2.0.21",
+ "tiff",
+ "toml",
  "zam-docs",
+ "zam-ml",
  "zip",
 ]
 
 [[package]]
 name = "zam-fetch"
-version = "0.0.38-m9.2"
+version = "0.0.40"
 dependencies = [
  "flate2",
  "lzma-rust2",
@@ -8602,7 +8614,7 @@ dependencies = [
 
 [[package]]
 name = "zam-index"
-version = "0.0.38-m9.2"
+version = "0.0.40"
 dependencies = [
  "blake3",
  "fs4",
@@ -8632,7 +8644,7 @@ dependencies = [
 
 [[package]]
 name = "zam-markdown"
-version = "0.0.38-m9.2"
+version = "0.0.40"
 dependencies = [
  "ammonia",
  "comrak",
@@ -8651,7 +8663,7 @@ dependencies = [
 
 [[package]]
 name = "zam-ml"
-version = "0.0.38-m9.2"
+version = "0.0.40"
 dependencies = [
  "half 2.7.1",
  "lru",
@@ -8670,7 +8682,7 @@ dependencies = [
 
 [[package]]
 name = "zam-pdf"
-version = "0.0.38-m9.2"
+version = "0.0.40"
 dependencies = [
  "comemo",
  "imagesize",
@@ -8684,7 +8696,7 @@ dependencies = [
 
 [[package]]
 name = "zam-search"
-version = "0.0.38-m9.2"
+version = "0.0.40"
 dependencies = [
  "blake3",
  "globset",
@@ -8697,7 +8709,7 @@ dependencies = [
 
 [[package]]
 name = "zam-secrets"
-version = "0.0.38-m9.2"
+version = "0.0.40"
 dependencies = [
  "comrak",
  "proptest",
@@ -8707,7 +8719,7 @@ dependencies = [
 
 [[package]]
 name = "zam-server"
-version = "0.0.38-m9.2"
+version = "0.0.40"
 dependencies = [
  "anyhow",
  "argon2",
@@ -8739,6 +8751,7 @@ dependencies = [
  "subtle",
  "tar",
  "thiserror 2.0.21",
+ "tiff",
  "tokio",
  "tokio-util",
  "toml",
@@ -8771,7 +8784,7 @@ dependencies = [
 
 [[package]]
 name = "zam-store"
-version = "0.0.38-m9.2"
+version = "0.0.40"
 dependencies = [
  "base64 0.22.1",
  "blake3",

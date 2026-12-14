@@ -1,9 +1,9 @@
 //! «Разобрать снова» (M8.10 §5.3, признак `docs_retry`): повтор разбора документов вложений
 //! пространства.
 //!
-//! **`POST /spaces/{space}/attachments/retry`** `{ids?: [<id документа>]}` (строго,
+//! **`POST /spaces/{space}/attachments/retry`** `{ids?: [<id документа>], ocr?: bool}` (строго,
 //! `deny_unknown_fields`; пустое тело — как `{}`) → 200 `{queued, by_reason: {parse_timeout,
-//! parse_crash, parse_oom, blob_missing, partial, parse_error, unsupported}, skipped: [{id,
+//! parse_crash, parse_oom, blob_missing, partial, parse_error, unsupported, ocr_failed}, skipped: [{id,
 //! reason}]}`. Право — запись в пространство ([`Mode::Write`]: токен только для чтения — 403).
 //! Без `ids` — живые документы пространства `failed` со сбоем процесса, `blob_missing` (если
 //! файл вернулся) и разобранные не полностью по сроку; с `ids` — ещё `parse_error` и
@@ -38,6 +38,8 @@ struct RetryReq {
     /// Документы (`<id>` или `d:<id>`); нет — все сбои и частичные пространства.
     #[serde(default)]
     ids: Option<Vec<String>>,
+    #[serde(default)]
+    ocr: bool,
 }
 
 /// Id документа из `<id>` или `d:<id>` (как его пишут `/read` и поиск).
@@ -85,8 +87,21 @@ pub async fn retry(
     };
     let sc = space_scope(&st, &p, &headers, &space, Mode::Write).await?;
     let blobs = BlobStore::new(&st.data_dir.blobs_dir(), sc.owner);
-    let report = retry_docs(&sc.db, &blobs, sc.space.id, ids.as_deref()).await?;
-    let mut details = json!({"space": sc.space.id, "queued": report.queued});
+    let mut report = if req.ocr {
+        RetryReport::default()
+    } else {
+        retry_docs(&sc.db, &blobs, sc.space.id, ids.as_deref()).await?
+    };
+    if let Some(fingerprint) = st.docs.ocr_fingerprint() {
+        let ocr =
+            zam_store::retry_ocr_pages(&sc.db, sc.space.id, ids.as_deref(), fingerprint).await?;
+        report.queued += ocr.queued;
+        for (reason, count) in ocr.by_reason {
+            *report.by_reason.entry(reason).or_default() += count;
+        }
+        report.skipped.extend(ocr.skipped);
+    }
+    let mut details = json!({"space": sc.space.id, "queued": report.queued, "ocr": req.ocr});
     if let Some(ids) = &ids {
         details["ids"] = json!(ids);
     }

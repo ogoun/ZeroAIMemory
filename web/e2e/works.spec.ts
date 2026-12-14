@@ -86,7 +86,7 @@ test('works_mode_needs_task_model_and_night', async ({ page }) => {
   // щелчок, а не `check()`: страница при отказе сервера сразу возвращает прежний выбор, и `check()`
   // падал бы «did not change its state», если ответ успел раньше его сверки
   await modelRadio.click();
-  await expect(page.getByTestId('works-mode-error')).toContainText('модель не выбрана — Кандидаты в Rules, Уборка памяти, Объяснения в «Предложениях»');
+  await expect(page.getByTestId('works-mode-error')).toContainText('модель не выбрана — Кандидаты в Rules, Уборка памяти, Объяснения в «Предложениях», Предложения в общую память команды');
   await expect(page.getByRole('radio', { name: /^выкл/ })).toBeChecked();
   await expect(modelRadio).not.toBeChecked();
   // вид без своей модели — «модель» не выбрать; отказ сервера (подставлен) — список снова по сохранённому
@@ -176,6 +176,7 @@ test('works_send_journal_no_text', async ({ page }) => {
   await expect(page.getByRole('table', { name: 'Работы' }).locator('tbody tr').first()).toContainText('готово');
   // журнал вызовов — на «Локальных моделях»: строка с именем подключения (M8.10 §17.6г п. 6)
   await page.goto(`${base()}#/models`);
+  await page.getByTestId('models-calls').locator('summary').click();
   const journal = page.getByRole('table', { name: 'Журнал вызовов' });
   await expect(journal.locator('tr[data-call="probes"]').first()).toContainText('ok');
   await expect(journal.locator('tr[data-call="probes"]').first().getByTestId('call-model')).toContainText('E2E работы');

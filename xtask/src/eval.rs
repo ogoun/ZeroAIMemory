@@ -49,11 +49,14 @@ pub mod leaves;
 pub mod mcp_client;
 pub mod metrics;
 pub mod nuggets;
+pub mod ocr;
+pub mod ocr_fetch;
 pub mod report;
 pub mod run;
 pub mod sessions;
 pub mod sessions_corpus;
 pub mod split;
+pub mod team;
 pub mod tokens;
 
 use std::path::{Path, PathBuf};
@@ -119,13 +122,19 @@ impl Device {
     }
 }
 
+#[derive(Debug, clap::Subcommand)]
+pub enum EvalCommand {
+    /// Качество, скорость и память OCR на собранном doc-worker
+    Ocr(ocr::OcrArgs),
+}
+
 // Doc-комментарии полей — справка clap (`--help`): `[search]` — секция конфигурации, а не ссылка
 // rustdoc.
 #[allow(rustdoc::broken_intra_doc_links)]
 /// Аргументы `cargo xtask eval`.
 #[derive(Debug, clap::Args)]
 pub struct EvalArgs {
-    /// Модель эмбеддингов из deploy/models.toml (target/models/<id>); по умолчанию
+    /// Модель эмбеддингов из deploy/models.toml (target/models/`<id>`); по умолчанию
     /// bge-m3-int8 на cpu и bge-m3-fp16 на cuda
     #[arg(long)]
     pub model: Option<String>,
@@ -232,6 +241,9 @@ pub struct EvalArgs {
     /// префикс пути файлов `<префикс>[-<точка>].{json,md}`
     #[arg(long)]
     pub out: Option<PathBuf>,
+    /// Каталог данных прогона вместо target/eval (сборки и проверки можно держать на отдельном диске)
+    #[arg(long, value_name = "DIR")]
+    pub work: Option<PathBuf>,
     /// Каталог корпуса вместо eval/corpus (контрольные прогоны; проверка — как у фрагмента)
     #[arg(long, value_name = "DIR")]
     pub corpus: Option<PathBuf>,
@@ -239,9 +251,12 @@ pub struct EvalArgs {
     #[arg(long, value_name = "FILE")]
     pub insights: Option<PathBuf>,
     /// Не убирать из PATH сервера каталоги CUDA Toolkit (по умолчанию убираются: библиотеки
-    /// NVIDIA берутся только из <ORT>/cuda, как у пользователя)
+    /// NVIDIA берутся только из `<ORT>`/cuda, как у пользователя)
     #[arg(long)]
     pub keep_cuda_path: bool,
+    /// Eval общей памяти команды: отдельно — eval/team-queries.toml, вместе с --sessions — ТС-2 с знаниями команды
+    #[arg(long, conflicts_with_all = ["grid", "check", "hints", "tokens", "glossary", "docs", "quality_gate", "split_db"])]
+    pub team: bool,
     /// Набор в двух базах (аудит A19): решение набора — в базе администратора, Knowledge и
     /// поиск — участника с доступом `rw`; поиск сливает каналы FTS двух баз. Эталон — прогон
     /// без флага (набор в одной базе); метка результата — `split-db`
@@ -303,6 +318,9 @@ pub struct EvalArgs {
     /// --docs --compare: только запросы к файлам этого формата (pdf, docx, xlsx, pptx)
     #[arg(long, value_name = "FORMAT", requires = "docs")]
     pub docs_format: Option<String>,
+    /// Специализированный замер (eval ocr)
+    #[command(subcommand)]
+    pub command: Option<EvalCommand>,
 }
 
 /// Каталоги и файлы набора.
@@ -351,7 +369,10 @@ impl Paths {
             glossary: eval.join("glossary.toml"),
             sessions_corpus: eval.join(corpus::SESSIONS_CORPUS_DIR),
             results: a.out.clone().unwrap_or_else(|| eval.join("results")),
-            work: repo.join("target").join("eval"),
+            work: a
+                .work
+                .clone()
+                .unwrap_or_else(|| repo.join("target").join("eval")),
         }
     }
 }
@@ -417,7 +438,13 @@ fn full_set(a: &EvalArgs) -> bool {
 
 /// Точка входа `cargo xtask eval`.
 pub fn main(a: EvalArgs, repo: &Path) -> Result<()> {
+    if let Some(EvalCommand::Ocr(args)) = &a.command {
+        return ocr::run(args, repo);
+    }
     let p = Paths::new(repo, &a);
+    if a.team && !a.sessions {
+        return team::run(&a, &p);
+    }
     if a.docs {
         return docs::run(&a, &p);
     }

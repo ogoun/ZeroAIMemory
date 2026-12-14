@@ -105,6 +105,7 @@ fn reasons(want: &[(&str, u64)]) -> Value {
         "parse_timeout",
         "partial",
         "unsupported",
+        "ocr_failed",
     ] {
         let n = want.iter().find(|(r, _)| *r == k).map_or(0, |(_, n)| *n);
         m.insert(k.into(), json!(n));

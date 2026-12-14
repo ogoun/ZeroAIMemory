@@ -11,9 +11,10 @@ use serde_json::json;
 use zam_core::{Id, TargetKind, TargetRef};
 use zam_store::{
     Attribution, AuthorKind, Certainty, DataDir, Db, EdgeType, EntryKind, EntryPatch, EntryStatus,
-    FtsQuery, Migration, NewEntry, NewReportFile, NewTrigger, SessionTouch, SpaceKind, StoreError,
-    TargetFilter, TriggerKind, USER_MIGRATIONS, UserDbs, attachment_link, create_entry,
-    create_report, delete_entry, search_fts, supersede_entry, touch_session, update_entry,
+    FtsQuery, Migration, NewEntry, NewReportFile, NewTrigger, SESSIONS_COLUMN_0028,
+    SESSIONS_INDEX_0028, SessionTouch, SpaceKind, StoreError, TargetFilter, TriggerKind,
+    USER_MIGRATIONS, UserDbs, attachment_link, create_entry, create_report, delete_entry,
+    search_fts, supersede_entry, touch_session, update_entry,
 };
 
 fn tmp_dir(name: &str) -> PathBuf {
@@ -1194,9 +1195,7 @@ async fn migrate_0025_from_m57_db() {
     let path = dd.user_db(&user);
     std::fs::hard_link(&fixture, &path).unwrap();
 
-    let dbs = UserDbs::new(dd.users_dir());
-    let db = dbs.get(user).await.unwrap();
-    dbs.wait_rechunk(user).await;
+    let db = Db::open(&path, through_0028()).unwrap();
     assert!(path.with_file_name(format!("{user}.db.bak-v24")).exists());
     let ((counts_after, objects_after, seen_after, rows_after), checks) = db
         .read(|c| {
@@ -1209,8 +1208,8 @@ async fn migrate_0025_from_m57_db() {
         .await
         .unwrap();
     let (version, violations, fk, integrity) = checks;
-    // 0025 и следом 0026 (M6.5), 0027 (M7.3) — последняя схема
-    assert_eq!(version, USER_MIGRATIONS.len() as u32);
+    // 0025–0028 — граница этого регрессионного теста прежней схемы
+    assert_eq!(version, through_0028().len() as u32);
     assert_eq!(violations, 0, "foreign_key_check не пуст");
     assert!(fk, "foreign_keys выключены после миграции");
     assert_eq!(integrity, "ok");
@@ -1410,11 +1409,11 @@ async fn reopen_v25_repairs_late_0025_schema() {
     }
     // копии перед миграцией нет: мигратор ничего не применял
     assert!(!dir.join("u.db.bak-v25").exists());
-    // текущие миграции: 0026, 0027 и 0028 поверх дособранной схемы
-    let fresh = fresh_schema(&dir, USER_MIGRATIONS);
-    drop(Db::open(&path, USER_MIGRATIONS).unwrap());
+    // миграции 0026–0028 поверх дособранной схемы; поздние пересборки — не часть этой проверки
+    let fresh = fresh_schema(&dir, through_0028());
+    drop(Db::open(&path, through_0028()).unwrap());
     let c = conn(&path);
-    assert_eq!(user_version(&c), USER_MIGRATIONS.len() as u32);
+    assert_eq!(user_version(&c), through_0028().len() as u32);
     assert_eq!(master_objects(&c), fresh);
     // прежние таблицы — те же строки; 0027 (M7.3) добавила пустые таблицы и строку
     // `meta.usage_opened_since`, 0028 (M9.1) — пустые таблицы (и столбец, индекс `sessions`)
@@ -1501,10 +1500,16 @@ const TABLES_0027: [&str; 7] = [
     "works",
 ];
 
-/// Объекты 0027 — семь таблиц и их индексы — у чистой базы последней схемой; SQL таблиц — SQL
+/// Миграции до 0028: граница проверок неизменности прежней схемы. Более поздние миграции
+/// намеренно меняют `proposals` и `session_steps` и проверяются отдельно.
+fn through_0028() -> &'static [Migration] {
+    &USER_MIGRATIONS[..28]
+}
+
+/// Объекты 0027 — семь таблиц и их индексы — у чистой базы схемой 0028; SQL таблиц — SQL
 /// миграции ([`create_in`]).
 fn objects_0027(dir: &Path) -> BTreeSet<MasterObject> {
-    let objs: BTreeSet<MasterObject> = fresh_schema(dir, USER_MIGRATIONS)
+    let objs: BTreeSet<MasterObject> = fresh_schema(dir, through_0028())
         .into_iter()
         .filter(|o| TABLES_0027.contains(&o.2.as_str()))
         .collect();
@@ -1530,11 +1535,7 @@ const TABLES_0028: [&str; 4] = [
     "usage_batches",
 ];
 
-/// Столбец 0028 у `sessions` — как его вписывает `ALTER TABLE ADD COLUMN` ([`add_columns`]).
-const SESSIONS_COLUMN_0028: &str = "last_step_at TEXT";
-
-/// Индекс 0028 на прежней таблице `sessions`.
-const SESSIONS_INDEX_0028: &str = "sessions_open_root";
+// Столбец и индекс 0028 импортированы из общего эталона `zam_store`.
 
 /// SQL `CREATE INDEX <name>` из текста миграции `sql` как его хранит `sqlite_master` (без лишних
 /// пробелов).
@@ -1558,10 +1559,10 @@ fn with_0028_sessions(o: &MasterObject) -> MasterObject {
 }
 
 /// Объекты 0028 — четыре таблицы, их индексы и автоиндексы, индекс [`SESSIONS_INDEX_0028`] на
-/// `sessions` — у чистой базы последней схемой; SQL таблиц и индекса `sessions` — SQL миграции
+/// `sessions` — у чистой базы схемой 0028; SQL таблиц и индекса `sessions` — SQL миграции
 /// ([`create_in`], [`index_in`]).
 fn objects_0028(dir: &Path) -> BTreeSet<MasterObject> {
-    let fresh = fresh_schema(dir, USER_MIGRATIONS);
+    let fresh = fresh_schema(dir, through_0028());
     let objs: BTreeSet<MasterObject> = fresh
         .iter()
         .filter(|&o| {
@@ -1820,7 +1821,7 @@ async fn migrate_0026_from_m6_db() {
     assert!(rows_before.iter().any(|r| r.1 == "report"));
     assert_eq!(imported_before.len(), 2, "{imported_before:?}");
 
-    let db = Db::open(&path, USER_MIGRATIONS).unwrap();
+    let db = Db::open(&path, through_0028()).unwrap();
     let bak = path.with_file_name(format!("{user}.db.bak-v25"));
     assert!(bak.exists());
     let (counts_after, objects_after, rows_after, imported_after, checks) = db
@@ -1836,10 +1837,10 @@ async fn migrate_0026_from_m6_db() {
         })
         .await
         .unwrap();
-    // 0026 и следом 0027 (M7.3) — последняя схема
+    // 0026–0028 — граница этого регрессионного теста прежней схемы
     assert_eq!(
         checks,
-        (USER_MIGRATIONS.len() as u32, 0, true, "ok".to_string())
+        (through_0028().len() as u32, 0, true, "ok".to_string())
     );
     // строки (в том числе Idempotency-Key и `imported_from`; все столбцы на своих местах) и
     // счётчики всех таблиц
@@ -1856,7 +1857,7 @@ async fn migrate_0026_from_m6_db() {
     // схема — как у чистой базы; от прежней отличается только SQL таблицы `entries`, объектами
     // 0027 (M7.3: семь новых таблиц и их индексы) и 0028 (M9.1: четыре новые таблицы и их
     // индексы, индекс `sessions_open_root`) и столбцом 0028 `sessions.last_step_at`
-    assert_eq!(objects_after, fresh_schema(&dir, USER_MIGRATIONS));
+    assert_eq!(objects_after, fresh_schema(&dir, through_0028()));
     let mut added = objects_0027(&dir);
     added.extend(objects_0028(&dir));
     assert!(added.is_subset(&objects_after));

@@ -142,6 +142,9 @@ enum Cmd {
         /// Предел кадра запроса, байт
         #[arg(long)]
         max_frame: usize,
+        /// Настройки OCR в JSON (запускает сервер)
+        #[arg(long)]
+        ocr: Option<String>,
     },
 }
 
@@ -462,8 +465,14 @@ fn main() -> anyhow::Result<()> {
         }));
     }
     // рабочий процесс документов — тоже без runtime: свой журнал в stderr, кадры stdin/stdout
-    if let Cmd::DocWorker { pdfium, max_frame } = cmd {
-        std::process::exit(zam_server::docs::worker::run(pdfium, max_frame));
+    if let Cmd::DocWorker {
+        pdfium,
+        max_frame,
+        ocr,
+    } = cmd
+    {
+        let ocr = ocr.map(|json| serde_json::from_str(&json)).transpose()?;
+        std::process::exit(zam_server::docs::worker::run(pdfium, max_frame, ocr));
     }
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()

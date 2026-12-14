@@ -33,6 +33,7 @@
   import ExplainBlock from '../components/ExplainBlock.svelte';
   import FormDialog from '../components/FormDialog.svelte';
   import JournalSplit from '../components/JournalSplit.svelte';
+  import LazyFail from '../components/LazyFail.svelte';
   import RecordTools from '../components/RecordTools.svelte';
   import StatusTabs from '../components/StatusTabs.svelte';
   import { ApiError, createEdge, errorText, getEntry, getNode, type Certainty, type Me, type Space } from '../lib/api';
@@ -115,6 +116,7 @@
   let labels = $state<Map<string, string>>(new Map());
   /** Свои решения — цели поля «Куда» окна принятия (M9.1 §10.2). */
   let mine = $state<Space[]>([]);
+  let spacesError = $state('');
   $effect(() => {
     const u = me.user_id;
     spaceLabels(u)
@@ -124,12 +126,12 @@
       .catch(() => {
         // имя проекта — подсказка: без реестра строка показывает ссылку
       });
-    // тот же запрос `GET /spaces` (кэш `worksApi`); сбой — в «Куда» только общие и цель предложения
+    // тот же запрос `GET /spaces` (кэш `worksApi`); сбой виден у цели принятия, не исчезает молча
     ownSolutions(u)
       .then((l) => {
         if (u === me.user_id) mine = l;
       })
-      .catch(() => {});
+      .catch((e) => (spacesError = errorText(e)));
   });
   /** Проект предложения: пространство основной записи уборки или источника кандидата в Rules. */
   const projectOf = (x: Item): string => (x.type === 'tidy' ? (x.records?.[0]?.space ?? '') : (x.source_space ?? '')) || '';
@@ -158,12 +160,13 @@
   let pc = $derived(proposalCounts.get(me.user_id, 'rules'));
   /** Выбранная вкладка; `null` — по числам открытых, когда они придут. */
   let picked = $state<Tab | null>(null);
-  let tab = $derived<Tab>(picked ?? (pc && !pc.rules && pc.tidy ? 'tidy' : 'rule'));
+  let tab = $derived<Tab>(picked ?? (pc && !pc.rules && pc.tidy ? 'tidy' : pc && !pc.rules && pc.team ? 'team' : 'rule'));
   /** Существительное числа во вкладке: «Уборка, 3 открытых». */
   const OPEN_FORMS = ['открытое', 'открытых', 'открытых'] as const;
   let tabs = $derived([
     { id: 'rule', title: 'Правила', count: pc?.rules },
     { id: 'tidy', title: 'Уборка', count: pc ? (pc.tidy ?? 0) : undefined },
+    { id: 'team', title: 'Команде', count: pc ? (pc.team ?? 0) : undefined },
   ]);
 
   function selectTab(t: Tab) {
@@ -176,9 +179,9 @@
   let items = $state<Item[]>([]);
   let loaded = $state(false);
   let error = $state('');
-  let filters = $state<Record<Tab, '' | Proposal['status']>>({ rule: 'proposed', tidy: 'proposed' });
+  let filters = $state<Record<Tab, '' | Proposal['status']>>({ rule: 'proposed', tidy: 'proposed', team: 'proposed' });
   /** Фильтр «Проект» вкладки: id пространства, '' — все. */
-  let projects = $state<Record<Tab, string>>({ rule: '', tidy: '' });
+  let projects = $state<Record<Tab, string>>({ rule: '', tidy: '', team: '' });
   let card = $state<Card | null>(null);
   let cardError = $state('');
   /** Итог решения в карточке (в фильтрах, кроме «ждут решения»); у принятия кандидата в правила —
@@ -307,6 +310,11 @@
     }
     if (focusAfter === 'status') return document.querySelector('[data-testid="proposals-status"]');
     return document.querySelector('[data-testid="proposal-decided"]');
+  }
+
+  async function teamDone(c: Card, state: string, result: string | null) {
+    const text = state === 'published' ? 'Отправлено команде: запись опубликована.' : state === 'review' ? 'Отправлено модератору команды.' : 'Предложение команде отклонено.';
+    await afterDecision(c.id, text, { text, ref: result ?? undefined });
   }
 
   // ---- основание кандидата в Rules и полные тексты записей уборки: по запросу ----
@@ -655,12 +663,14 @@
         агента. Rules приходят агенту в каждой сессии, поэтому кандидата принимает или отклоняет только человек; заметка Rules
         создаётся от вашего имени, происхождение — в её истории.
       </p>
-    {:else}
+    {:else if tab === 'tidy'}
       <p class="muted small intro">
         Уборка памяти: ночью сервер находит в ваших решениях и Knowledge почти-дубли, противоречия, устаревшие и шумные записи
         и записи, которых не находят пробы, а агент или подключённая модель предлагает для каждой одну операцию. Само ничего не
         меняется: операцию выполняете вы — от вашего имени на текущей ревизии записи, история остаётся, удаления нет.
       </p>
+    {:else}
+      <p class="muted small intro">Предложения записей и заметок в общую память команды. Публикацию подтверждает владелец источника; противоречия и выбранные настройками записи дополнительно рассматривает модератор.</p>
     {/if}
     {#if error}<p class="error" role="alert">Не удалось получить предложения: {error}</p>{/if}
 
@@ -699,6 +709,7 @@
         {#if loaded && !visible.length}
           <p class="muted">
             {#if tab === 'rule'}{filters.rule === 'proposed' ? 'Кандидатов, ждущих решения, нет.' : 'Кандидатов нет.'}
+            {:else if tab === 'team'}{filters.team === 'proposed' ? 'Предложений команде, ждущих решения, нет.' : 'Предложений команде нет.'}
             {:else}{filters.tidy === 'proposed' ? 'Предложений уборки, ждущих решения, нет.' : 'Предложений уборки нет.'}{/if}
           </p>
         {:else if !loaded && !error}
@@ -718,6 +729,12 @@
                   {#if t.stale && p.status === 'proposed'}<span class="chip changed">запись изменилась</span>{/if}
                   {#if (t.records ?? []).some((r) => r.human_decision)}<span class="chip human">решение человека</span>{/if}
                 </div>
+              {:else if p.type === 'team'}
+                <button type="button" class="title" onclick={() => select(p.id)}>{p.targets[0]?.ref ?? 'Запись команде'}</button>
+                <div class="muted small preview" title={p.reason ?? ''}>{p.reason ?? ''}</div>
+                <div class="muted small">
+                  {statusText(p.status)} · {proposalAuthorText(p.author_kind, p.author, p.session)} · {localTime(p.created_at)}
+                </div>
               {:else}
                 <button type="button" class="title" onclick={() => select(p.id)}>{addrOf(p)}</button>
                 <div class="muted small preview" title={firstLine(p.content)}>{firstLine(p.content)}</div>
@@ -734,7 +751,20 @@
       {/snippet}
       {#snippet detail()}
         {#if cardError}<p class="error" role="alert">{cardError}</p>{/if}
-        {#if card && tidy && decision && buttons}
+        {#if card?.type === 'team'}
+          {#await import('../components/TeamProposal.svelte')}
+            <p class="muted">Загрузка…</p>
+          {:then { default: TeamProposal }}
+            <TeamProposal
+              card={card as ProposalCard}
+              writable={writableIn(card.space)}
+              {onexpired}
+              ondone={(state, result) => teamDone(card as Card, state, result)}
+            />
+          {:catch e}
+            <LazyFail error={e} label="Предложение команде не загрузилось" />
+          {/await}
+        {:else if card && tidy && decision && buttons}
           {@const c = card}
           {@const main = (tidy.records ?? [])[0]}
           <article class="card panel" aria-label="Карточка предложения уборки">
@@ -1035,6 +1065,7 @@
           {#each targets as o (o.v)}<option value={o.v}>{o.t}</option>{/each}
         </select>
       </label>
+      {#if spacesError}<p class="warn small" role="alert">Проекты не загружены: {spacesError}.</p>{/if}
     {/if}
     <label>
       Путь в {aScope === 'all' ? 'Rules' : 'правилах проекта'}

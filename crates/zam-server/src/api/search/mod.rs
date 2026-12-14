@@ -32,7 +32,7 @@
 //!   источник действующей выжимки шага 0 **этого же** ответа (та же цель и ревизия; у
 //!   источника-секции — только карточки, чей чанк целиком лежит в тексте секции), идёт без
 //!   фрагмента и текста с пометкой `(выдавалось, в выжимке)`, в JSON — `seen: true`,
-//!   `in_cache: true` ([`mark_cache_sources`]): текст источника уже в ответе; у `[cache, stale:
+//!   `in_cache: true` (`mark_cache_sources`): текст источника уже в ответе; у `[cache, stale:
 //!   …]` фрагмент остаётся;
 //! - `filters.kinds` — виды целей: `note`, `insight`, `changelog`, `release`, `attachment`
 //!   (фрагменты вложений, M5; см. «Вложения») — по умолчанию все, `folder` — карточки папок
@@ -45,7 +45,7 @@
 //!   нет (400 тем же текстом, что у неизвестного), его умолчания и `scope_hash` прежние.
 //!   Идеи (M5.7 §4) — вид `idea`: у токена только явным `kinds`, у сессии WebUI — и по
 //!   умолчанию; статусы по умолчанию `new, proposed, deferred, accepted`. Вид и статусы идей в
-//!   ключ кэша выжимок не входят ([`scope_key`]).
+//!   ключ кэша выжимок не входят (`scope_key`).
 //!   `filters.certainty` — эпистемические статусы (`axiom`, `theorem`, `hypothesis`, §7.5)
 //!   заметок и записей; пусто — любые, иначе цели без статуса не проходят (Qdrant, FTS и
 //!   проверка хитов). Бусты `search.boost_axiom`/`boost_theorem`/`boost_hypothesis`
@@ -61,7 +61,7 @@
 //! `solution access pending|rejected|revoked`. Human ищется только каналом FTS: в Qdrant его
 //! нет, и сервер не передаёт его в фильтр векторного запроса.
 //!
-//! **Шаг 0 — кэш выжимок** (§9.3, §9.4; [`cache_step`]): без `no_cache: true` поиск после
+//! **Шаг 0 — кэш выжимок** (§9.3, §9.4; `cache_step`): без `no_cache: true` поиск после
 //! каналов (нужен dense-вектор запроса) ищет действующую выжимку того же `scope_hash` и
 //! похожего запроса; не больше двух выжимок идут первыми элементами `kind: "cache"` (md —
 //! `[cache] «запрос» — выжимка <дата>, <N> источников, все актуальны (id: c_…)` и текст;
@@ -79,10 +79,10 @@
 //! `QUERY_MAX_CHARS` проверяется по исходному тексту. Ответ несёт `expanded: [{term, word,
 //! with}]`. Умолчания видов: к `note`, `insight`, `changelog`, `release` добавлены `term` и
 //! `question` (статус `answered`); открытые вопросы и задачи — только явным `filters.kinds`
-//! ([`default_statuses`]: фильтр статусов общий для FTS и `must_not` Qdrant, поэтому согласован
+//! (`default_statuses`: фильтр статусов общий для FTS и `must_not` Qdrant, поэтому согласован
 //! в обоих каналах); `include_history` снимает фильтр статусов у всех видов.
 //!
-//! **Термины первыми** (M7.7 §13.7, `search.terms_first`; [`lift_terms`]): имя или псевдоним
+//! **Термины первыми** (M7.7 §13.7, `search.terms_first`; `lift_terms`): имя или псевдоним
 //! действующего термина пространств цели есть в запросе целым словом или фразой прозы (разбор
 //! подсказок терминов к промпту, [`crate::glossary::GlossaryIndex::find_in_head`]: аббревиатура
 //! — с учётом регистра, код и идентификаторы — не проза) — элементы этого термина среди
@@ -93,13 +93,13 @@
 //!
 //! **Алгоритм** (§9.2):
 //! 1. Параллельно: каналы FTS — запрос на базу в пределах пространств её целей (общие решения
-//!    одного владельца — одним запросом, [`owner_groups`], аудит A20; хиты делятся по целям,
+//!    одного владельца — одним запросом, `owner_groups`, аудит A20; хиты делятся по целям,
 //!    базы — параллельно, затем [`merge::merge_channels`] по сырому баллу FTS5) и — если
 //!    векторный канал доступен ([`IndexRuntime::vector_available`]) — эмбеддинг запроса
 //!    (`spawn_blocking`, сессия запросов) и **один** `VectorIndex::search` с областями всех
 //!    целей без Human, не дольше `search.vector_timeout_ms` (аудит A21; не уложился — только
 //!    FTS, `degraded_reason: vector_timeout`). Внутренний поиск `/recall` — ещё и не дольше
-//!    остатка срока сбора за вычетом запаса на FTS и сборку ответа ([`vector_limit`]): медленный
+//!    остатка срока сбора за вычетом запаса на FTS и сборку ответа (`vector_limit`): медленный
 //!    Qdrant не съедает срок хука, подсказки приходят из FTS.
 //! 2. Векторные хиты направляются в базу владельца (`VectorHit::user_id`) и проверяются по
 //!    SQLite ([`live_chunks`]) в пространствах своей цели: чанк текущей ревизии, узел
@@ -199,7 +199,8 @@
 //! upsert видны вектору; цель, проиндексированная между снимком и запросом, лишь завышает
 //! счётчик. `omitted {budget, weak}` (M6.6 §9, замечание 11; всегда, нули — без усечения) —
 //! карточки, не вошедшие в ответ: не поместились в `budget_tokens` и отсечены как слабые
-//! (`brief_min_rel`); выжимки шага 0 не считаются. `timings {fts_ms, embed_ms, vector_ms,
+//! (`brief_min_rel`); выжимки шага 0 не считаются. `timings {fts_ms, fts_team_ms, fts_other_ms,
+//! embed_ms, vector_ms,
 //! fuse_ms, rerank_ms, expand_ms, pending_ms, total_ms}` (`null` — этап не выполнялся;
 //! `total_ms` — весь обработчик без сериализации ответа). Маркеры совпадений в JSON —
 //! U+E000/U+E001.
@@ -211,12 +212,12 @@
 //!
 //! **Формат `md`** — карточки v2 (§9.3, M6 §4.1), по одной на элемент:
 //! `<n>. n:<id> <пространство>/<путь> › <секция>  [.82] r<N>[ · ax|th|hyp] · <дата UTC
-//! yyyy-MM-dd HH:mm:ss> · <N>t` ([`card_tail`]; возраста нет, `age_days` — в JSON); у записи —
+//! yyyy-MM-dd HH:mm:ss> · <N>t` (`card_tail`; возраста нет, `age_days` — в JSON); у записи —
 //! `<n>. i:<id> insight/<вид> «<заголовок>»  [.77][ hyp ·][ <статус, если не active> ·] <дата> ·
 //! <N>t` (`c:` — changelog, `r:` — release; ревизии в хвосте записи нет), у папки —
 //! `f:<id> <пространство>/<путь>/  [.61] <N> детей`; у соседа `expand=graph` — ` · via <тип> ←
 //! <родитель>`. **Бюджет** Markdown — вся карточка счётчиком сервера вместе со строками
-//! деградации, предупреждений и строкой MCP `~N tok` ([`pack_items`]); `brief`/`notes` без
+//! деградации, предупреждений и строкой MCP `~N tok` (`pack_items`); `brief`/`notes` без
 //! карточек с баллом ниже `brief_min_rel × лучший` (поле запроса или `search.brief_min_rel`).
 //! под ней с отступом — сниппет (`brief`, маркеры → `**…**`), L0 (`notes`) или текст
 //! (`chunks`); балл — реранка, если элемент переставлен им. При деградации строка
@@ -227,7 +228,7 @@
 //! же), слабые карточки в неё не идут; заголовок ответа `X-Zam-Omitted: budget=N; weak=M`.
 //!
 //! **Ошибки баз владельцев.** Любой сбой чтения базы чужого решения — FTS, проверка векторных
-//! хитов, листы сводок, `expand`, L0, `pending_count` — исключает решение целиком ([`Health`]):
+//! хитов, листы сводок, `expand`, L0, `pending_count` — исключает решение целиком (`Health`):
 //! WARN в журнал, `warnings: ["solution unavailable"]`, элементы этой цели убираются из
 //! выдачи, ответ строится по остальным целям. Сбой личной базы — ошибка запроса, как в M2.
 mod cache_step;
@@ -270,7 +271,7 @@ use zam_store::{
     seen_revs, text_snippet, touch_session,
 };
 
-/// Параметры лёгкого поиска ([`search_with`]; M6 §16): глубина каналов FTS и сниппеты. Для
+/// Параметры лёгкого поиска (`search_with`; M6 §16): глубина каналов FTS и сниппеты. Для
 /// подсказок-идей — `channel_depth = max(4 × top_k, 20)`, `snippets = false`
 /// (`api/recall/ideas.rs`, `idea_light_search`).
 pub use zam_store::LightSearch;
@@ -281,7 +282,7 @@ use self::targets::{
 };
 use super::doc_locator::{self, Sheets, secret_sheet};
 use super::json_body;
-use super::scope::skip_foreign;
+use super::scope::{Role, skip_foreign};
 use super::sessions::{McpOrigin, RequestSession, explicit_only, seen_session};
 use crate::app::AppState;
 use crate::attrib::{AREA_HEADER, header_value};
@@ -715,14 +716,21 @@ fn scope_key(sc: &ScopeReq, t: &TargetFilter, solution: Option<&SolutionGuid>) -
     if !t.insight_kinds.is_empty() {
         filters["insight_kinds"] = json!(sorted(&t.insight_kinds));
     }
-    zam_store::scope_hash(&json!({
+    let mut scope = json!({
         "solution": solution.map(SolutionGuid::as_str),
         "include_knowledge": sc.include_knowledge.unwrap_or(true),
         "include_rules": sc.include_rules.unwrap_or(true),
         "path_prefix": path_prefix(sc),
         "area": t.area,
         "filters": filters,
-    }))
+    });
+    if sc.include_team == Some(false) {
+        scope["include_team"] = json!(false);
+    }
+    if sc.team_only {
+        scope["team_only"] = json!(true);
+    }
+    zam_store::scope_hash(&scope)
 }
 
 /// Статусы, которые векторный фильтр исключает (`must_not`): точки без статуса (узлы,
@@ -1035,6 +1043,10 @@ struct Item {
     stale_refs: Vec<String>,
     /// Термин словаря, названный в запросе и поднятый в начало выдачи ([`lift_terms`]).
     term_first: bool,
+    /// Элемент из общей памяти команды.
+    team: bool,
+    /// Позиция, Markdown и его стоимость после потолка Team; сбрасывается при изменении карточки.
+    team_card: Option<(usize, String, usize)>,
 }
 
 impl Item {
@@ -1671,7 +1683,8 @@ fn pack_items(
     for it in items {
         let n = out.len() + 1;
         let mut p = Packed::whole(it);
-        let cost = count(&item_md(n, &p, mode, spaces));
+        let cost = item_cost(n, &p, mode, spaces, count);
+        p.item.team_card = None;
         if used + cost <= budget_tokens {
             used += cost;
             out.push(p);
@@ -1746,7 +1759,7 @@ fn pack_whole(
     let mut rest = items.into_iter();
     while let Some(it) = rest.next() {
         let p = Packed::whole(it);
-        let cost = count(&item_md(out.len() + 1, &p, mode, spaces));
+        let cost = item_cost(out.len() + 1, &p, mode, spaces, count);
         if used + cost > budget_tokens {
             let mut back: Vec<Item> = out.into_iter().map(Packed::into_item).collect();
             back.push(p.into_item());
@@ -1757,6 +1770,64 @@ fn pack_whole(
         out.push(p);
     }
     Ok(out)
+}
+
+struct TeamCap {
+    share: f64,
+    top_k: usize,
+    budget: usize,
+}
+
+fn cap_team_items(
+    items: &mut Vec<Item>,
+    team_only: bool,
+    cap: TeamCap,
+    mode: SearchMode,
+    spaces: &HashMap<Id, Space>,
+    count: &dyn Fn(&str) -> usize,
+) -> usize {
+    let TeamCap {
+        share,
+        top_k,
+        budget,
+    } = cap;
+    if team_only || !items.iter().any(|it| !it.team) {
+        return 0;
+    }
+    let count_cap = if share == 0.0 {
+        0
+    } else {
+        ((share * top_k as f64).round() as usize).max(1)
+    };
+    let token_cap = (share * budget as f64) as usize;
+    let mut team_count = 0;
+    let mut team_tokens = 0;
+    let mut omitted = 0;
+    let mut out = Vec::with_capacity(items.len());
+    for it in std::mem::take(items) {
+        if !it.team {
+            out.push(it);
+            continue;
+        }
+        if team_count >= count_cap {
+            omitted += 1;
+            continue;
+        }
+        let mut p = Packed::whole(it);
+        let n = out.len() + 1;
+        let md = item_md(n, &p, mode, spaces);
+        let cost = count(&md);
+        if team_tokens + cost > token_cap {
+            omitted += 1;
+            continue;
+        }
+        team_count += 1;
+        team_tokens += cost;
+        p.item.team_card = Some((n, md, cost));
+        out.push(p.into_item());
+    }
+    *items = out;
+    omitted
 }
 
 /// Упаковка ответа поиска в бюджет вместе со строкой хвоста об усечении (M6 §4.2, M6.6 §9,
@@ -1852,7 +1923,14 @@ fn folder_json(p: &Packed, children: i64, mode: SearchMode, spaces: &HashMap<Id,
     if let Some(g) = space.and_then(|s| s.solution_guid.as_ref()) {
         o.insert("agent_solution_id".into(), json!(g));
     }
-    o.insert("path".into(), json!(h.path));
+    o.insert(
+        "path".into(),
+        if p.item.team {
+            json!(format!("team/{}", h.path))
+        } else {
+            json!(h.path)
+        },
+    );
     o.insert("heading_path".into(), json!(""));
     o.insert("level".into(), json!(h.level));
     o.insert("kind".into(), json!("folder"));
@@ -1861,6 +1939,9 @@ fn folder_json(p: &Packed, children: i64, mode: SearchMode, spaces: &HashMap<Id,
     o.insert("sources".into(), json!(p.item.sources));
     o.insert("tokens".into(), json!(p.tokens));
     o.insert("child_count".into(), json!(children));
+    if p.item.team {
+        o.insert("team".into(), json!(true));
+    }
     if mode == SearchMode::Notes {
         o.insert("l0".into(), json!(p.item.l0));
     } else {
@@ -1925,7 +2006,14 @@ fn item_json(p: &Packed, mode: SearchMode, spaces: &HashMap<Id, Space>, now: Tim
     if let Some(g) = space.and_then(|s| s.solution_guid.as_ref()) {
         o.insert("agent_solution_id".into(), json!(g));
     }
-    o.insert("path".into(), json!(h.path));
+    o.insert(
+        "path".into(),
+        if p.item.team {
+            json!(format!("team/{}", h.path))
+        } else {
+            json!(h.path)
+        },
+    );
     o.insert("heading_path".into(), json!(h.heading_path));
     o.insert("level".into(), json!(h.level));
     o.insert("rev".into(), json!(h.rev));
@@ -1964,6 +2052,9 @@ fn item_json(p: &Packed, mode: SearchMode, spaces: &HashMap<Id, Space>, now: Tim
         }
     }
     o.insert("seen".into(), json!(p.item.seen));
+    if p.item.team {
+        o.insert("team".into(), json!(true));
+    }
     if p.item.in_cache {
         o.insert("in_cache".into(), json!(true));
     }
@@ -2111,14 +2202,38 @@ fn attachment_card(
 
 /// Карточка §9.3, M6 §4.1: `1. n:<id> <space>/<path> › <секция>  [.82] r7 · 2026-10-10 14:03:22
 /// · 340t` (у записи журнала — [`entry_card`], у вложения — [`attachment_card`]).
+fn item_cost(
+    n: usize,
+    p: &Packed,
+    mode: SearchMode,
+    spaces: &HashMap<Id, Space>,
+    count: &dyn Fn(&str) -> usize,
+) -> usize {
+    if let Some((at, _, cost)) = &p.item.team_card
+        && *at == n
+    {
+        return *cost;
+    }
+    count(&item_md(n, p, mode, spaces))
+}
+
 fn item_md(n: usize, p: &Packed, mode: SearchMode, spaces: &HashMap<Id, Space>) -> String {
+    if let Some((at, md, _)) = &p.item.team_card
+        && *at == n
+    {
+        return md.clone();
+    }
     let h = &p.item.hit;
     // у переставленных реранкером `score` — его балл с бустами (§9.2 п. 5)
     let score = p.item.score.min(1.0);
     let mut line = match (&h.entry, p.item.folder) {
         // карточка папки: `f:<id> <пространство>/<путь>/  [.61] 4 детей`
         (_, Some(children)) => {
-            let space = spaces.get(&h.space_id).map_or("?", |s| s.name.as_str());
+            let space = if p.item.team {
+                "team"
+            } else {
+                spaces.get(&h.space_id).map_or("?", |s| s.name.as_str())
+            };
             format!(
                 "{n}. f:{} {space}/{}/  [{}] {children} детей\n",
                 h.target.id,
@@ -2131,12 +2246,20 @@ fn item_md(n: usize, p: &Packed, mode: SearchMode, spaces: &HashMap<Id, Space>) 
             entry_card(e, h.target.id, score, h.updated_at, p.tokens)
         ),
         (None, None) if h.attachment.is_some() => {
-            let space = spaces.get(&h.space_id).map_or("?", |s| s.name.as_str());
+            let space = if p.item.team {
+                "team"
+            } else {
+                spaces.get(&h.space_id).map_or("?", |s| s.name.as_str())
+            };
             let a = h.attachment.as_ref().expect("проверено выше");
             format!("{n}. {}", attachment_card(h, a, space, score, p.tokens))
         }
         (None, None) => {
-            let space = spaces.get(&h.space_id).map_or("?", |s| s.name.as_str());
+            let space = if p.item.team {
+                "team"
+            } else {
+                spaces.get(&h.space_id).map_or("?", |s| s.name.as_str())
+            };
             let mut line = format!("{n}. {} {space}/{}", h.target, h.path);
             if !h.heading_path.is_empty() {
                 line.push_str(" › ");
@@ -2427,8 +2550,85 @@ async fn check_folders(
     Ok(out)
 }
 
+fn origin_part(it: &Item) -> (String, Id) {
+    if let Some(a) = &it.hit.attachment {
+        return ("node".into(), a.node_id);
+    }
+    let kind = match it.hit.target.kind {
+        TargetKind::Node => "node",
+        TargetKind::Entry | TargetKind::Attachment => "entry",
+    };
+    (kind.into(), it.hit.target.id)
+}
+
+fn level_priority(targets: &[SearchTarget], it: &Item) -> u8 {
+    if it.team {
+        return 2;
+    }
+    let solution = targets[it.target]
+        .spaces
+        .iter()
+        .any(|s| s.id == it.hit.space_id && s.kind == SpaceKind::Solution);
+    if solution { 1 } else { 3 }
+}
+
+async fn shadow_team_sources(
+    targets: &[SearchTarget],
+    items: &mut Vec<Item>,
+) -> Result<(), ApiError> {
+    let mut origins = HashMap::new();
+    for (ti, target) in targets.iter().enumerate() {
+        if !matches!(target.role, Role::Team(_)) {
+            continue;
+        }
+        let keys = items
+            .iter()
+            .filter(|it| it.target == ti)
+            .map(origin_part)
+            .collect();
+        let found = super::team::source_origins(&target.db, keys).await?;
+        for (key, origin) in found {
+            origins.insert((ti, key), origin);
+        }
+    }
+    if origins.is_empty() {
+        return Ok(());
+    }
+    let origin = |it: &Item| {
+        let key = origin_part(it);
+        if it.team {
+            origins.get(&(it.target, key.clone())).cloned().unwrap_or((
+                targets[it.target].owner,
+                key.0,
+                key.1,
+            ))
+        } else {
+            (targets[it.target].owner, key.0, key.1)
+        }
+    };
+    let priorities: Vec<u8> = items.iter().map(|it| level_priority(targets, it)).collect();
+    let mut best: HashMap<(Id, String, Id), u8> = HashMap::new();
+    for (it, priority) in items.iter().zip(&priorities) {
+        best.entry(origin(it))
+            .and_modify(|old| *old = (*old).min(*priority))
+            .or_insert(*priority);
+    }
+    let mut i = 0;
+    items.retain(|it| {
+        let keep = best.get(&origin(it)) == Some(&priorities[i]);
+        i += 1;
+        keep
+    });
+    Ok(())
+}
+
 /// Карточка папки цели `target` с баллом `score` (см. модуль, «Папки»).
-fn folder_card(target: usize, f: &zam_store::FolderRow, score: f64) -> Item {
+fn folder_card(
+    targets: &[SearchTarget],
+    target: usize,
+    f: &zam_store::FolderRow,
+    score: f64,
+) -> Item {
     let l0 = f.l0.clone().unwrap_or_default();
     Item {
         target,
@@ -2469,6 +2669,8 @@ fn folder_card(target: usize, f: &zam_store::FolderRow, score: f64) -> Item {
         in_cache: false,
         stale_refs: Vec::new(),
         term_first: false,
+        team: matches!(targets[target].role, Role::Team(_)),
+        team_card: None,
     }
 }
 
@@ -2870,6 +3072,7 @@ pub(crate) async fn search_with(
     let fts = async {
         let t = Instant::now();
         let runs = join_all(groups.iter().map(|g| async {
+            let group_t = Instant::now();
             let tg = &targets[g[0]];
             let spaces: Vec<Id> = g.iter().flat_map(|&i| targets[i].space_ids()).collect();
             let (exp, named) = glossary_for(&st, &tg.db, &spaces, &qterms, &req.query, want).await;
@@ -2886,7 +3089,7 @@ pub(crate) async fn search_with(
                 Some(l) => search_fts_channels_light(&tg.db, q, l).await,
                 None => search_fts_channels(&tg.db, q).await,
             };
-            (r, exp, named)
+            (r, exp, named, ms(group_t))
         }))
         .await;
         (runs, ms(t))
@@ -2983,7 +3186,14 @@ pub(crate) async fn search_with(
     let mut expanded: Vec<Expansion> = Vec::new();
     // (цель, id термина), названные в запросе (M7.7 §13.7)
     let mut named: HashSet<(usize, Id)> = HashSet::new();
-    for (g, (r, exp, terms)) in groups.iter().zip(runs) {
+    let mut fts_team_ms = None;
+    let mut fts_other_ms: Option<f64> = None;
+    for (g, (r, exp, terms, group_ms)) in groups.iter().zip(runs) {
+        if matches!(targets[g[0]].role, Role::Team(_)) {
+            fts_team_ms = Some(group_ms);
+        } else {
+            fts_other_ms = Some(fts_other_ms.map_or(group_ms, |old| old.max(group_ms)));
+        }
         // цели, уже исключённые сбоем подсчёта `pending_count`, — не в выдаче
         let g: Vec<usize> = g.iter().copied().filter(|&i| health.alive[i]).collect();
         if g.is_empty() {
@@ -3221,11 +3431,16 @@ pub(crate) async fn search_with(
             if hit.snippet.is_empty() && light.is_none_or(|l| l.snippets) {
                 hit.snippet = text_snippet(&hit.text, &needles);
             }
+            let team = matches!(targets[*target].role, Role::Team(_));
             Some(Item {
                 target: *target,
                 chunk_ids: vec![hit.chunk_id.clone()],
                 hit,
-                score: r.score,
+                score: if team {
+                    r.score * st.cfg.search.w_team
+                } else {
+                    r.score
+                },
                 sources: r.sources,
                 l0: None,
                 text: None,
@@ -3237,6 +3452,8 @@ pub(crate) async fn search_with(
                 in_cache: false,
                 stale_refs: Vec::new(),
                 term_first: false,
+                team,
+                team_card: None,
             })
         })
         .collect();
@@ -3246,7 +3463,17 @@ pub(crate) async fn search_with(
             .iter()
             .take(st.cfg.search.max_folders)
             .map(|(i, f, rank)| {
-                folder_card(*i, f, folder_score(*rank, &weights, norm_max) / overflow)
+                folder_card(
+                    &targets,
+                    *i,
+                    f,
+                    folder_score(*rank, &weights, norm_max) / overflow
+                        * if matches!(targets[*i].role, Role::Team(_)) {
+                            st.cfg.search.w_team
+                        } else {
+                            1.0
+                        },
+                )
             })
             .collect()
     } else {
@@ -3351,6 +3578,7 @@ pub(crate) async fn search_with(
     }
     // элементы целей, исключённых на этих шагах, — прочь
     items.retain(|it| health.alive[it.target]);
+    shadow_team_sources(&targets, &mut items).await?;
     let expand_ms = ms(expand_t);
     // снимок `pending_count` (до векторного запроса) — только живых к этому моменту целей
     let pending: i64 = pending_by
@@ -3398,9 +3626,26 @@ pub(crate) async fn search_with(
         .flat_map(|t| t.spaces.iter().cloned())
         .map(|s| (s.id, s))
         .collect();
+    let team_omitted = cap_team_items(
+        &mut items,
+        req.scope.team_only,
+        TeamCap {
+            share: st.cfg.team.share,
+            top_k,
+            budget,
+        },
+        mode,
+        &by_id,
+        &count_tokens,
+    );
     // честный бюджет (M6 §4.2): Markdown целиком — выжимки шага 0, карточки, строки
     // деградации и предупреждений и строка MCP `~N tok` — счётчиком сервера; JSON — тот же отбор
-    let tail_md = md_tail(degraded, &warnings);
+    let mut tail_md = md_tail(degraded, &warnings);
+    if team_omitted > 0 {
+        tail_md.push_str(&format!(
+            "> ещё знаний команды: {team_omitted} (scope.team_only)\n"
+        ));
+    }
     let cache_md: String = cache_items.iter().map(cache_step::item_md).collect();
     let reserve = count_tokens(&cache_md)
         + count_tokens(&tail_md)
@@ -3475,10 +3720,12 @@ pub(crate) async fn search_with(
                 "warnings": warnings,
                 "expanded": expanded,
                 "pending_count": pending,
-                "omitted": {"budget": over_budget, "weak": weak},
+                "omitted": {"budget": over_budget, "weak": weak, "team": team_omitted},
                 "timings": {
                     "cache_ms": cache_ms,
                     "fts_ms": fts_ms,
+                    "fts_team_ms": fts_team_ms,
+                    "fts_other_ms": fts_other_ms,
                     "embed_ms": vrun.embed_ms,
                     "vector_ms": vrun.vector_ms,
                     "fuse_ms": fuse_ms,
@@ -3561,8 +3808,79 @@ mod tests {
                 in_cache: false,
                 stale_refs: Vec::new(),
                 term_first: false,
+                team: false,
+                team_card: None,
             })
             .collect()
+    }
+
+    #[test]
+    fn team_card_cache_is_position_bound_and_cleared_before_packing() {
+        let mut its = items(vec![hit(Id::new(), "командная карточка")], false);
+        its[0].team = true;
+        its[0].team_card = Some((1, "cached\n".into(), 7));
+        let p = Packed::whole(its[0].clone());
+        assert_eq!(
+            item_cost(1, &p, SearchMode::Brief, &HashMap::new(), &count_tokens),
+            7
+        );
+        assert_eq!(
+            item_md(1, &p, SearchMode::Brief, &HashMap::new()),
+            "cached\n"
+        );
+        assert_ne!(
+            item_md(2, &p, SearchMode::Brief, &HashMap::new()),
+            "cached\n"
+        );
+        let packed = pack_items(its, SearchMode::Brief, 1000, &count_tokens, &HashMap::new());
+        assert!(packed[0].item.team_card.is_none());
+    }
+
+    #[test]
+    fn team_cap_limits_mixed_results_but_not_team_only() {
+        let mut its = items(
+            (0..4)
+                .map(|i| hit(Id::new(), &format!("текст {i}")))
+                .collect(),
+            false,
+        );
+        for it in its.iter_mut().take(3) {
+            it.team = true;
+        }
+        let omitted = cap_team_items(
+            &mut its,
+            false,
+            TeamCap {
+                share: 0.25,
+                top_k: 4,
+                budget: 10_000,
+            },
+            SearchMode::Brief,
+            &HashMap::new(),
+            &count_tokens,
+        );
+        assert_eq!(omitted, 2);
+        assert_eq!(its.iter().filter(|it| it.team).count(), 1);
+        assert_eq!(its.len(), 2);
+
+        let mut only = items(vec![hit(Id::new(), "командная карточка")], false);
+        only[0].team = true;
+        assert_eq!(
+            cap_team_items(
+                &mut only,
+                true,
+                TeamCap {
+                    share: 0.0,
+                    top_k: 10,
+                    budget: 10_000,
+                },
+                SearchMode::Brief,
+                &HashMap::new(),
+                &count_tokens,
+            ),
+            0
+        );
+        assert_eq!(only.len(), 1);
     }
 
     /// M7.7 §13.7: термины, названные в запросе, — первыми, не больше двух (с лучшим баллом,

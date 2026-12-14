@@ -108,7 +108,7 @@ fn model_ids(cfg: &ServerConfig) -> Vec<&str> {
 pub const BUNDLED_TOKENIZERS_DIR: &str = "tokenizers";
 
 /// Точный счётчик выдачи без модели — `tokenizer.json` из комплекта ([`BUNDLED_TOKENIZERS_DIR`]):
-/// сначала для [`model_ids`], затем bge-m3 (в комплекте именно он; оценка без модели тоже
+/// сначала для `model_ids`, затем bge-m3 (в комплекте именно он; оценка без модели тоже
 /// откалибрована по bge-m3, так что при `ml.embed_model` другой, неустановленной модели bge-m3
 /// точнее оценки). Файла нет или он не читается — `None` (бюджеты считает оценка).
 pub fn bundled_tokenizer(cfg: &ServerConfig) -> Option<zam_ml::BgeTokenCounter> {

@@ -929,6 +929,12 @@ pub(crate) fn write_project_file(target: &Path, bytes: &[u8]) -> Result<(), CliE
         }
     }
     let _ = std::fs::remove_file(&tmp);
+    write_fallback(target, bytes, last)
+}
+
+/// Запасная запись после неудачного rename: только поверх обычного файла или на пустое место.
+fn write_fallback(target: &Path, bytes: &[u8], last: std::io::Error) -> Result<(), CliError> {
+    let fail = |e: std::io::Error| CliError::config(format!("запись {}: {e}", target.display()));
     if std::fs::symlink_metadata(target).is_ok_and(|m| !m.file_type().is_file()) {
         return Err(fail(last));
     }
@@ -1217,6 +1223,7 @@ pub fn run(o: Opts) -> Result<(), CliError> {
     let mut codex_mcp_skip: Option<String> = None;
     // порог сжатия (M8.5 §3 п. 2): без флага — не трогать
     let compact_tokens = o.compact.map(compact::Compact::tokens);
+    let mut codex_prompt_custom = false;
     for (agent, _, v) in &setups {
         let frag = |key: &str| -> Result<Option<J>, CliError> {
             if o.no_hooks {
@@ -1269,6 +1276,7 @@ pub fn run(o: Opts) -> Result<(), CliError> {
                     let old = read_opt(&path)?;
                     let err = |e: String| CliError::config(format!("{}: {e}", rel(&root, &path)));
                     let mut text = old.clone();
+                    codex_prompt_custom = compact::codex_prompt_custom(text.as_deref());
                     if let Some(n) = compact_tokens {
                         let prompt = compact::codex_prompt(&o.lang);
                         text = Some(compact::codex_merge(text.as_deref(), n, prompt).map_err(err)?);
@@ -1581,6 +1589,7 @@ pub fn run(o: Opts) -> Result<(), CliError> {
             &kimi_cfg,
             kimi_compact.is_some(),
             kimi_compact_ok,
+            codex_prompt_custom,
         );
     }
     if let Some(k) = kimi_cfg.as_ref().filter(|k| kimi_written && k.existed()) {
@@ -1722,6 +1731,7 @@ fn print_compact(
     kimi_cfg: &Option<KimiConfig>,
     kimi_asked: bool,
     kimi_ok: bool,
+    codex_prompt_custom: bool,
 ) {
     if o.agent.claude() {
         if agent_ok {
@@ -1743,6 +1753,12 @@ fn print_compact(
                 compact::codex_percent(n),
                 compact::CODEX_PROMPT_KEY
             );
+            if codex_prompt_custom {
+                println!(
+                    "compact_prompt — свой текст, оставлен; чтобы поставить текст zam, удалите \
+                     ключ и повторите"
+                );
+            }
         } else {
             println!("Порог сжатия Codex не записан: повторите с --yes.");
         }
@@ -1782,7 +1798,48 @@ fn in_path(path: Option<&std::ffi::OsStr>) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::in_path;
+    use super::{in_path, write_fallback};
+    use std::path::{Path, PathBuf};
+
+    fn tmp(name: &str) -> PathBuf {
+        let d = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test-tmp/zam-cli-init")
+            .join(name);
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn fallback_never_writes_through_file_link() {
+        let root = tmp("fallback-link");
+        let outside = root.join("outside.md");
+        let link = root.join("inside.md");
+        std::fs::write(&outside, "прежний").unwrap();
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_file(&outside, &link);
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&outside, &link);
+        if let Err(e) = linked {
+            eprintln!("ссылка не создана, проверка пропущена: {e}");
+            return;
+        }
+        assert!(
+            write_fallback(
+                &link,
+                "новый".as_bytes(),
+                std::io::Error::other("rename failed"),
+            )
+            .is_err()
+        );
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "прежний");
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+    }
 
     #[test]
     fn zam_in_path_lookup() {

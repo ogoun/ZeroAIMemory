@@ -636,7 +636,8 @@ CLI (`crates/zam-cli/src/locate.rs:410`, `780`). Токен не передаё�
 - `POST /usage/models {rows, batch_id?}` → `{accepted, duplicate}`: пачка с уже принятым `batch_id` (сервер помнит
   ключ 7 дней) не прибавляется второй раз;
 - `GET /usage/models` без `group` — `day`, без `to` — сегодня, без `from` — 7 дней по `to`;
-- `GET /sessions/{id}/steps` — `limit` 1–500, по умолчанию 200.
+- `GET /sessions/{id}/steps` — `limit` 1–500, по умолчанию 200 (в 0.0.40 предел и умолчание снижены
+  до 64, чтобы ограничить повторное сканирование секретов при выдаче).
 
 Поправка 2026-12-09, итоговая рецензия:
 - тело `POST …/steps` — `{agent, solution?, parent?, steps}`. `parent` — id сессии родителя

@@ -34,11 +34,13 @@ pub use token::{NewToken, generate_token, hash_token, looks_like_token, mask_tok
 /// блоке); v10 — M8.5: буфер изменений (изменение — `changelog` в память, CHANGELOG.md и
 /// документы — в ключевых точках, `zam changes flush`); v11 — M8.7: строки «событие → действие»
 /// (веха → сразу `status` и `next_step`, замер → `insight` experiment, ловушка → `command_regex`
-/// до команды, одна память, без хуков — `memory_recall`): маркер `<!-- zeroaimemory:begin vN -->`.
+/// до команды, одна память, без хуков — `memory_recall`); v12 — M9.1: записываются только новые
+/// повторно полезные ловушки, триггер выбирается по пользе, разовый сбой записи не требует:
+/// маркер `<!-- zeroaimemory:begin vN -->`.
 /// Нижняя граница версии сервера: действующая версия — `max(AGENT_BLOCK_VERSION, версия шаблонов в
 /// settings)` (`zam_server::agent_setup`), с ней сравнивают `/recall(session_start)` и
 /// `zam status`, её пишет в маркер `GET /agent-setup`.
-pub const AGENT_BLOCK_VERSION: u32 = 11;
+pub const AGENT_BLOCK_VERSION: u32 = 12;
 
 /// Предел длины имени решения, символов (§11.6): регистрация (`POST /solutions`), переименование
 /// (`PATCH /solutions/{guid}`), `GET /agent-setup?name=`, однострочник `zam init` и `zam init

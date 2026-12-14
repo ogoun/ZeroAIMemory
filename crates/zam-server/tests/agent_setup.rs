@@ -1,4 +1,4 @@
-//! Подключение агента (§14, §15.5; задача 11 M4, задача 13 M4.5): `GET /agent-setup` (блок v4,
+//! Подключение агента (§14, §15.5; задача 11 M4, задача 13 M4.5): `GET /agent-setup` (текущий блок,
 //! фрагменты `.mcp.json` и хуков, установка `zam`), шаблоны в `settings` с версией,
 //! `GET /agent-guide`, `GET /downloads/zam/{os}-{arch}`.
 mod common;
@@ -86,15 +86,14 @@ const MOVED_TO_GUIDE: [&str; 34] = [
     "in chat",
 ];
 
-/// Строки блока v11 (M8.7 §5.1, «событие → действие»): ru и en синхронны. Строка идей (v8: идеи
-/// человека агент разбирает сам, `action=review` без обратных кавычек — как в строке-указании
-/// дайджеста) с v11 слита со строкой вопроса; режим `propose` — в протоколе.
-const V11_LINES_RU: [&str; 10] = [
+/// Строки блока v12: ru и en синхронны; записываются только новые повторно полезные ловушки,
+/// триггер выбирается по пользе. Строка идей слита со строкой вопроса; режим `propose` — в протоколе.
+const V12_LINES_RU: [&str; 10] = [
     "- Опора — подсказки хуков; мало — `memory_search` → `memory_read`.\n",
     "- Многошаговая работа → `task`; веха (этап сделан, прогон начат или завершён, ждёшь \
      человека) → сразу `status` и `next_step`.\n",
-    "- Замер → `insight` experiment; ловушка, сбой → gotcha|failure, триггер `command_regex` — \
-     до команды, `error_regex` — после.\n",
+    "- Замер → `insight` experiment; новая повторно полезная ловушка → gotcha|failure с подходящим \
+     триггером; разовый сбой — без записи.\n",
     "- Выбор → decision; изменение → `changelog`; CHANGELOG.md и документы — в ключевых точках \
      (`zam changes flush`).\n",
     "- `memory_log <kind>` пишет, `memory_update_entry` с `rev` правит; устарело → \
@@ -108,12 +107,12 @@ const V11_LINES_RU: [&str; 10] = [
     "- Нет строк `ZeroAIMemory:` — сам `memory_recall` (session_start, recovery, post_tool, \
      brief).\n",
 ];
-const V11_LINES_EN: [&str; 10] = [
+const V12_LINES_EN: [&str; 10] = [
     "- Hook hints first; if not enough — `memory_search` → `memory_read`.\n",
     "- Multi-step work → `task`; milestone (stage done, run started or finished, waiting for the \
      human) → `status` and `next_step` at once.\n",
-    "- Measurement → `insight` experiment; gotcha, failure → gotcha|failure, trigger \
-     `command_regex` — before the command, `error_regex` — after.\n",
+    "- Measurement → `insight` experiment; new, reusable gotcha/failure → gotcha|failure with a \
+     suitable trigger; one-off failure — no entry.\n",
     "- Choice → decision; change → `changelog`; CHANGELOG.md and docs — at key points \
      (`zam changes flush`).\n",
     "- `memory_log <kind>` writes, `memory_update_entry` with `rev` edits; outdated → \
@@ -134,13 +133,13 @@ const IDEA_LINE_V7: [&str; 2] = [
     "start it only after the human answers “start”",
 ];
 
-/// Блок v11 (M8.7 §5.1, «событие → действие»: веха → `status` и `next_step`, замер →
-/// experiment, ловушка → `command_regex`/`error_regex`, одна память, без хуков — `memory_recall`)
-/// в худшем случае теста — не больше 500 токенов bge-m3 (ru и en; при выпуске — 497 и 495); строки
-/// v10 — CHANGELOG.md и документы в ключевых точках, перечень команд кода, `axiom` без «`certainty`
-/// меняй …», разбор идей агентом — на месте; строки поиска с `focus` и `memory_cache_put` (v7) нет.
+/// Блок v12 («событие → действие»: веха → `status` и `next_step`, замер → experiment, только
+/// новая повторно полезная ловушка → подходящий триггер, одна память, без хуков — `memory_recall`)
+/// в худшем случае теста — не больше 500 токенов bge-m3 (ru и en); строки v10 — CHANGELOG.md и
+/// документы в ключевых точках, перечень команд кода, `axiom` без «`certainty` меняй …», разбор
+/// идей агентом — на месте; строки поиска с `focus` и `memory_cache_put` (v7) нет.
 #[tokio::test]
-async fn agent_setup_block_v11_under_500_tokens_ru_en() {
+async fn agent_setup_block_v12_under_500_tokens_ru_en() {
     let Some(counter) = common::ml::bge_counter() else {
         return;
     };
@@ -180,14 +179,14 @@ async fn agent_setup_block_v11_under_500_tokens_ru_en() {
                     .await;
                     let block = j["block"].as_str().unwrap();
                     assert!(
-                        block.starts_with("<!-- zeroaimemory:begin v11 -->\n"),
+                        block.starts_with("<!-- zeroaimemory:begin v12 -->\n"),
                         "{block}"
                     );
-                    // строки v11 (M8.7 §5.1) — все, в порядке шаблона
+                    // строки v12 — все, в порядке шаблона
                     let lines = if lang == "ru" {
-                        V11_LINES_RU
+                        V12_LINES_RU
                     } else {
-                        V11_LINES_EN
+                        V12_LINES_EN
                     };
                     let mut at = 0;
                     for l in lines {
@@ -239,10 +238,10 @@ async fn agent_setup_block_v11_under_500_tokens_ru_en() {
 async fn agent_setup_contains_axiom_rule_and_rev_rule() {
     let a = api("agent-setup-rules", |_| {}).await;
     let ru = setup(&a, &a.token, "agent=claude").await;
-    assert_eq!(ru["version"], 11);
+    assert_eq!(ru["version"], 12);
     assert_eq!(ru["lang"], "ru");
     let b = ru["block"].as_str().unwrap();
-    assert!(b.starts_with("<!-- zeroaimemory:begin v11 -->\n"), "{b}");
+    assert!(b.starts_with("<!-- zeroaimemory:begin v12 -->\n"), "{b}");
     assert!(b.ends_with("<!-- zeroaimemory:end -->\n"), "{b}");
     assert!(
         b.contains("ZeroAIMemoryUrl=http://memory.lan:7700\n"),
@@ -259,20 +258,20 @@ async fn agent_setup_contains_axiom_rule_and_rev_rule() {
     ] {
         assert!(b.contains(want), "{want}: {b}");
     }
-    for want in V11_LINES_RU {
+    for want in V12_LINES_RU {
         assert!(b.contains(want), "{want}: {b}");
     }
     let en = setup(&a, &a.token, "agent=codex&lang=en&rules_write=true").await;
     let b = en["block"].as_str().unwrap();
     for want in [
-        "<!-- zeroaimemory:begin v11 -->",
+        "<!-- zeroaimemory:begin v12 -->",
         "`axiom` — only on the user's word",
         "unclear — protocol `zam guide`.",
         "not in the agent's built-in memory. Shared rules go to Rules.\n",
     ] {
         assert!(b.contains(want), "{want}: {b}");
     }
-    for want in V11_LINES_EN {
+    for want in V12_LINES_EN {
         assert!(b.contains(want), "{want}: {b}");
     }
     // токена нет нигде в ответе
@@ -348,6 +347,37 @@ async fn agent_setup_contains_axiom_rule_and_rev_rule() {
         "## Environment in Vault",
     ] {
         assert!(g.contains(section), "{section}");
+    }
+    for (lang, full_section, brief_title) in [
+        (
+            "ru",
+            "## Задачи и передача работы",
+            "# ZeroAIMemory — краткий протокол",
+        ),
+        (
+            "en",
+            "## Tasks and handing work over",
+            "# ZeroAIMemory — brief protocol",
+        ),
+    ] {
+        for brief in [true, false] {
+            let r = a
+                .tok(
+                    &a.token,
+                    Method::GET,
+                    &format!("/api/v1/agent-guide?lang={lang}&brief={brief}"),
+                    None,
+                )
+                .await;
+            assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+            let g = r.text();
+            assert_eq!(g.contains(brief_title), brief, "{lang} brief={brief}: {g}");
+            assert_eq!(
+                g.contains(full_section),
+                !brief,
+                "{lang} brief={brief}: {g}"
+            );
+        }
     }
 }
 
@@ -591,7 +621,7 @@ async fn template_edit_bumps_version() {
         .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     let s = r.json();
-    assert_eq!(s["agent_setup"]["version"], 11);
+    assert_eq!(s["agent_setup"]["version"], 12);
     assert_eq!(s["agent_setup"]["templates"]["claude.ru"]["custom"], false);
     assert!(
         s["agent_setup"]["templates"]["codex.en"]["text"]
@@ -599,9 +629,9 @@ async fn template_edit_bumps_version() {
             .unwrap()
             .contains("{url}")
     );
-    assert!(!reminder(&a, 11).await.contains("устарел"));
+    assert!(!reminder(&a, 12).await.contains("устарел"));
 
-    // свой шаблон: версия 12, блок — свой текст с маркером v12
+    // свой шаблон: версия 13, блок — свой текст с маркером v13
     let tpl = "## Память\nZeroAIMemoryUrl={url}\nРешение: {solution}. {rules}\r\n";
     let (st, s) = admin_settings(
         &a,
@@ -609,34 +639,34 @@ async fn template_edit_bumps_version() {
     )
     .await;
     assert_eq!(st, StatusCode::OK, "{s}");
-    assert_eq!(s["agent_setup"]["version"], 12);
+    assert_eq!(s["agent_setup"]["version"], 13);
     assert_eq!(s["agent_setup"]["templates"]["claude.ru"]["custom"], true);
     let j = setup(&a, &a.token, "agent=claude").await;
-    assert_eq!(j["version"], 12);
+    assert_eq!(j["version"], 13);
     assert_eq!(j["template_custom"], true);
     assert_eq!(
         j["block"],
-        "<!-- zeroaimemory:begin v12 -->\n## Память\nZeroAIMemoryUrl=http://memory.lan:7700\n\
+        "<!-- zeroaimemory:begin v13 -->\n## Память\nZeroAIMemoryUrl=http://memory.lan:7700\n\
          Решение: `.zeroaimemory/solution.toml` (создаёт `zam init`).\n\
          <!-- zeroaimemory:end -->\n"
     );
     // версия одна на сервер: и у других агентов и языков
     assert_eq!(
         setup(&a, &a.token, "agent=codex&lang=en").await["version"],
-        12
+        13
     );
     // /recall(session_start) сравнивает с той же версией
-    let t = reminder(&a, 11).await;
+    let t = reminder(&a, 12).await;
     // M8.7 §5.2: «скажи пользователю»; свой шаблон без строк правил — без раздела протокола
     assert!(
         t.contains(
-            "Блок ZeroAIMemory устарел (v11 → v12): скажи пользователю — нужен `zam init` (или \
+            "Блок ZeroAIMemory устарел (v12 → v13): скажи пользователю — нужен `zam init` (или \
              WebUI)."
         ),
         "{t}"
     );
     assert!(!t.contains("Действующий протокол"), "{t}");
-    assert!(!reminder(&a, 12).await.contains("устарел"));
+    assert!(!reminder(&a, 13).await.contains("устарел"));
 
     // тот же текст повторно — версия не меняется; другой — растёт; сброс — тоже растёт
     let (_, s) = admin_settings(
@@ -644,26 +674,26 @@ async fn template_edit_bumps_version() {
         json!({"agent_setup": {"templates": {"claude.ru": tpl}}}),
     )
     .await;
-    assert_eq!(s["agent_setup"]["version"], 12);
+    assert_eq!(s["agent_setup"]["version"], 13);
     let (_, s) = admin_settings(
         &a,
         json!({"agent_setup": {"templates": {"claude.ru": "{url} шаблон-v4-маркер", "agents.en": "{url} en"}}}),
     )
     .await;
-    assert_eq!(s["agent_setup"]["version"], 13, "один запрос — одна версия");
+    assert_eq!(s["agent_setup"]["version"], 14, "один запрос — одна версия");
     let (_, s) = admin_settings(
         &a,
         json!({"agent_setup": {"templates": {"claude.ru": null}}}),
     )
     .await;
-    assert_eq!(s["agent_setup"]["version"], 14);
+    assert_eq!(s["agent_setup"]["version"], 15);
     assert_eq!(s["agent_setup"]["templates"]["claude.ru"]["custom"], false);
     let j = setup(&a, &a.token, "agent=claude").await;
     assert!(
         j["block"]
             .as_str()
             .unwrap()
-            .starts_with("<!-- zeroaimemory:begin v14 -->\n## Память ZeroAIMemory\n")
+            .starts_with("<!-- zeroaimemory:begin v15 -->\n## Память ZeroAIMemory\n")
     );
     // сброс шаблона по умолчанию — без изменения версии
     let (_, s) = admin_settings(
@@ -671,7 +701,7 @@ async fn template_edit_bumps_version() {
         json!({"agent_setup": {"templates": {"codex.ru": null}}}),
     )
     .await;
-    assert_eq!(s["agent_setup"]["version"], 14);
+    assert_eq!(s["agent_setup"]["version"], 15);
     // сохранение текста, совпадающего с действующим (здесь — по умолчанию), версию не меняет
     // (fix round 1, M-4)
     let default_en = s["agent_setup"]["templates"]["codex.en"]["text"].clone();
@@ -680,7 +710,7 @@ async fn template_edit_bumps_version() {
         json!({"agent_setup": {"templates": {"codex.en": default_en}}}),
     )
     .await;
-    assert_eq!(s["agent_setup"]["version"], 14);
+    assert_eq!(s["agent_setup"]["version"], 15);
     assert_eq!(s["agent_setup"]["templates"]["codex.en"]["custom"], false);
 
     // неверные шаблоны и ключи — 400, токен — 403
@@ -717,7 +747,7 @@ async fn template_edit_bumps_version() {
         "текст шаблона в аудите"
     );
     assert_eq!(e[0]["details"]["reset"], true);
-    assert_eq!(e[0]["details"]["version"], 14);
+    assert_eq!(e[0]["details"]["version"], 15);
 }
 
 #[tokio::test]
@@ -784,11 +814,11 @@ async fn template_preview_renders_unsaved() {
     .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     let j = r.json();
-    assert_eq!(j["version"], 11);
-    assert_eq!(j["version_next"], 12);
+    assert_eq!(j["version"], 12);
+    assert_eq!(j["version_next"], 13);
     assert_eq!(
         j["block"],
-        "<!-- zeroaimemory:begin v12 -->\nПамять: http://memory.lan:7700\n\
+        "<!-- zeroaimemory:begin v13 -->\nПамять: http://memory.lan:7700\n\
          Решение: «Пример» (`00000000-0000-0000-0000-000000000000`).\n\
          <!-- zeroaimemory:end -->\n"
     );
@@ -800,7 +830,7 @@ async fn template_preview_renders_unsaved() {
         .json();
     let def = s["agent_setup"]["templates"]["claude.ru"]["text"].clone();
     let r = preview(json!({"agent": "claude", "lang": "ru", "template": def})).await;
-    assert_eq!(r.json()["version_next"], 11, "{}", r.text());
+    assert_eq!(r.json()["version_next"], 12, "{}", r.text());
     // проверка — как у сохранения; версия не меняется
     let r = preview(json!({"agent": "claude", "lang": "ru", "template": "без адреса"})).await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text());
@@ -810,7 +840,7 @@ async fn template_preview_renders_unsaved() {
         .adm(Method::GET, "/api/v1/admin/settings", None, None)
         .await
         .json();
-    assert_eq!(s["agent_setup"]["version"], 11);
+    assert_eq!(s["agent_setup"]["version"], 12);
     // токен — 403
     let r = a
         .tok_h(
@@ -977,31 +1007,30 @@ async fn agent_setup_fragments_have_session_end() {
     assert!(h.get("PostCompact").is_none(), "{h}");
 }
 
-/// Блок v10 из M8.5 устарел (M8.7 — «событие → действие»): `/recall(session_start)` напоминает
-/// одним уведомлением «скажи пользователю — нужен `zam init`» (§5.2: файлы владельца агент без
-/// просьбы не правит) и несёт раздел действующего протокола; более старые блоки (v9, v8) — тоже,
-/// с номером текущей версии; v11 — без напоминания.
+/// Блоки до v12 устарели: `/recall(session_start)` напоминает одним уведомлением «скажи
+/// пользователю — нужен `zam init`» (§5.2: файлы владельца агент без просьбы не правит) и несёт
+/// раздел действующего протокола; v12 — без напоминания.
 #[tokio::test]
-async fn block_version_reminder_v10_to_v11() {
-    let a = api("agent-setup-v10-v11", |_| {}).await;
-    for old in [10, 9, 8] {
+async fn block_version_reminder_to_v12() {
+    let a = api("agent-setup-v11-v12", |_| {}).await;
+    for old in [11, 10, 9, 8] {
         let t = reminder(&a, old).await;
         let want = format!(
-            "Блок ZeroAIMemory устарел (v{old} → v11): скажи пользователю — нужен `zam init` (или \
+            "Блок ZeroAIMemory устарел (v{old} → v12): скажи пользователю — нужен `zam init` (или \
              WebUI); до обновления работай по разделу «Действующий протокол»."
         );
         assert_eq!(t.matches(want.as_str()).count(), 1, "{t}");
         assert_eq!(t.matches("Блок ZeroAIMemory устарел").count(), 1, "{t}");
         assert_eq!(
-            t.matches("### Действующий протокол (v11)\n").count(),
+            t.matches("### Действующий протокол (v12)\n").count(),
             1,
             "{t}"
         );
         assert!(!t.contains("обнови через `zam init`"), "{t}");
     }
-    assert!(!reminder(&a, 11).await.contains("устарел"));
-    assert_eq!(zam_core::AGENT_BLOCK_VERSION, 11);
-    assert_eq!(setup(&a, &a.token, "agent=claude").await["version"], 11);
+    assert!(!reminder(&a, 12).await.contains("устарел"));
+    assert_eq!(zam_core::AGENT_BLOCK_VERSION, 12);
+    assert_eq!(setup(&a, &a.token, "agent=claude").await["version"], 12);
 }
 
 /// Протокол v7 (M6 §13, задача 13a): раздел «Фокусное чтение», правило отвергнутых подходов в
@@ -2347,7 +2376,7 @@ async fn agent_setup_kimi_fragments() {
     };
     assert_eq!(
         matcher("PreToolUse"),
-        Some("^(Write|Edit|Bash|Agent|Task)$")
+        Some("^(Write|Edit|Bash|Read|Grep|Glob|Agent|Task)$")
     );
     // M8.7 §4.2: и правка задачи и заметки через MCP
     assert_eq!(

@@ -454,7 +454,7 @@ export interface RuleOverlap {
 export interface Proposal {
   id: string;
   /** `rule` — кандидат в Rules (M7.3); `tidy` — кандидат уборки (M7.5 §8.7, признак `tidy`). */
-  type: 'rule' | 'tidy';
+  type: 'rule' | 'tidy' | 'team';
   status: 'proposed' | 'accepted' | 'declined' | 'withdrawn' | 'stale' | 'skipped';
   /** Пространство цели (у `rule` — Rules или решение правил проекта). */
   space: string;
@@ -466,8 +466,8 @@ export interface Proposal {
   content: string;
   reason: string | null;
   basis: string[];
-  targets: { target: string; rev: number }[];
-  author_kind: 'agent' | 'model';
+  targets: { ref: string; rev: number }[];
+  author_kind: 'agent' | 'model' | 'human';
   author: string | null;
   work: string | null;
   session: string | null;

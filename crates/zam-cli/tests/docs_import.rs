@@ -169,13 +169,20 @@ fn docs_retry_prints_and_json() {
     assert!(o.status.success(), "{o:?}");
     let j: Value = serde_json::from_slice(&o.stdout).unwrap();
     assert_eq!(j, serde_json::from_str::<Value>(REPORT).unwrap());
+    {
+        let seen = seen.lock().unwrap();
+        let (_, p, b) = seen.last().unwrap();
+        assert_eq!(
+            p,
+            "/api/v1/spaces/0192f1c4-7a1e-7c3b-9a55-2b1f6f0d9e94/attachments/retry"
+        );
+        assert_eq!(b, &serde_json::json!({"ids": ids}));
+    }
+    let o = retry_cmd("ocr", &url, &["--ocr"]);
+    assert!(o.status.success(), "{o:?}");
     let seen = seen.lock().unwrap();
-    let (_, p, b) = seen.last().unwrap();
-    assert_eq!(
-        p,
-        "/api/v1/spaces/0192f1c4-7a1e-7c3b-9a55-2b1f6f0d9e94/attachments/retry"
-    );
-    assert_eq!(b, &serde_json::json!({"ids": ids}));
+    let (_, _, b) = seen.last().unwrap();
+    assert_eq!(b, &serde_json::json!({"ocr": true}));
 }
 
 /// Сервер до 0.0.35 (маршрута нет — 404, в `/health.features` нет `docs_retry`): код 1 и
@@ -202,4 +209,68 @@ fn docs_retry_old_server_exit_1() {
     let err = String::from_utf8_lossy(&o.stderr);
     assert!(err.contains("обновите zam-server"), "{err}");
     assert!(o.stdout.is_empty(), "{o:?}");
+}
+
+/// `zam recognize list|status|cancel|retry` используют REST заданий и печатают ход по страницам.
+#[test]
+fn recognize_job_commands() {
+    const JOB: &str = r#"{"id":"J1","filename":"scan.pdf","state":"running","pages_done":2,"pages_total":5,"reason":null}"#;
+    let (url, seen) = common::stub_body(Arc::new(|m: &str, p: &str, _: usize, _: &Value| {
+        let body = if m == "GET" && p.ends_with("/recognize") {
+            format!("{{\"jobs\":[{JOB}]}}")
+        } else if p.ends_with("/retry") {
+            r#"{"id":"J1","filename":"scan.pdf","state":"queued","pages_done":0,"pages_total":0}"#
+                .into()
+        } else if p.ends_with("/J1") {
+            JOB.into()
+        } else {
+            return (404, r#"{"status":404}"#.into(), Duration::ZERO);
+        };
+        (200, body, Duration::ZERO)
+    }));
+    for (name, args, want) in [
+        (
+            "list",
+            &["list"][..],
+            "J1  running  scan.pdf, страницы 2/5\n",
+        ),
+        (
+            "status",
+            &["status", "J1"][..],
+            "J1  running  scan.pdf, страницы 2/5\n",
+        ),
+        (
+            "cancel",
+            &["cancel", "J1"][..],
+            "J1  running  scan.pdf, страницы 2/5\n",
+        ),
+        ("retry", &["retry", "J1"][..], "J1  queued  scan.pdf\n"),
+    ] {
+        let dir = common::sandbox("cli-recognize", name);
+        let home = dir.parent().unwrap().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let o = common::zam_cmd()
+            .env("ZAM_URL", &url)
+            .env("ZAM_TOKEN", "zam_test_token")
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .current_dir(&dir)
+            .arg("recognize")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{name}: {o:?}");
+        assert_eq!(String::from_utf8_lossy(&o.stdout), want, "{name}");
+    }
+    let calls = seen.lock().unwrap();
+    assert!(
+        calls
+            .iter()
+            .any(|(m, p, _)| m == "DELETE" && p.ends_with("/recognize/J1"))
+    );
+    assert!(
+        calls
+            .iter()
+            .any(|(m, p, _)| m == "POST" && p.ends_with("/recognize/J1/retry"))
+    );
 }

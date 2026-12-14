@@ -34,7 +34,7 @@ pub async fn list(
     let mut spaces = Vec::new();
     for area in readable_areas(&st, &p, &user).await? {
         let owner = match area.role {
-            Role::Member(_) => Some(json!({
+            Role::Member(_) | Role::Team(_) => Some(json!({
                 "id": area.owner,
                 "name": st.system.get_user(area.owner).await?.map(|u| u.name),
             })),
@@ -50,6 +50,13 @@ pub async fn list(
                 (Role::Member(a), _) => {
                     o.insert("role".into(), json!("member"));
                     o.insert("access".into(), json!(a.as_str()));
+                    o.insert("owner".into(), owner.clone().unwrap_or(Value::Null));
+                }
+                (Role::Team(team_role), _) => {
+                    o.insert("kind".into(), json!("team"));
+                    o.insert("role".into(), json!("team"));
+                    o.insert("access".into(), json!(area.role.access_str()));
+                    o.insert("team_role".into(), json!(team_role.as_str()));
                     o.insert("owner".into(), owner.clone().unwrap_or(Value::Null));
                 }
                 (_, SpaceKind::Solution) => {
@@ -140,7 +147,7 @@ pub async fn tree(
 /// `space_counts`). Журналы вида пространства, число — живые записи без корзины, все статусы:
 /// длина ленты `GET …/entries?kind=` того же зрителя ([`space_counts`]); `code` — файлы карты
 /// кода (карта выключена — 0: её маршруты отвечают 404); `vault` — записи Vault зрителя тем же
-/// чтением и базой, что `GET …/vault` ([`super::vault::count_of`]: Vault участника — в его базе).
+/// чтением и базой, что `GET …/vault` (`super::vault::count_of`: Vault участника — в его базе).
 /// Права — чтение пространства, как у ленты: участнику — только пространство решения; токену
 /// журнала `reports` нет (отчёт агенту не виден нигде, M5.5 §7). `task_steps` (признак
 /// `space_counts_steps`, M7.3 §6.14 п. 10) — шаги планов (подзадачи `part_of`) среди

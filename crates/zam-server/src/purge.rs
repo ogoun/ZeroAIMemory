@@ -33,7 +33,7 @@ use crate::error::ApiError;
 /// Что очищать.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PurgeRequest {
-    /// Один пользователь или все (`None`).
+    /// Одна база или все (`None`, включая служебную базу Team).
     pub user: Option<Id>,
     /// Виды без повторов, в порядке выполнения.
     pub kinds: Vec<PurgeKind>,
@@ -147,11 +147,11 @@ impl PurgeReport {
     }
 }
 
-/// Пользователи области запроса.
+/// Базы области запроса, включая Team при очистке всех баз.
 async fn users_of(st: &AppState, req: &PurgeRequest) -> Result<Vec<User>, ApiError> {
     Ok(match req.user {
         Some(id) => vec![st.system.get_user(id).await?.ok_or(ApiError::NotFound)?],
-        None => st.system.list_users().await?,
+        None => st.system.list_bases().await?,
     })
 }
 

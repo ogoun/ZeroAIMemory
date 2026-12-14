@@ -4,6 +4,7 @@
   // каждый — ленивым чанком: PDF (pdf.js в /viewer/pdf), DOCX (sandbox-iframe), листы, слайды,
   // текст; картинки (и SVG) — только через <img>; прочее — скачивание.
   import { ApiError, blobUrl, errorText, getNode, listAttachments, type Attachment } from '../lib/api';
+  import OcrPages from './OcrPages.svelte';
   import { locatorLabel, parseLocator, sizeText, stateText, viewerKind } from '../lib/attachments';
   import { href } from '../lib/router';
 
@@ -80,6 +81,9 @@
   {:else if kind === 'image'}
     <!-- картинки и SVG — только <img>: скрипты SVG не исполняются (Review Focus 5) -->
     <div class="image"><img src={download} alt={file} /></div>
+    {#if meta.ocr_state || meta.ocr_needed}
+      <OcrPages {user} {space} doc={meta.id} current={1} {onexpired} />
+    {/if}
   {:else if kind === 'none'}
     <p class="muted">Просмотр этого вида файлов не поддерживается: скачайте файл.</p>
   {:else}
@@ -88,7 +92,7 @@
         {#await import('./viewers/PdfViewer.svelte')}
           {@render wait()}
         {:then { default: V }}
-          <V {user} {sha} file={meta.filename} page={loc?.kind === 'page' ? loc.n : null} {onexpired} />
+          <V {user} {space} doc={meta.id} {sha} file={meta.filename} page={loc?.kind === 'page' ? loc.n : null} {onexpired} />
         {:catch e}
           {@render failed(e)}
         {/await}

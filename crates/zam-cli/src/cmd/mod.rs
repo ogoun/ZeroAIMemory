@@ -31,6 +31,7 @@ pub mod sessions;
 pub mod solution;
 pub mod status;
 pub mod task;
+pub mod team;
 pub mod transfer;
 pub mod tree;
 pub mod update;
@@ -519,11 +520,13 @@ pub fn post_entry(
     area: Option<&str>,
 ) -> Result<(), CliError> {
     let own = ctx.solution.as_ref().is_some_and(|s| s.id == guid);
-    ctx.ensure_solution(&Loc::Path {
-        space: guid.to_string(),
-        path: String::new(),
-        own_solution: own,
-    })?;
+    if guid != "knowledge" {
+        ctx.ensure_solution(&Loc::Path {
+            space: guid.to_string(),
+            path: String::new(),
+            own_solution: own,
+        })?;
+    }
     let mut headers: Vec<(&str, &str)> = Vec::new();
     if let Some(k) = key {
         headers.push(("Idempotency-Key", k));

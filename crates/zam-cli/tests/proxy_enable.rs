@@ -488,12 +488,24 @@ fn enable_refuses_socks_agent_proxy() {
 )]
 fn proxy_enable_kimi_provider_aliases() {
     let h = Home::new("kimi");
-    h.put(KIMI_FILE, lf(KIMI));
-    ok(&h.zam(&["proxy", "enable", "kimi"]));
+    let source = format!(
+        "{}\n[models.\"kimi-code/k3\".overrides]\nmax_input_size = 150000\nreserved_context_size = 20000\n",
+        lf(KIMI)
+    );
+    h.put(KIMI_FILE, &source);
+    let o = h.zam(&["proxy", "enable", "kimi"]);
+    ok(&o);
+    let report = out(&o);
+    for want in [
+        "Kimi Code: новая сессия — kimi -m zam/kimi-for-coding; уже запущенный процесс не переключается",
+        "Kimi Code: существующая сессия — kimi --session <id> -m zam/kimi-for-coding",
+    ] {
+        assert!(report.contains(want), "нет «{want}»: {report}");
+    }
     let key = h.key();
     let text = h.text(KIMI_FILE);
     let doc: toml::Table = toml::from_str(&text).unwrap();
-    let before: toml::Table = toml::from_str(&lf(KIMI)).unwrap();
+    let before: toml::Table = toml::from_str(&source).unwrap();
     let managed = &before["providers"]["managed:kimi-code"];
     assert_eq!(doc["providers"]["managed:kimi-code"], *managed);
     let zp = &doc["providers"]["zam-kimi"];
@@ -518,9 +530,25 @@ fn proxy_enable_kimi_provider_aliases() {
             format!("{} (zam)", m["display_name"].as_str().unwrap())
         );
         for (k, v) in m.as_table().unwrap() {
-            if k != "provider" && k != "display_name" {
-                assert_eq!(&z[k], v, "{name}.{k}");
+            if k == "provider" || k == "display_name" {
+                continue;
             }
+            if k == "overrides" {
+                let expected = v.as_table().unwrap();
+                if expected.len() == 1 && expected.contains_key("max_input_size") {
+                    assert!(z.get(k).is_none(), "{name}.{k} не должна наследоваться");
+                    continue;
+                }
+                let got = z[k].as_table().unwrap();
+                assert!(got.get("max_input_size").is_none(), "{name}.{k}");
+                for (key, value) in expected {
+                    if key != "max_input_size" {
+                        assert_eq!(&got[key], value, "{name}.{k}.{key}");
+                    }
+                }
+                continue;
+            }
+            assert_eq!(&z[k], v, "{name}.{k}");
         }
     }
     assert_eq!(doc["default_model"].as_str(), Some("zam/kimi-for-coding"));

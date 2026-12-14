@@ -35,7 +35,7 @@
 //! чтение файла) — повтор с backoff. Неподдерживаемый вид — `unsupported`, без неудачи.
 //!
 //! **Срок разбора (M8.10 §5.2).** Попытка с `attempts = a` прошлых неудач задания получает срок
-//! [`attempt_timeout`] = `min(docs.timeout_ms × 2^a, 4 × docs.timeout_ms)`. Срок истёк без
+//! `attempt_timeout` = `min(docs.timeout_ms × 2^a, 4 × docs.timeout_ms)`. Срок истёк без
 //! частичного итога (`parse_timeout`) — повтор задания с отсрочкой ([`fail_job`]), а не `failed`
 //! сразу; попытка со сроком-потолком — последняя: всего три (×1, ×2, ×4), итог —
 //! `failed: parse_timeout`. Частичный по сроку итог (`truncated: timeout_ms`) — `done`, его
@@ -61,12 +61,16 @@ use zam_core::Id;
 use zam_docs::{DocError, DocKind, Limits};
 use zam_store::{
     BLOB_MISSING, BlobStore, CachedExtract, Db, DocLimitsKey, ExtractEnd, ExtractState, Job,
-    JobOutcome, PDFIUM_UNAVAILABLE, StoreError, SystemStore, TOO_LARGE, UserDbs, cached_extract,
-    claim_extract_jobs, complete_job, defer_job, ensure_extract_jobs, extract_target, fail_job,
-    finish_extract, has_failed_with, put_extract, put_extract_failure, requeue_failed_with,
-    requeue_running_extract, sync_doc_limits, sync_docs_timeout,
+    JobOutcome, OcrJob, OcrPageResult, PDFIUM_UNAVAILABLE, StoreError, SystemStore, TOO_LARGE,
+    UserDbs, cached_extract, cancel_ocr_job, claim_extract_jobs, claim_ocr_jobs, complete_job,
+    defer_job, defer_ocr_job, ensure_extract_jobs, ensure_ocr_jobs, extract_target, fail_job,
+    fail_ocr_job, finish_extract, has_failed_with, live_attachments_for_blob, mark_ocr_unavailable,
+    merged_ocr_units, ocr_target, pending_ocr_pages, put_extract, put_extract_failure,
+    replace_attachment_chunks, requeue_failed_with, requeue_running_extract, requeue_running_ocr,
+    retry_ocr_publication, save_ocr_batch, sync_doc_limits, sync_docs_timeout,
 };
 
+use super::OcrRuntime;
 use super::pool::{DocPool, ParseFailure};
 use crate::config::DocsSection;
 
@@ -103,18 +107,21 @@ pub struct DocsStatus {
     pub spawned: u64,
 }
 
-struct Inner {
-    pool: DocPool,
-    limits: Limits,
+pub(super) struct Inner {
+    pub(super) pool: DocPool,
+    pub(super) ocr: Option<OcrRuntime>,
+    ocr_reason: Option<String>,
+    pub(super) limits: Limits,
     /// Отпечаток `limits` ([`super::limits_fingerprint`]): ключ годности кэша извлечения.
     limits_fp: String,
     /// `docs.timeout_ms`: база срока попытки ([`attempt_timeout`]) и ключ `meta.docs_timeout_ms`.
     timeout_ms: u64,
     workers: usize,
-    system: SystemStore,
-    users: UserDbs,
-    blobs_dir: PathBuf,
-    notify: Notify,
+    pub(super) system: SystemStore,
+    pub(super) users: UserDbs,
+    pub(super) blobs_dir: PathBuf,
+    pub(super) notify: Notify,
+    pub(super) note_max_bytes: u64,
     stop: watch::Sender<bool>,
     task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     extracted: AtomicU64,
@@ -150,6 +157,28 @@ impl DocIndexer {
         users: UserDbs,
         blobs_dir: PathBuf,
     ) -> Self {
+        Self::start_with_ocr(cfg, system, users, blobs_dir, None)
+    }
+
+    pub fn start_with_ocr(
+        cfg: &DocsSection,
+        system: SystemStore,
+        users: UserDbs,
+        blobs_dir: PathBuf,
+        ocr: Option<OcrRuntime>,
+    ) -> Self {
+        Self::start_with_ocr_reason(cfg, system, users, blobs_dir, ocr, None, 5_242_880)
+    }
+
+    pub fn start_with_ocr_reason(
+        cfg: &DocsSection,
+        system: SystemStore,
+        users: UserDbs,
+        blobs_dir: PathBuf,
+        ocr: Option<OcrRuntime>,
+        ocr_reason: Option<String>,
+        note_max_bytes: u64,
+    ) -> Self {
         let pool = match &cfg.worker_program {
             Some(p) => DocPool::with_program(cfg, p.clone()),
             None => DocPool::new(cfg),
@@ -157,6 +186,8 @@ impl DocIndexer {
         let (stop, rx) = watch::channel(false);
         let inner = Arc::new(Inner {
             pool,
+            ocr,
+            ocr_reason,
             limits_fp: super::limits_fingerprint(&cfg.limits()),
             limits: cfg.limits(),
             timeout_ms: cfg.timeout_ms,
@@ -165,6 +196,7 @@ impl DocIndexer {
             users,
             blobs_dir,
             notify: Notify::new(),
+            note_max_bytes,
             stop,
             task: Mutex::new(None),
             extracted: AtomicU64::new(0),
@@ -194,6 +226,35 @@ impl DocIndexer {
         &self.inner.pool
     }
 
+    pub fn ocr_available(&self) -> bool {
+        self.inner.ocr.is_some()
+    }
+
+    pub fn ocr_fingerprint(&self) -> Option<&str> {
+        self.inner.ocr.as_ref().map(|o| o.fingerprint.as_str())
+    }
+
+    pub fn ocr_model(&self) -> Option<&str> {
+        self.inner.ocr.as_ref().map(|o| o.model.as_str())
+    }
+
+    pub fn ocr_reason(&self) -> Option<&str> {
+        self.inner.ocr_reason.as_deref()
+    }
+
+    pub fn limits_fingerprint(&self) -> &str {
+        &self.inner.limits_fp
+    }
+
+    pub async fn attach_recognize_original(
+        &self,
+        user: Id,
+        db: &Db,
+        job: &zam_store::recognize::RecognizeJob,
+    ) -> Result<(), String> {
+        super::recognize::attach_original(&self.inner, user, db, job).await
+    }
+
     pub fn status(&self) -> DocsStatus {
         let i = &self.inner;
         DocsStatus {
@@ -208,7 +269,7 @@ impl DocIndexer {
     }
 
     /// Останавливает цикл: новые задания не берутся, незаконченные разборы ждут не дольше
-    /// [`STOP_WAIT`]. Повторный вызов — без действия.
+    /// `STOP_WAIT`. Повторный вызов — без действия.
     pub async fn shutdown(&self) {
         let _ = self.inner.stop.send(true);
         self.inner.notify.notify_one();
@@ -229,6 +290,11 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// Цикл конвейера: базы по кругу, по заданию на пользователя за круг, пока есть свободный слот.
 async fn run(inner: Arc<Inner>, mut stop: watch::Receiver<bool>) {
     tracing::info!(workers = inner.workers, "конвейер документов запущен");
+    let ocr_task = inner
+        .ocr
+        .as_ref()
+        .map(|_| tokio::spawn(run_ocr(inner.clone(), stop.clone())));
+    let recognize_task = tokio::spawn(super::recognize::run(inner.clone(), stop.clone()));
     let slots = Arc::new(Semaphore::new(inner.workers));
     let mut tasks: JoinSet<()> = JoinSet::new();
     let mut opened: HashSet<Id> = HashSet::new();
@@ -245,7 +311,7 @@ async fn run(inner: Arc<Inner>, mut stop: watch::Receiver<bool>) {
                 tracing::error!(error = %e, "задача извлечения вложения завершилась паникой");
             }
         }
-        let users: Vec<Id> = match inner.system.list_users().await {
+        let users: Vec<Id> = match inner.system.list_bases().await {
             Ok(v) => v.into_iter().map(|u| u.id).collect(),
             Err(e) => {
                 tracing::warn!(error = %e, "конвейер документов: список пользователей");
@@ -338,6 +404,10 @@ async fn run(inner: Arc<Inner>, mut stop: watch::Receiver<bool>) {
         );
         tasks.abort_all();
     }
+    if let Some(task) = ocr_task {
+        let _ = task.await;
+    }
+    let _ = recognize_task.await;
     tracing::info!("конвейер документов остановлен");
 }
 
@@ -378,6 +448,14 @@ async fn startup(inner: &Inner, user: Id, db: &Db) {
         Ok(_) => {}
         Err(e) => tracing::warn!(user = %user, error = %e, "задания документов без задания"),
     }
+    if inner.ocr.is_some() {
+        if let Err(e) = requeue_running_ocr(db).await {
+            tracing::warn!(user = %user, error = %e, "сброс заданий OCR");
+        }
+        if let Err(e) = ensure_ocr_jobs(db).await {
+            tracing::warn!(user = %user, error = %e, "восстановление заданий OCR");
+        }
+    }
     if !has_failed_with(db, PDFIUM_UNAVAILABLE)
         .await
         .unwrap_or(false)
@@ -398,6 +476,211 @@ async fn startup(inner: &Inner, user: Id, db: &Db) {
             Err(e) => tracing::warn!(user = %user, error = %e, "повтор PDF без pdfium"),
         }
     }
+}
+
+async fn run_ocr(inner: Arc<Inner>, mut stop: watch::Receiver<bool>) {
+    let workers = inner.ocr.as_ref().expect("пул OCR").workers.max(1);
+    tracing::info!(workers, "конвейер OCR запущен");
+    let slots = Arc::new(Semaphore::new(workers));
+    let mut tasks: JoinSet<()> = JoinSet::new();
+    let mut rr = 0usize;
+    loop {
+        if *stop.borrow() {
+            break;
+        }
+        while let Some(result) = tasks.try_join_next() {
+            if let Err(e) = result
+                && e.is_panic()
+            {
+                tracing::error!(error = %e, "задание OCR завершилось паникой");
+            }
+        }
+        let users: Vec<Id> = match inner.system.list_bases().await {
+            Ok(v) => v.into_iter().map(|u| u.id).collect(),
+            Err(e) => {
+                tracing::warn!(error = %e, "конвейер OCR: список пользователей");
+                Vec::new()
+            }
+        };
+        let mut claimed = false;
+        for k in 0..users.len() {
+            if slots.available_permits() == 0 || *stop.borrow() {
+                break;
+            }
+            let user = users[(rr + k) % users.len()];
+            let db = match inner.users.get(user).await {
+                Ok(db) => db,
+                Err(e) => {
+                    tracing::warn!(user = %user, error = %e, "конвейер OCR: база не открылась");
+                    continue;
+                }
+            };
+            let jobs = match claim_ocr_jobs(&db, 1, zam_store::time::now()).await {
+                Ok(jobs) => jobs,
+                Err(e) => {
+                    tracing::warn!(user = %user, error = %e, "выдача заданий OCR");
+                    continue;
+                }
+            };
+            for job in jobs {
+                let target = ocr_target(&db, job.target_id).await.ok().flatten();
+                let blob = match target.as_ref() {
+                    Some(target) if target.live => {
+                        match try_lock_blob(&inner, user, &target.blob_sha256) {
+                            Some(guard) => Some(guard),
+                            None => {
+                                let _ = defer_ocr_job(&db, &job, BLOB_BUSY_RETRY).await;
+                                continue;
+                            }
+                        }
+                    }
+                    _ => None,
+                };
+                let Ok(permit) = slots.clone().acquire_owned().await else {
+                    break;
+                };
+                claimed = true;
+                let (inner, db) = (inner.clone(), db.clone());
+                tasks.spawn(async move {
+                    process_ocr(&inner, user, &db, job, target).await;
+                    drop(blob);
+                    drop(permit);
+                });
+            }
+        }
+        rr = rr.wrapping_add(1);
+        if claimed && slots.available_permits() > 0 {
+            continue;
+        }
+        let notify = inner.notify.notified();
+        tokio::select! {
+            _ = stop.changed() => break,
+            () = notify => {}
+            Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
+            () = tokio::time::sleep(IDLE_POLL) => {}
+        }
+    }
+    let wait = async { while tasks.join_next().await.is_some() {} };
+    if tokio::time::timeout(STOP_WAIT, wait).await.is_err() {
+        tasks.abort_all();
+    }
+    tracing::info!("конвейер OCR остановлен");
+}
+
+async fn process_ocr(
+    inner: &Inner,
+    user: Id,
+    db: &Db,
+    job: OcrJob,
+    target: Option<zam_store::OcrTarget>,
+) {
+    let Some(target) = target.filter(|t| t.live) else {
+        if let Err(e) = cancel_ocr_job(db, &job).await {
+            tracing::warn!(job = job.id, error = %e, "отмена задания OCR");
+        }
+        return;
+    };
+    let runtime = inner.ocr.as_ref().expect("пул OCR");
+    let pending = match pending_ocr_pages(
+        db,
+        &target.blob_sha256,
+        &runtime.fingerprint,
+        &target.scan_pages,
+    )
+    .await
+    {
+        Ok(pages) => pages,
+        Err(e) => {
+            let _ = fail_ocr_job(db, &job, &e.to_string()).await;
+            return;
+        }
+    };
+    let path = BlobStore::new(&inner.blobs_dir, user).path_of(&target.blob_sha256);
+    let size = match tokio::fs::metadata(&path).await {
+        Ok(metadata) => metadata.len(),
+        Err(e) => {
+            let _ = fail_ocr_job(db, &job, &format!("файл OCR: {e}")).await;
+            return;
+        }
+    };
+    let batch = if pending.is_empty() {
+        super::protocol::WireOcrBatch {
+            pages: Vec::new(),
+            rest: false,
+        }
+    } else {
+        match runtime
+            .pool
+            .recognize(target.kind, path, target.blob_sha256.clone(), size, pending)
+            .await
+        {
+            Ok(batch) => batch,
+            Err(e) => {
+                let _ = fail_ocr_job(db, &job, &format!("ocr: {}", e.reason())).await;
+                return;
+            }
+        }
+    };
+    let page_count = batch.pages.len();
+    let rest = batch.rest;
+    let pages: Vec<OcrPageResult> = batch
+        .pages
+        .into_iter()
+        .map(|page| OcrPageResult {
+            no: page.no,
+            state: page.state,
+            text: page.text,
+            reason: page.reason,
+            confidence: page.confidence,
+            angle: page.angle,
+            ms: page.ms,
+            truncated: page.truncated,
+        })
+        .collect();
+    match save_ocr_batch(
+        db,
+        &job,
+        &runtime.fingerprint,
+        &pages,
+        &target.scan_pages,
+        rest,
+    )
+    .await
+    {
+        Ok(true) => {}
+        Ok(false) => return,
+        Err(e) => {
+            let _ = fail_ocr_job(db, &job, &e.to_string()).await;
+            return;
+        }
+    }
+    if rest && page_count < runtime.publish_pages {
+        return;
+    }
+    if let Err(e) = publish_ocr(inner, db, &target).await {
+        tracing::warn!(user = %user, attachment = %target.attachment, error = %e, "публикация OCR");
+        let _ = retry_ocr_publication(db, target.attachment).await;
+    }
+}
+
+async fn publish_ocr(
+    inner: &Inner,
+    db: &Db,
+    target: &zam_store::OcrTarget,
+) -> Result<(), StoreError> {
+    let runtime = inner.ocr.as_ref().expect("пул OCR");
+    let units = merged_ocr_units(
+        db,
+        &target.blob_sha256,
+        target.kind,
+        &inner.limits_fp,
+        &runtime.fingerprint,
+    )
+    .await?;
+    for attachment in live_attachments_for_blob(db, &target.blob_sha256).await? {
+        replace_attachment_chunks(db, attachment, &units).await?;
+    }
+    Ok(())
 }
 
 /// Чем закончилось извлечение документа.
@@ -448,6 +731,16 @@ async fn process(inner: &Inner, user: Id, db: &Db, job: Job) {
             fail_job(db, job.id, job.claim_gen, &e, zam_store::time::now()).await
         }
     };
+    if inner.ocr.is_none() {
+        let reason = if inner.ocr_reason.as_deref() == Some("ocr_disabled") {
+            "ocr_disabled"
+        } else {
+            "ocr_unavailable"
+        };
+        if let Err(e) = mark_ocr_unavailable(db, att, reason).await {
+            tracing::warn!(user = %user, attachment = %att, error = %e, "состояние недоступного OCR");
+        }
+    }
     match outcome {
         Ok(JobOutcome::Failed) => {
             tracing::debug!(attachment = %att, "задание извлечения failed")
@@ -486,7 +779,7 @@ fn try_lock_blob(inner: &Arc<Inner>, user: Id, sha: &str) -> Option<BlobGuard> {
         })
 }
 
-/// Захват блоба ([`try_lock_blob`]); освобождается при удалении.
+/// Захват блоба (`try_lock_blob`); освобождается при удалении.
 pub struct BlobGuard {
     inner: Arc<Inner>,
     key: BlobKey,

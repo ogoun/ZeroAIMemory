@@ -9,10 +9,13 @@
 //!   Linux и тики от загрузки с меткой загрузки): по нему остановка узнаёт свой процесс, pid мог
 //!   достаться другому (решение контроллера M9.1).
 //! - Управляющие пути ([`route`]) — только с заголовком `X-Zam-Proxy-Key`: без него или с чужим
-//!   ключом — 403 на любой путь `/_zam/…`. `GET /_zam/health` — `{"zam":"proxy","version","pid"}`,
-//!   `GET /_zam/status` — счётчики [`Stats`], запросы к модели ([`Traffic`]: `classes`,
-//!   `upstream_errors`) и объект `record` потока записи ([`RecordStats`]), `POST /_zam/drain` —
-//!   202 и закрытие приёма. Их читает `zam proxy status` (задача 11).
+//!   ключом — 403 на любой путь `/_zam/…`. Запрос может нести 32 hex-символа в
+//!   `X-Zam-Proxy-Nonce`; ответ, включая ошибку, тогда подписывается HMAC-SHA256 этого значения
+//!   на ключе установки и несёт подпись в `X-Zam-Proxy-Proof`. Надзиратель требует подпись: чужой
+//!   HTTP-сервер на занятом порту не выдаёт себя за посредник. `GET /_zam/health` —
+//!   `{"zam":"proxy","version","pid"}`, `GET /_zam/status` — счётчики [`Stats`], запросы к модели
+//!   ([`Traffic`]: `classes`, `upstream_errors`) и объект `record` потока записи
+//!   ([`RecordStats`]), `POST /_zam/drain` — 202 и закрытие приёма. Их читает `zam proxy status`.
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::path::Path;
@@ -21,6 +24,7 @@ use std::sync::{Mutex, PoisonError};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use super::http::{ReqHead, error_json};
 use super::paths::ProxyPaths;
@@ -32,13 +36,18 @@ use crate::cmd::hook::procs::StartMark;
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Заголовок ключа установки управляющих путей.
 pub const KEY_HEADER: &str = "X-Zam-Proxy-Key";
+/// Одноразовое значение запроса, которое подписывает посредник.
+pub const NONCE_HEADER: &str = "X-Zam-Proxy-Nonce";
+/// HMAC-SHA256 от одноразового значения на ключе установки.
+pub const PROOF_HEADER: &str = "X-Zam-Proxy-Proof";
 /// Префикс управляющих путей.
 pub const PREFIX: &str = "/_zam/";
 /// Длина ключа установки, hex-символов.
 const KEY_LEN: usize = 32;
 /// Предел читаемого `run.json`, байт.
 const RUN_MAX: u64 = 64 * 1024;
-/// Срок ожидания ключа, который создаёт другой процесс по запасному пути [`ensure_key`].
+/// Срок ожидания ключа, который создаёт другой процесс по запасному пути [`ensure_key`]
+/// **[решение исполнителя M9.1]**.
 const KEY_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// `run.json`: процесс `serve`, его надзиратель, порт, версия, время запуска (RFC 3339 UTC) и
@@ -122,8 +131,11 @@ fn ensure_key_with(
     p: &ProxyPaths,
     link: impl Fn(&Path, &Path) -> std::io::Result<()>,
 ) -> std::io::Result<String> {
-    if let Some(k) = read_key(p)? {
-        return Ok(k);
+    match read_key(p) {
+        Ok(Some(k)) => return Ok(k),
+        Ok(None) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => return read_existing(p),
+        Err(e) => return Err(e),
     }
     std::fs::create_dir_all(&p.root)?;
     let key = zam_core::token::random_hex(KEY_LEN / 2);
@@ -225,7 +237,7 @@ fn bad_key(p: &ProxyPaths) -> std::io::Error {
 }
 
 /// Равенство байт за постоянное время (длина ключа не секрет: при разной длине — сразу `false`).
-fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }
@@ -236,6 +248,42 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 /// Присланный ключ `sent` (пробелы по краям отброшены) совпадает с ключом установки `key`.
 pub(crate) fn key_matches(sent: Option<&[u8]>, key: &str) -> bool {
     sent.is_some_and(|s| ct_eq(s.trim_ascii(), key.as_bytes()))
+}
+
+/// Подпись HMAC-SHA256 одноразового значения на ключе установки.
+pub(crate) fn proof(key: &str, nonce: &str) -> String {
+    let mut block = [0u8; 64];
+    let key = key.as_bytes();
+    if key.len() > block.len() {
+        block[..32].copy_from_slice(&Sha256::digest(key));
+    } else {
+        block[..key.len()].copy_from_slice(key);
+    }
+    let digest = |pad: u8| {
+        let mut h = Sha256::new();
+        h.update(block.map(|b| b ^ pad));
+        h
+    };
+    let mut inner = digest(0x36);
+    inner.update(nonce.as_bytes());
+    let mut outer = digest(0x5c);
+    outer.update(inner.finalize());
+    outer
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// Подпись ответа на запрос `head`; неподходящее одноразовое значение не подписывается.
+pub(crate) fn reply_proof(head: &ReqHead, key: &str) -> Option<String> {
+    let nonce = std::str::from_utf8(head.header(NONCE_HEADER)?.trim_ascii()).ok()?;
+    (nonce.len() == 32 && nonce.bytes().all(|b| b.is_ascii_hexdigit())).then(|| proof(key, nonce))
+}
+
+/// Присланная подпись соответствует одноразовому значению запроса.
+pub(crate) fn proof_matches(sent: Option<&[u8]>, key: &str, nonce: &str) -> bool {
+    sent.is_some_and(|s| ct_eq(s.trim_ascii(), proof(key, nonce).as_bytes()))
 }
 
 /// Счётчики посредника для `/_zam/status`.
@@ -457,6 +505,21 @@ mod tests {
         assert_eq!(std::fs::read_to_string(p.key()).unwrap(), "short");
     }
 
+    /// Пустой ключ другого процесса перечитывается до завершения его записи.
+    #[test]
+    fn ensure_key_waits_for_concurrent_write() {
+        let p = ProxyPaths::new(&tmp("proxy-key-race"));
+        std::fs::create_dir_all(&p.root).unwrap();
+        std::fs::write(p.key(), "").unwrap();
+        let path = p.key();
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            std::fs::write(path, "0123456789abcdef0123456789abcdef").unwrap();
+        });
+        assert_eq!(ensure_key(&p).unwrap(), "0123456789abcdef0123456789abcdef");
+        writer.join().unwrap();
+    }
+
     /// Рецензия задачи 1, п. 5: ФС без жёстких ссылок — ключ создаётся напрямую (без замены
     /// существующего); следующие вызовы читают тот же; временных файлов не остаётся.
     #[test]
@@ -516,6 +579,47 @@ mod tests {
         assert!(!key_matches(Some(&key.as_bytes()[..31]), key));
         assert!(!key_matches(Some(b""), key));
         assert!(!key_matches(None, key));
+    }
+
+    /// RFC 4231, пример 2: эталон независимо фиксирует ручную сборку HMAC-SHA256. Подпись
+    /// принимается только для того одноразового значения, которое отправлено в запросе.
+    #[test]
+    fn response_proof_matches_rfc4231() {
+        let key = "Jefe";
+        assert_eq!(
+            proof(key, "what do ya want for nothing?"),
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        );
+        assert!(proof_matches(
+            Some(b"5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"),
+            key,
+            "what do ya want for nothing?"
+        ));
+        assert!(!proof_matches(None, key, "what do ya want for nothing?"));
+        assert!(!proof_matches(
+            Some(b"5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"),
+            key,
+            "другой запрос"
+        ));
+        let long = "a".repeat(131);
+        assert_eq!(proof(&long, "x").len(), 64);
+    }
+
+    /// Подпись выдаётся только для одного значения из 32 hex-символов.
+    #[test]
+    fn response_proof_nonce_shape() {
+        let key = "0123456789abcdef0123456789abcdef";
+        let nonce = "fedcba9876543210fedcba9876543210";
+        let h = head(&format!(
+            "GET /_zam/health HTTP/1.1\r\n{NONCE_HEADER}: {nonce}\r\n\r\n"
+        ));
+        assert_eq!(reply_proof(&h, key), Some(proof(key, nonce)));
+        for bad in ["", "abc", "gggggggggggggggggggggggggggggggg"] {
+            let h = head(&format!(
+                "GET /_zam/health HTTP/1.1\r\n{NONCE_HEADER}: {bad}\r\n\r\n"
+            ));
+            assert_eq!(reply_proof(&h, key), None);
+        }
     }
 
     /// §7.1: без ключа — 403 на любой `/_zam/…`; с ключом — health, status, drain по методам;

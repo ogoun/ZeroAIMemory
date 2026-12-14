@@ -2,15 +2,15 @@
   // Расход моделей у посредника памяти на «Сессиях» (M9.1 §6.3, §8.3; признак `memory_proxy`;
   // ленивый чанк `SessionsView` — страница без признака его не грузит и запросов не шлёт):
   // - `session` задан — карточка сессии: таблица «Расход модели» по шагам посредника
-  //   (`GET /sessions/{id}/steps`, страницами по 200: полная страница — «загружены не все») и итог
-  //   по загруженным шагам; шагов нет — раздела нет **[решение исполнителя M9.1]**: у сессии без
+  //   (`GET /sessions/{id}/steps`, страницами по 64) и точный итог всех шагов
+  //   (`GET /sessions/{id}/usage`); шагов нет — раздела нет **[решение исполнителя M9.1]**: у сессии без
   //   посредника он был бы пустым шумом;
   // - `session` пуст — список: «Расход моделей за 7 дней» по агентам и, раскрытием, по проектам
   //   (`GET /usage/models?group=solution`: окно сервера — 7 суток UTC по сегодня, с «вне проекта»).
   // Токены — коротко (`fmtTokens`), точное число — в подсказке. Администратор — пользователя `user`
   // (`X-Zam-User`). Сбой загрузки — строкой с кнопкой «Повторить». Истёкшая сессия — `onexpired`.
   import { untrack } from 'svelte';
-  import { ApiError, errorText, getModelUsage, getSessionSteps, type ProxyStep, type Usage, type UsageAgg } from '../lib/api';
+  import { ApiError, errorText, getModelUsage, getSessionSteps, getSessionUsage, type ProxyStep, type Usage, type UsageAgg } from '../lib/api';
   import { href } from '../lib/router';
   import { localTime } from '../lib/time';
   import { CLASS_LABEL, agentLabel, cacheWrite, fmtTokens, groupUsage, usageTotals } from '../lib/proxy';
@@ -23,7 +23,7 @@
   }: { session?: string | null; user?: string; solutions?: Map<string, string>; onexpired: () => void } = $props();
 
   /** Шагов за запрос (`limit` `GET /sessions/{id}/steps`): ответ из `PAGE` шагов — есть ещё. */
-  const PAGE = 200;
+  const PAGE = 64;
 
   const num = (n: number) => n.toLocaleString('ru-RU');
   /** Проект строки `group=solution`: имя из реестра, `""` — «вне проекта», неизвестный — GUID. */
@@ -35,6 +35,8 @@
 
   /** Шаги открытой сессии — вместе с её ключом (пользователь и сессия) и признаком «есть ещё». */
   let steps = $state<{ key: string; items: ProxyStep[]; more: boolean } | null>(null);
+  /** Точный итог всех шагов — с ключом пользователя и сессии, не зависит от загруженных страниц. */
+  let totals = $state<{ key: string; items: UsageAgg[] } | null>(null);
   let busy = $state(false);
   let seq = 0;
 
@@ -43,16 +45,25 @@
     busy = true;
     error = '';
     try {
-      const r = await getSessionSteps(id, since, PAGE, user);
-      if (n !== seq) return;
-      const before = since !== undefined && steps?.key === key ? steps.items : [];
-      steps = { key, items: [...before, ...r.items], more: r.items.length === PAGE };
+      if (since === undefined) {
+        const [r, u] = await Promise.all([getSessionSteps(id, undefined, PAGE, user), getSessionUsage(id, user)]);
+        if (n !== seq) return;
+        totals = { key, items: u.items };
+        steps = { key, items: r.items, more: r.items.length === PAGE };
+      } else {
+        const r = await getSessionSteps(id, since, PAGE, user);
+        if (n !== seq) return;
+        const before = steps?.key === key ? steps.items : [];
+        steps = { key, items: [...before, ...r.items], more: r.items.length === PAGE };
+      }
     } catch (e) {
       if (n !== seq) return;
       if (e instanceof ApiError && e.status === 401) return onexpired();
       // сессии уже нет (срок хранения) — раздела нет, как без шагов
-      if (e instanceof ApiError && e.status === 404) steps = { key, items: [], more: false };
-      else error = errorText(e);
+      if (e instanceof ApiError && e.status === 404) {
+        steps = { key, items: [], more: false };
+        totals = null;
+      } else error = errorText(e);
     } finally {
       if (n === seq) busy = false;
     }
@@ -97,7 +108,10 @@
     untrack(() => {
       if (id) {
         const key = `${u ?? ''}\n${id}`;
-        if (steps?.key !== key) steps = null;
+        if (steps?.key !== key) {
+          steps = null;
+          totals = null;
+        }
         void loadSteps(id, key);
       } else void loadWeek(u);
     });
@@ -107,6 +121,7 @@
   let weekItems = $derived(week && week.user === user ? week.items : null);
   let byAgent = $derived(groupUsage(weekItems ?? [], (r) => r.agent));
   let stepRows = $derived(steps?.key === `${user ?? ''}\n${session}` ? steps.items : []);
+  let totalRows = $derived(totals?.key === `${user ?? ''}\n${session}` ? totals.items : null);
 </script>
 
 {#snippet tokens(n: number)}
@@ -158,12 +173,14 @@
               </tr>
             {/each}
           </tbody>
-          <tfoot>
-            <tr>
-              <th colspan="5">Итого: шагов {num(stepRows.length)}{steps.more ? ' (загружены не все)' : ''}</th>
-              {@render usageCells(usageTotals(stepRows))}
-            </tr>
-          </tfoot>
+          {#if totalRows}
+            <tfoot>
+              <tr>
+                <th colspan="5">Итого: шагов {num(totalRows.reduce((n, r) => n + r.requests, 0))}</th>
+                {@render usageCells(usageTotals(totalRows))}
+              </tr>
+            </tfoot>
+          {/if}
         </table>
       </div>
       {#if steps.more}

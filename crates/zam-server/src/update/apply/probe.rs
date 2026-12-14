@@ -71,7 +71,7 @@ pub(super) fn output_within(cmd: &mut Command, limit: Duration) -> std::io::Resu
 
 /// Версия исполняемого файла сервера: `exe --version` (`zam-server X (sha)`, имя программы
 /// снимается) без тестовой подмены версии вызывающего (`TEST_VERSION_ENV`), срок
-/// [`PROBE_TIMEOUT`]; сигнал помощника ([`SIGNAL`]) прерывает пробу с убийством процесса.
+/// [`PROBE_TIMEOUT`]; сигнал помощника (`SIGNAL`) прерывает пробу с убийством процесса.
 pub fn probe_version(exe: &Path) -> Result<Version, String> {
     probe_version_until(exe, Instant::now() + PROBE_TIMEOUT, &|| {
         SIGNAL.load(Ordering::SeqCst) != 0
@@ -82,7 +82,7 @@ pub fn probe_version(exe: &Path) -> Result<Version, String> {
 /// опрашивается в цикле ожидания. Срок вышел или флаг поднят — процесс пробы убивается (`kill` и
 /// `wait`), а не бросается живым (M8.9, волна правок стыков, W6.2: зависший `--version` пережил
 /// бы помощника). Сама проба — общая с `zam update` (`zam_core::probe::version_until`, M8.10
-/// §11, M8); тексты отказа — прежние ([`probe_text`]).
+/// §11, M8); тексты отказа — прежние (`probe_text`).
 pub fn probe_version_until(
     exe: &Path,
     until: Instant,

@@ -19,6 +19,9 @@
 //!   (по умолчанию 0) по возрастанию номера, `limit` 1..=[`STEPS_MAX`] (по умолчанию
 //!   [`STEPS_DEFAULT`]); `started_at` — в формате хранилища (UTC, шесть знаков долей). Сессии нет —
 //!   404, сессия проекта вне области токена — 403;
+//! - `GET /sessions/{id}/usage` → `{items: [{key, agent, requests, errors, usage}]}` — точный расход
+//!   всей сессии по модели (`key`, пусто — модель неизвестна) и агенту, без окна по датам и предела
+//!   шагов; права — как у чтения шагов;
 //! - `POST /usage/models {rows: [{day, agent, model, class, requests, errors, usage}], batch_id?}`
 //!   → 200 `{accepted, duplicate}` — расход сессий «вне проекта» (решение `''`) прибавляется к
 //!   суммам дня; пачка с уже принятым `batch_id` — `{accepted: 0, duplicate: true}`, суммы не
@@ -55,11 +58,12 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use zam_core::SolutionGuid;
-use zam_core::proxy::{SessionContext, Step, StepsBatch, UsageBatch};
+use zam_core::proxy::{SessionContext, Step, StepsBatch, UsageBatch, limits};
 use zam_store::{
     EntryFilter, EntryKind, EntryStatus, SessionTouch, UsageAgg, UsageGroup, UsageQuery,
-    add_usage_rows, check_steps, get_session, insert_steps, list_entries, list_steps, quotas,
-    register_session, session_tasks, usage_models,
+    add_usage_rows, check_steps, get_session, get_solution, insert_steps, list_entries, list_steps,
+    quotas, register_session, session_holdout, session_tasks, session_usage, set_holdout,
+    usage_models_days,
 };
 
 use super::agent_view::{self, BLOCKING_FROM, blocking};
@@ -74,10 +78,13 @@ use crate::error::ApiError;
 
 /// Предел тела `POST /sessions/{id}/steps`, байт.
 pub const STEPS_BODY_MAX: usize = 16 * 1024 * 1024;
-/// Шагов в ответе `GET /sessions/{id}/steps` по умолчанию.
-pub const STEPS_DEFAULT: u32 = 200;
+/// Шагов в ответе `GET /sessions/{id}/steps` по умолчанию: одна принимающая пачка. Предел и
+/// умолчание ограничивают повторное сканирование секретов при чтении (до нескольких МиБ).
+pub const STEPS_DEFAULT: u32 = limits::BATCH_MAX as u32;
 /// Предел шагов в ответе `GET /sessions/{id}/steps`.
-pub const STEPS_MAX: u32 = 500;
+pub const STEPS_MAX: u32 = limits::BATCH_MAX as u32;
+/// Шагов, из которых собирается пакет контекста (его отдельный предел — 6000 токенов).
+const CONTEXT_STEPS_MAX: u32 = 500;
 /// Жёсткий предел пакета `GET /sessions/{id}/context`.
 pub const CONTEXT_TOKENS_MAX: usize = 6000;
 /// Число свежих решений и ловушек каждого вида в пакете.
@@ -132,7 +139,9 @@ fn remask_steps(steps: &mut [Step]) -> (usize, bool) {
 
 /// [`remask_steps`] над своими шагами: тексты больше [`BLOCKING_FROM`] — в `spawn_blocking` (пул
 /// снят — 503).
-async fn remask_owned(mut steps: Vec<Step>) -> Result<(Vec<Step>, usize, bool), ApiError> {
+pub(crate) async fn remask_owned(
+    mut steps: Vec<Step>,
+) -> Result<(Vec<Step>, usize, bool), ApiError> {
     if texts_len(&steps) <= BLOCKING_FROM {
         let (n, capped) = remask_steps(&mut steps);
         return Ok((steps, n, capped));
@@ -205,6 +214,11 @@ pub async fn add(
                 epoch: 0,
             };
             register_session(&db, &touch).await?;
+            if let Some(parent) = touch.parent_id.as_deref()
+                && session_holdout(&db, parent, None).await?
+            {
+                set_holdout(&db, &id, true).await?;
+            }
         }
     }
     let solution = solution.map(|g| g.as_str().to_string());
@@ -259,6 +273,20 @@ pub async fn list(
     // [решение контроллера M9.1] перемаскировка при выдаче, как у снимка: шаги, записанные
     // прежними правилами сканера, — по нынешним
     let (items, _, _) = remask_owned(items).await?;
+    Ok(Json(json!({ "items": items })))
+}
+
+/// `GET /sessions/{id}/usage`.
+pub async fn session_totals(
+    State(st): State<AppState>,
+    p: Principal,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let db = requester_db(&st, &p, &headers).await?;
+    let s = get_session(&db, &id).await?.ok_or(ApiError::NotFound)?;
+    session_in_scope(&st, &p, &s).await?;
+    let items = session_usage(&db, &id).await?;
     Ok(Json(json!({ "items": items })))
 }
 
@@ -430,7 +458,7 @@ pub async fn context(
     let db = requester_db(&st, &p, &headers).await?;
     let session = get_session(&db, &id).await?.ok_or(ApiError::NotFound)?;
     session_in_scope(&st, &p, &session).await?;
-    let steps = list_steps(&db, &id, 0, STEPS_MAX).await?;
+    let steps = list_steps(&db, &id, 0, CONTEXT_STEPS_MAX).await?;
     let (steps, _, _) = remask_owned(steps).await?;
     let through_seq = steps.last().map_or(0, |s| s.seq);
     let (mut tasks, mut decisions, mut gotchas) = (String::new(), String::new(), String::new());
@@ -571,7 +599,7 @@ pub async fn usage(
                     solution: Some(s),
                     ..base.clone()
                 };
-                for a in usage_models(&db, &part).await? {
+                for a in usage_models_days(&db, &part, from, to).await? {
                     match merged.get_mut(&(a.key.clone(), a.agent.clone())) {
                         Some(m) => {
                             m.requests = m.requests.saturating_add(a.requests);
@@ -586,12 +614,23 @@ pub async fn usage(
             }
             merged.into_values().collect()
         }
-        _ => usage_models(&db, &base).await?,
+        _ => usage_models_days(&db, &base, from, to).await?,
     };
+    let mut solution_names = serde_json::Map::new();
+    if group == UsageGroup::Solution {
+        for item in &items {
+            if !item.key.is_empty()
+                && let Some(space) = get_solution(&db, &item.key).await?
+            {
+                solution_names.insert(item.key.clone(), Value::String(space.name));
+            }
+        }
+    }
     Ok(Json(json!({
         "from": base.from,
         "to": base.to,
         "group": group.as_str(),
+        "solution_names": solution_names,
         "items": items,
     })))
 }

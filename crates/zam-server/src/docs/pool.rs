@@ -48,10 +48,11 @@ use base64::Engine as _;
 use zam_docs::{DocError, DocKind, Extracted, Limits};
 
 use super::protocol::{
-    Request, Response, WireHtml, WireLimits, WireMarkdown, WireSheetPage, read_frame, request_body,
-    request_frame_max, response_frame_max, write_frame,
+    Request, Response, WireHtml, WireLimits, WireMarkdown, WireOcrBatch, WireSheetPage, read_frame,
+    request_body, request_frame_max, response_frame_max, write_frame,
 };
-use crate::config::DocsSection;
+use super::worker::OcrWorkerConfig;
+use crate::config::{DocsSection, OcrSection};
 
 /// Предел причины от процесса (`pong.pdfium`, `error.message`), байт.
 pub const REASON_MAX: usize = 4096;
@@ -141,6 +142,14 @@ enum Op {
         name: String,
         max_md_bytes: u64,
     },
+    Ocr {
+        kind: DocKind,
+        path: PathBuf,
+        sha256: String,
+        size: u64,
+        pages: Vec<u32>,
+        budget: Duration,
+    },
     Ping,
     #[cfg(feature = "test-hooks")]
     Test(TestOp),
@@ -154,6 +163,7 @@ enum Outcome {
     Image(Vec<u8>),
     Html(WireHtml),
     Markdown(WireMarkdown),
+    Ocr(WireOcrBatch),
     Pong(Option<String>),
     #[cfg(feature = "test-hooks")]
     Done,
@@ -177,6 +187,8 @@ struct Settings {
     worker_jobs: u32,
     request_max: usize,
     response_max: usize,
+    ocr: Option<OcrWorkerConfig>,
+    ocr_grace: Duration,
 }
 
 /// Общее состояние слотов.
@@ -207,6 +219,68 @@ pub struct DocPool {
     shared: Arc<Shared>,
     /// Срок разбора по умолчанию (`docs.timeout_ms`).
     timeout: Duration,
+}
+
+/// Отдельный пул процессов OCR: долгие пакеты не занимают разбор и превью документов.
+pub struct OcrPool {
+    pool: DocPool,
+    page_chars: usize,
+    budget: Duration,
+}
+
+impl OcrPool {
+    pub fn with_program(
+        cfg: &OcrSection,
+        model_dir: PathBuf,
+        base_model_dir: Option<PathBuf>,
+        ort: PathBuf,
+        pdfium: PathBuf,
+        program: PathBuf,
+    ) -> Self {
+        Self {
+            pool: DocPool::with_ocr_program(cfg, model_dir, base_model_dir, ort, pdfium, program),
+            page_chars: cfg.page_chars,
+            budget: Duration::from_millis(cfg.budget_ms),
+        }
+    }
+
+    pub async fn recognize(
+        &self,
+        kind: DocKind,
+        path: PathBuf,
+        sha256: String,
+        size: u64,
+        pages: Vec<u32>,
+    ) -> Result<WireOcrBatch, ParseFailure> {
+        if pages.is_empty() || pages.contains(&0) || pages.windows(2).any(|p| p[0] >= p[1]) {
+            return Err(ParseFailure::Doc(DocError::Internal(
+                "OCR: страницы должны быть строго по возрастанию".into(),
+            )));
+        }
+        let outcome = self
+            .pool
+            .submit(Op::Ocr {
+                kind,
+                path,
+                sha256,
+                size,
+                pages: pages.clone(),
+                budget: self.budget,
+            })
+            .await?;
+        let Outcome::Ocr(batch) = outcome else {
+            return Err(ParseFailure::Crash);
+        };
+        check_ocr_batch(batch, &pages, self.page_chars)
+    }
+
+    pub fn close(&self) {
+        self.pool.close();
+    }
+
+    pub fn worker_pids(&self) -> Vec<u32> {
+        self.pool.worker_pids()
+    }
 }
 
 /// Имя библиотеки pdfium платформы.
@@ -255,7 +329,7 @@ impl DocPool {
             .and_then(|e| e.parent().map(Path::to_path_buf))
             .unwrap_or_default();
         let limits = cfg.limits();
-        let settings = Arc::new(Settings {
+        let settings = Settings {
             program,
             pdfium: resolve_pdfium(cfg, &exe_dir),
             timeout: Duration::from_millis(cfg.timeout_ms),
@@ -264,8 +338,51 @@ impl DocPool {
             request_max: request_frame_max(limits.max_bytes),
             response_max: response_frame_max(limits.max_chars),
             limits,
-        });
-        let workers = cfg.workers.max(1);
+            ocr: None,
+            ocr_grace: Duration::ZERO,
+        };
+        Self::build(settings, cfg.workers.max(1))
+    }
+
+    fn with_ocr_program(
+        cfg: &OcrSection,
+        model_dir: PathBuf,
+        base_model_dir: Option<PathBuf>,
+        ort: PathBuf,
+        pdfium: PathBuf,
+        program: PathBuf,
+    ) -> Self {
+        let limits = Limits::default();
+        let settings = Settings {
+            program,
+            pdfium,
+            timeout: Duration::from_millis(cfg.budget_ms + cfg.page_timeout_ms),
+            memory: cfg.memory_mb * 1024 * 1024,
+            worker_jobs: cfg.worker_jobs,
+            request_max: 1024 * 1024,
+            response_max: 256 * 1024 * 1024,
+            limits,
+            ocr: Some(OcrWorkerConfig {
+                model_dir,
+                base_model_dir,
+                ort_dylib: ort,
+                threads: cfg.threads,
+                arena: false,
+                memory_mb: cfg.memory_mb,
+                render_dpi: cfg.render_dpi,
+                render_max_px: cfg.render_max_px,
+                image_max_mpx: cfg.image_max_mpx,
+                min_confidence: cfg.min_confidence as f32,
+                page_chars: cfg.page_chars,
+            }),
+            ocr_grace: Duration::from_millis(cfg.page_timeout_ms),
+        };
+        Self::build(settings, cfg.workers.max(1))
+    }
+
+    fn build(settings: Settings, workers: usize) -> Self {
+        let timeout = settings.timeout;
+        let settings = Arc::new(settings);
         let shared = Arc::new(Shared {
             pids: Mutex::new(vec![0; workers]),
             #[cfg(feature = "test-hooks")]
@@ -287,7 +404,7 @@ impl DocPool {
         DocPool {
             tx: Mutex::new(Some(tx)),
             shared,
-            timeout: Duration::from_millis(cfg.timeout_ms),
+            timeout,
         }
     }
 
@@ -417,7 +534,7 @@ impl DocPool {
     }
 
     /// Markdown заметки из файла `name` (импорт документа, M8.6): вид, преобразование, отказ с
-    /// кодом причины. Ответ процесса проверяется ([`check_markdown`]): известные вид и причина,
+    /// кодом причины. Ответ процесса проверяется (`check_markdown`): известные вид и причина,
     /// Markdown не больше `max_md_bytes` с запасом на заголовок, заголовок и предупреждения
     /// обрезаны. `lane` — разрешение полосы импорта: держится, пока слот разбирает файл (и после
     /// обрыва запроса), снимается вместе с заданием (см. модуль).
@@ -570,6 +687,40 @@ fn unexpected() -> ParseFailure {
     ParseFailure::Doc(DocError::Internal("неожиданный ответ".into()))
 }
 
+fn check_ocr_batch(
+    batch: WireOcrBatch,
+    requested: &[u32],
+    page_chars: usize,
+) -> Result<WireOcrBatch, ParseFailure> {
+    let mut previous = 0;
+    for page in &batch.pages {
+        let valid_state = match page.state.as_str() {
+            "done" => {
+                !page.text.is_empty()
+                    && page
+                        .reason
+                        .as_deref()
+                        .is_none_or(|r| r == "truncated: ocr_page_chars")
+            }
+            "empty" => page.text.is_empty() && page.reason.is_none(),
+            "failed" => page.text.is_empty() && page.reason.is_some(),
+            _ => false,
+        };
+        if page.no <= previous
+            || !requested.contains(&page.no)
+            || !valid_state
+            || page.text.chars().count() > page_chars
+            || !page.confidence.is_finite()
+            || !(0.0..=1.0).contains(&page.confidence)
+            || !matches!(page.angle, 0 | 90 | 180 | 270)
+        {
+            return Err(ParseFailure::Crash);
+        }
+        previous = page.no;
+    }
+    Ok(batch)
+}
+
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
 }
@@ -611,6 +762,7 @@ fn slot_loop(
 fn op_timeout(op: &Op, s: &Settings) -> Duration {
     match op {
         Op::Extract { timeout, .. } => *timeout,
+        Op::Ocr { budget, .. } => *budget + s.ocr_grace,
         _ => s.timeout,
     }
 }
@@ -702,6 +854,24 @@ fn body_of(op: &Op, s: &Settings, shared: &Shared) -> Vec<u8> {
                 bytes: Cow::Borrowed(""),
             },
             Some(bytes),
+        ),
+        Op::Ocr {
+            kind,
+            path,
+            sha256,
+            size,
+            pages,
+            budget,
+        } => request_body(
+            &Request::Ocr {
+                kind: kind.as_str().into(),
+                path: path.to_string_lossy().into_owned(),
+                sha256: sha256.clone(),
+                size: *size,
+                pages: pages.clone(),
+                budget_ms: u64::try_from(budget.as_millis()).unwrap_or(u64::MAX),
+            },
+            None,
         ),
         Op::Ping => request_body(&Request::Ping, None),
         #[cfg(feature = "test-hooks")]
@@ -865,6 +1035,7 @@ fn outcome(resp: Response, shared: &Shared) -> Result<Outcome, ParseFailure> {
             }
             Ok(Outcome::Markdown(m))
         }
+        Response::Ocr(batch) => Ok(Outcome::Ocr(batch)),
         Response::Pong { pdfium } => {
             let pdfium = pdfium.map(cap_reason);
             lock(&shared.pdfium_error).clone_from(&pdfium);
@@ -1083,8 +1254,12 @@ impl Worker {
             .arg("--pdfium")
             .arg(&s.pdfium)
             .arg("--max-frame")
-            .arg(s.request_max.to_string())
-            .stdin(Stdio::piped())
+            .arg(s.request_max.to_string());
+        if let Some(ocr) = &s.ocr {
+            cmd.arg("--ocr")
+                .arg(serde_json::to_string(ocr).map_err(|e| e.to_string())?);
+        }
+        cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         for (k, _) in std::env::vars_os() {
@@ -1392,6 +1567,7 @@ mod tests {
             kind,
             units: Vec::new(),
             warnings: Vec::new(),
+            scan_pages: Vec::new(),
             ocr_needed: false,
         };
         assert!(extracted_of(DocKind::Csv, Outcome::Extracted(x(DocKind::Csv))).is_ok());

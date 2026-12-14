@@ -26,6 +26,7 @@
 //!   инструкция, схема и проверка операции; итог — предложения человеку.
 //! - [`explain`] — вид `explain` (M7.7 §13.4): «Объяснить» в «Предложениях» — пакет предложения,
 //!   инструкция, схема и проверка ответа, исполнение моделью с «Отменой», состояние для карточки.
+//! - [`team`] — вид `team`: отбор полезных личных записей Knowledge в предложения общей памяти.
 
 pub mod anthropic;
 pub mod conn;
@@ -46,6 +47,7 @@ pub mod schedule;
 pub mod server_settings;
 pub mod settings;
 pub mod slots;
+pub mod team;
 pub mod tidy;
 
 pub use night::{NightCtx, NightRunner, Stopping};

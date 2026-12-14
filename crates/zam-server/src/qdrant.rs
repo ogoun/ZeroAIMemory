@@ -109,7 +109,7 @@ const EXTERNAL_VERSION_WAIT: std::time::Duration = std::time::Duration::from_sec
 /// Версия внешнего Qdrant для `/health.components` (M7.4 §7.6 п. 4): ответ gRPC `HealthCheck` —
 /// те же `title` и `version`, что `GET /` REST. У внешнего Qdrant настроен только gRPC-адрес
 /// (`qdrant.url`), REST-адреса в конфигурации нет **[решение исполнителя, задача 2 M7.4]**. Нет
-/// ответа за [`EXTERNAL_VERSION_WAIT`] или ошибка — `None` (WARN без ключа).
+/// ответа за `EXTERNAL_VERSION_WAIT` или ошибка — `None` (WARN без ключа).
 pub async fn external_version(url: &str, api_key: Option<&str>) -> Option<String> {
     let idx = match QdrantIndex::connect(url, api_key) {
         Ok(i) => i,

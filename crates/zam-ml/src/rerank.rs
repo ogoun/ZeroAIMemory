@@ -48,7 +48,7 @@ fn physical_cores() -> usize {
     std::thread::available_parallelism().map_or(1, |n| (n.get() / 2).max(1))
 }
 
-/// Сессий реранкера с динамическим int8 по умолчанию: до [`MAX_AUTO_SESSIONS`], но не
+/// Сессий реранкера с динамическим int8 по умолчанию: до `MAX_AUTO_SESSIONS`, но не
 /// меньше двух физических ядер на сессию.
 pub fn rerank_sessions_auto() -> usize {
     (physical_cores() / 2).clamp(1, MAX_AUTO_SESSIONS)

@@ -133,9 +133,10 @@ test('пользователь: вход, обязательная смена п
   // M7.3 (§6.9): «Проверка» и «Кандидаты» (с M7.5 — «Предложения», §8.8 п. 1) — у пользователя тоже
   // (своя память); что не поместилось в шапку — в меню «Ещё» (ревью r1 задачи 8, I2): имена —
   // полосы и меню по порядку
-  await expect
-    .poll(() => sectionNames(page))
-    .toEqual(['Заметки', 'Мои решения', 'Аккаунт', 'Подключение агента', 'Локальные модели', 'Кэш выжимок', 'Сессии', 'Проверка', 'Предложения']);
+  const team = (await (await page.request.get(`${base()}api/v1/team`)).json()) as { enabled: boolean; role: string; name: string };
+  const sections = ['Заметки', 'Мои решения', 'Аккаунт', 'Подключение агента', 'Локальные модели', 'Кэш выжимок', 'Сессии', 'Проверка', 'Предложения'];
+  if (team.enabled && team.role !== 'none') sections.splice(1, 0, team.name);
+  await expect.poll(() => sectionNames(page)).toEqual(sections);
   const nav = page.getByRole('navigation', { name: 'Разделы' });
   await expect(page.getByRole('link', { name: 'Администрирование' })).toHaveCount(0);
   await expect(page.getByRole('link', { name: 'Индекс' })).toHaveCount(0);

@@ -141,3 +141,60 @@ max_tokens_query = 256
 # граф квантует активации динамически (DynamicQuantizeLinear): баллы пары зависели бы от
 # соседей по батчу — пары идут по одной, параллельно в ml.rerank_sessions сессиях
 dynamic_quant = true
+
+
+# OCR по умолчанию: PP-OCRv6 small det + Metrika tiny Cyrillic + ориентация; в комплекте сервера.
+[[model]]
+id = "ppocr-ru"
+role = "ocr"
+device = "cpu"
+license = "Apache-2.0"
+bundle = false
+in_server = true
+license_files = ["NOTICE"]
+files = [
+    { url = "https://huggingface.co/PaddlePaddle/PP-OCRv6_small_det_onnx/resolve/28fe5895c24fd108c19eb3e8479f4ab385fbfc62/inference.onnx", path = "det.onnx", size = 9880512, sha256 = "d73e0058b7a8086bbd57f3d10b8bcd4ff95363f67e06e2762b5e814fe9c9410e" },
+    { url = "https://huggingface.co/metrika-labs/PP-OCRv6_tiny_rec_cyrillic_onnx/resolve/97605e1c5693397348c36071659e3ff30adb276f/inference.onnx", path = "rec.onnx", size = 2499854, sha256 = "d804d23767efd82e188f591d77589d213d102a759785436c89ae6afb88721d05" },
+    { url = "https://huggingface.co/metrika-labs/PP-OCRv6_tiny_rec_cyrillic_onnx/resolve/97605e1c5693397348c36071659e3ff30adb276f/inference.yml", path = "rec.yml", size = 7873, sha256 = "1e5deddba8b51fb69bdd17b1edc01f3d87838affbcf5a02ddf94978eb0c40464" },
+    { url = "https://huggingface.co/PaddlePaddle/PP-LCNet_x1_0_doc_ori_onnx/resolve/7330ab7039123e46af2dc03154b9969aa412c61d/inference.onnx", path = "ori.onnx", size = 6788069, sha256 = "af9a0a4f317ff0709ce752067807f819cb15d883f8ecad89f28df1c6ee2d9c92" },
+    { url = "https://huggingface.co/metrika-labs/PP-OCRv6_tiny_rec_cyrillic_onnx/resolve/97605e1c5693397348c36071659e3ff30adb276f/NOTICE", path = "NOTICE", size = 115, sha256 = "5a4a4b6c9e20d1a1be7e3a8ae6d0de82e7bbdd983d3c49404fc70c7b0e2e97e5" },
+]
+[model.spec]
+det_thresh = 0.2
+det_box_thresh = 0.45
+det_unclip = 1.4
+det_max_side = 1152
+rec_height = 48
+rec_min_width = 640
+rec_pad = 1.5
+
+[[model]]
+id = "ppocr-ru-medium"
+role = "ocr"
+device = "cpu"
+license = "Apache-2.0"
+bundle = true
+extends = "ppocr-ru"
+license_files = ["NOTICE"]
+files = [
+    { url = "https://huggingface.co/metrika-labs/PP-OCRv6_medium_rec_cyrillic_onnx/resolve/4f35024ef590b24c12101abfa5184c7fbb5f7299/inference.onnx", path = "rec.onnx", size = 62764959, sha256 = "997e543cc73c2f99935fce99a79a74a5165602c816e15cf2b3e923e5a3420ac0" },
+    { url = "https://huggingface.co/metrika-labs/PP-OCRv6_medium_rec_cyrillic_onnx/resolve/4f35024ef590b24c12101abfa5184c7fbb5f7299/inference.yml", path = "rec.yml", size = 7875, sha256 = "e12f6431b18adab6688549491b4adb99692c8a06b3943955fbed3d4564620628" },
+    { url = "https://huggingface.co/metrika-labs/PP-OCRv6_medium_rec_cyrillic_onnx/resolve/4f35024ef590b24c12101abfa5184c7fbb5f7299/NOTICE", path = "NOTICE", size = 115, sha256 = "5a4a4b6c9e20d1a1be7e3a8ae6d0de82e7bbdd983d3c49404fc70c7b0e2e97e5" },
+]
+[model.spec]
+rec_pad = 1.5
+
+[[model]]
+id = "ppocr-ru-paddle"
+role = "ocr"
+device = "cpu"
+license = "Apache-2.0"
+bundle = true
+extends = "ppocr-ru"
+files = [
+    { url = "https://huggingface.co/PaddlePaddle/cyrillic_PP-OCRv5_mobile_rec_onnx/resolve/2cef88145434beb8afa9dd82d77d799eb1ad7b29/inference.onnx", path = "rec.onnx", size = 8048799, sha256 = "5371ee1ddaa7983cc62d0818d99e982b6804638c85e4f960d59a574094e172e5" },
+    { url = "https://huggingface.co/PaddlePaddle/cyrillic_PP-OCRv5_mobile_rec_onnx/resolve/2cef88145434beb8afa9dd82d77d799eb1ad7b29/inference.yml", path = "rec.yml", size = 6991, sha256 = "5c76cc91fa98410178a09f498db10050d0ec1634a660053d3005ab7be581f501" },
+]
+[model.spec]
+rec_min_width = 320
+rec_pad = 1.0

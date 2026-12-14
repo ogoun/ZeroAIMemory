@@ -102,10 +102,23 @@ pub(crate) fn user_dbs(data: &Path) -> Result<Vec<PathBuf>> {
     Ok(dbs)
 }
 
-/// База пользователя прогона (единственный пользователь — администратор).
+/// База человека прогона (единственный пользователь — администратор; служебная Team не считается).
 pub(crate) fn user_db(data: &Path) -> Result<PathBuf> {
-    let dbs = user_dbs(data)?;
+    let mut dbs = user_dbs(data)?;
     let dir = data.join("users");
+    if dbs.len() > 1 {
+        let system = rusqlite::Connection::open_with_flags(
+            data.join("system.db"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        let mut st = system.prepare("SELECT id FROM users WHERE kind = 'team'")?;
+        let teams: Vec<String> = st.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
+        dbs.retain(|p| {
+            p.file_stem()
+                .and_then(|s| s.to_str())
+                .is_some_and(|id| !teams.iter().any(|team| team == id))
+        });
+    }
     match dbs.as_slice() {
         [one] => Ok(one.clone()),
         _ => bail!(
@@ -593,6 +606,36 @@ pub fn gate_md(g: &GateResult) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn user_db_ignores_service_team_database() {
+        let root = std::env::var_os("CARGO_TARGET_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("target"))
+            .join("test-tmp")
+            .join(format!("team-user-db-{}", std::process::id()));
+        let data = root.join("data");
+        let users = data.join("users");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&users).unwrap();
+        let system = rusqlite::Connection::open(data.join("system.db")).unwrap();
+        system
+            .execute(
+                "CREATE TABLE users (id TEXT PRIMARY KEY, kind TEXT NOT NULL)",
+                [],
+            )
+            .unwrap();
+        system
+            .execute(
+                "INSERT INTO users VALUES ('person', 'person'), ('team', 'team')",
+                [],
+            )
+            .unwrap();
+        fs::write(users.join("person.db"), []).unwrap();
+        fs::write(users.join("team.db"), []).unwrap();
+        assert_eq!(user_db(&data).unwrap(), users.join("person.db"));
+        let _ = fs::remove_dir_all(root);
+    }
 
     /// Значения метрики по 200 запросам: эталон — 0,5, у кандидата к первым прибавлены `deltas`.
     fn cols(deltas: &[f64]) -> (Vec<f64>, Vec<f64>) {

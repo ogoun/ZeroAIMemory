@@ -1,0 +1,191 @@
+# Eval Team §13.2: ответ в проекте, общей памяти команды или личной Knowledge.
+# Цели group=team переносятся через настоящие предложения и подтверждение человека.
+
+[[query]]
+id = "dev-project-01"
+text = "что ограничивает max_per_node в выдаче поиска"
+lang = "ru"
+expect = ["ru/zam/hybrid-search-rrf"]
+kind = "identifier"
+group = "project"
+split = "dev"
+
+[[query]]
+id = "dev-project-02"
+text = "zam-server reindex --full на остановленном сервере"
+lang = "ru"
+expect = ["ru/zam/reindex-from-embeddings"]
+kind = "identifier"
+group = "project"
+split = "dev"
+
+[[query]]
+id = "dev-project-03"
+text = "ZAM_ADMIN_PASSWORD вместо password_hash"
+lang = "ru"
+expect = ["ru/zam/config-layers-env"]
+kind = "identifier"
+group = "project"
+split = "dev"
+
+[[query]]
+id = "dev-project-04"
+text = "PR_SET_PDEATHSIG из долгоживущего потока"
+lang = "ru"
+expect = ["ru/zam/qdrant-managed-process"]
+kind = "identifier"
+group = "project"
+split = "dev"
+
+[[query]]
+id = "dev-team-01"
+text = "ERROR_SHARING_VIOLATION при копировании бинарника"
+lang = "ru"
+expect = ["ru/windows/file-locked-running-exe"]
+kind = "identifier"
+group = "team"
+split = "dev"
+
+[[query]]
+id = "dev-team-02"
+text = "synchronous=NORMAL is enough for the WAL-mode index database"
+lang = "en"
+expect = ["insight:c03-b"]
+kind = "exact"
+group = "team"
+split = "dev"
+
+[[query]]
+id = "dev-team-03"
+text = "Журналы шлюза ротируются каждый час, правила лежат в репозитории сервиса"
+lang = "ru"
+expect = ["insight:c07-b"]
+kind = "exact"
+group = "team"
+split = "dev"
+
+[[query]]
+id = "dev-team-04"
+text = "proxy_read_timeout upstream timed out (110: Connection timed out)"
+lang = "ru"
+expect = ["ru/infra/proxy-timeouts-long-requests"]
+kind = "identifier"
+group = "team"
+split = "dev"
+
+[[query]]
+id = "dev-personal-01"
+text = "ES256 JWKS kid alg: none"
+lang = "ru"
+expect = ["ru/api/jwt-validation"]
+kind = "identifier"
+group = "personal"
+split = "dev"
+
+[[query]]
+id = "dev-personal-02"
+text = "catalog:v7:tree:{locale} catalog-cache flush maxmemory"
+lang = "ru"
+expect = ["ru/api/redis-cache-ttl"]
+kind = "identifier"
+group = "personal"
+split = "dev"
+
+[[query]]
+id = "dev-personal-03"
+text = "import.meta.env.VITE_API_URL env.d.ts"
+lang = "ru"
+expect = ["ru/web/vite-env-variables"]
+kind = "identifier"
+group = "personal"
+split = "dev"
+
+[[query]]
+id = "dev-personal-04"
+text = "tracing timestamp level target request_id RUST_LOG"
+lang = "ru"
+expect = ["ru/api/structured-logging"]
+kind = "identifier"
+group = "personal"
+split = "dev"
+
+[[query]]
+id = "holdout-project-01"
+text = "degraded_reason qdrant_down в ответе поиска"
+lang = "ru"
+expect = ["ru/zam/degraded-search-mode"]
+kind = "identifier"
+group = "project"
+split = "holdout"
+
+[[query]]
+id = "holdout-project-02"
+text = "--accept-nc-license flag for models fetch"
+lang = "en"
+expect = ["en/zam/reranker-license"]
+kind = "identifier"
+group = "project"
+split = "holdout"
+
+[[query]]
+id = "holdout-project-03"
+text = "контекстный префикс участвует в эмбеддинге и FTS"
+lang = "ru"
+expect = ["ru/zam/markdown-chunking"]
+kind = "exact"
+group = "project"
+split = "holdout"
+
+[[query]]
+id = "holdout-team-01"
+text = "Резервная копия проверяется ежедневным восстановлением"
+lang = "ru"
+expect = ["insight:c13-b"]
+kind = "exact"
+group = "team"
+split = "holdout"
+
+[[query]]
+id = "holdout-team-02"
+text = "client_max_body_size 10m client_body_temp_path"
+lang = "ru"
+expect = ["ru/infra/upload-size-limits"]
+kind = "identifier"
+group = "team"
+split = "holdout"
+
+[[query]]
+id = "holdout-team-03"
+text = "/livez /readyz startupProbe preStop"
+lang = "ru"
+expect = ["ru/infra/readiness-liveness-probes"]
+kind = "identifier"
+group = "team"
+split = "holdout"
+
+[[query]]
+id = "holdout-personal-01"
+text = "Retry-After RateLimit-Limit RateLimit-Remaining RateLimit-Reset"
+lang = "ru"
+expect = ["ru/api/rate-limiting-token-bucket"]
+kind = "identifier"
+group = "personal"
+split = "holdout"
+
+[[query]]
+id = "holdout-personal-02"
+text = "limit cursor items next_cursor count(*)"
+lang = "ru"
+expect = ["ru/api/keyset-pagination"]
+kind = "identifier"
+group = "personal"
+split = "holdout"
+
+[[query]]
+id = "holdout-personal-03"
+text = "index.html skipWaiting Доступна новая версия"
+lang = "ru"
+expect = ["ru/web/service-worker-cache"]
+kind = "identifier"
+group = "personal"
+split = "holdout"

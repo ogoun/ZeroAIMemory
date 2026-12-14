@@ -38,15 +38,17 @@ use crate::cmd::hook::snapshot::codex::user_text;
 
 /// Ключ главной ветки сессии.
 pub const MAIN_BRANCH: &str = "main";
-/// Начало и конец вставки агента в тексте пользователя.
+/// Начало и конец вставки системного напоминания.
 const REMINDER_OPEN: &str = "<system-reminder>";
 const REMINDER_CLOSE: &str = "</system-reminder>";
+/// Начало и конец вывода внешнего хука.
+const HOOK_OPEN: &str = "<hook_result";
+const HOOK_CLOSE: &str = "</hook_result>";
 
 /// Элемент истории запроса.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum Item {
-    /// Запрос пользователя — текст как пришёл (со вставками `<system-reminder>`; у Codex — без
-    /// вставок Codex).
+    /// Запрос пользователя — текст как пришёл (со вставками агента; у Codex — без вставок Codex).
     User(String),
     /// Результат вызова инструмента по id вызова.
     ToolResult {
@@ -58,6 +60,25 @@ pub enum Item {
     Assistant,
     /// Прочее: системные и служебные сообщения, вставки агента, элементы сжатия.
     Other,
+}
+
+impl std::fmt::Debug for Item {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Item::User(text) => f
+                .debug_struct("User")
+                .field("text_bytes", &text.len())
+                .finish(),
+            Item::ToolResult { id, text, is_error } => f
+                .debug_struct("ToolResult")
+                .field("id", id)
+                .field("text_bytes", &text.len())
+                .field("is_error", is_error)
+                .finish(),
+            Item::Assistant => f.write_str("Assistant"),
+            Item::Other => f.write_str("Other"),
+        }
+    }
 }
 
 /// Сохранённое состояние ветки: число элементов истории и хеш их префикса.
@@ -81,17 +102,30 @@ pub struct Delta {
     pub next: BranchState,
 }
 
-/// Текст без блоков `<system-reminder>…</system-reminder>` и пробелов по краям. Открывающий тег
-/// без закрывающего остаётся как есть: это текст пользователя, а не вставка.
+/// Текст без блоков `<system-reminder>…</system-reminder>` и `<hook_result…>…</hook_result>` и
+/// пробелов по краям. Открывающий тег без закрывающего остаётся как есть: это текст пользователя.
 pub fn strip_reminders(s: &str) -> String {
     let mut out = String::new();
     let mut rest = s;
-    while let Some(i) = rest.find(REMINDER_OPEN) {
-        let Some(j) = rest[i..].find(REMINDER_CLOSE) else {
+    loop {
+        let system = rest
+            .find(REMINDER_OPEN)
+            .map(|i| (i, i + REMINDER_OPEN.len(), REMINDER_CLOSE));
+        let hook = rest
+            .find(HOOK_OPEN)
+            .and_then(|i| rest[i..].find('>').map(|end| (i, i + end + 1, HOOK_CLOSE)));
+        let Some((start, content, close)) = [system, hook]
+            .into_iter()
+            .flatten()
+            .min_by_key(|(start, _, _)| *start)
+        else {
             break;
         };
-        out.push_str(&rest[..i]);
-        rest = &rest[i + j + REMINDER_CLOSE.len()..];
+        let Some(end) = rest[content..].find(close) else {
+            break;
+        };
+        out.push_str(&rest[..start]);
+        rest = &rest[content + end + close.len()..];
     }
     out.push_str(rest);
     out.trim().to_string()
@@ -386,8 +420,9 @@ pub fn delta(prev: Option<&BranchState>, items: &[(Item, Vec<u8>)]) -> Delta {
 /// - ветка субагента — `<sub_id>:<hex8>`, `hex8` — первые 8 hex-символов blake3 канонического
 ///   первого элемента истории: у Kimi Code `sub_id` — роль, а не id агента, и без добавки два
 ///   параллельных субагента слились бы в одну ветку со сбросом истории на каждом чередовании
-///   (i:01M98S1Z6REG3B1Z7P7HMCDVC2). У Claude Code `sub_id` уникален и так — правило одно для
-///   всех агентов.
+///   (i:01M98S1Z6REG3B1Z7P7HMCDVC2). У Claude Code `sub_id` уникален; текущий Codex даёт его
+///   `thread-id` в `sub_id`. Для старого Codex без `thread-id` хеш первого сообщения остаётся
+///   запасным правилом и не различает две одинаковые задачи — такой протокол не даёт другого ключа.
 ///
 /// Первый элемент — первый [`Item::User`] (задание субагента), без него — первый элемент
 /// **[решение исполнителя M9.1]**: в Chat Completions первым идёт системное сообщение, общее у
@@ -652,7 +687,7 @@ mod tests {
         assert_eq!(item, Item::Other);
     }
 
-    /// Вставки: блоки `<system-reminder>` убираются, незакрытый тег остаётся текстом.
+    /// Вставки: блоки напоминаний и вывода хуков убираются, незакрытый тег остаётся текстом.
     #[test]
     fn reminders_stripped() {
         let s = "<system-reminder>a</system-reminder>\n вопрос \n<system-reminder>b\n\
@@ -666,5 +701,31 @@ mod tests {
             strip_reminders("<system-reminder>x</system-reminder>  "),
             ""
         );
+        assert_eq!(
+            strip_reminders(
+                "запрос\n<hook_result hook_event=\"UserPromptSubmit\">секрет хука</hook_result>\nдальше"
+            ),
+            "запрос\n\nдальше"
+        );
+    }
+
+    /// Отладочная печать истории не раскрывает запросы и результаты инструментов.
+    #[test]
+    fn debug_hides_history_text() {
+        let delta = Delta {
+            new: vec![
+                Item::User("запрос-секрет".into()),
+                Item::ToolResult {
+                    id: "call-1".into(),
+                    text: "результат-секрет".into(),
+                    is_error: false,
+                },
+            ],
+            ..Delta::default()
+        };
+        let text = format!("{delta:?}");
+        assert!(!text.contains("запрос-секрет"), "{text}");
+        assert!(!text.contains("результат-секрет"), "{text}");
+        assert!(text.contains("text_bytes"), "{text}");
     }
 }

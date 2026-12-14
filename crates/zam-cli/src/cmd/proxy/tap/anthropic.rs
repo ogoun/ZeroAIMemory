@@ -247,6 +247,25 @@ mod tests {
         assert_eq!(r.calls[0].args, "{\"path\":\"a.rs\"}");
     }
 
+    /// Событие `error` посреди потока сохраняет уже разобранные текст и расход, даёт причину
+    /// `error`, но не считается завершением ответа: итог `partial`.
+    #[test]
+    fn anthropic_error_event_partial() {
+        let body = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":12}}}\n\n",
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"Начало\"}}\n\n",
+            "event: error\n",
+            "data: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"busy\"}}\n\n"
+        );
+        let r = feed(Agent::Claude, SSE, body.as_bytes(), 9, true);
+        assert!(r.partial);
+        assert_eq!(r.stop.as_deref(), Some("error"));
+        assert_eq!(r.text.as_deref(), Some("Начало"));
+        assert_eq!(r.usage.input_fresh, 12);
+    }
+
     /// §7.4, поправка 2026-12-08 (i:01M9B3B7BMEQHB2TWPZSPPYNYS): текст копится только до головы
     /// шага `ANSWER_MAX + MASK_MARGIN` на сумму двух блоков `text` (каждый меньше предела), обрезка
     /// — посреди двухбайтового символа по его границе, дальше дельты текста пропускаются; итог —

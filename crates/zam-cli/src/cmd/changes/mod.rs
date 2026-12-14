@@ -288,7 +288,7 @@ pub fn remembered_file(root: &Path) -> Option<Result<String, String>> {
 
 /// Значение `[changes] file` как записано (без пробелов по краям); см. [`remembered_file`].
 fn remembered_raw(root: &Path) -> Option<String> {
-    let path = root.join(PROJECT_CONFIG);
+    let path = in_root(root, PROJECT_CONFIG)?;
     let meta = std::fs::metadata(&path).ok()?;
     if !meta.is_file() || meta.len() > PROJECT_CONFIG_MAX {
         return None;
@@ -321,13 +321,16 @@ pub fn changelog_path(root: &Path) -> Option<PathBuf> {
 
 /// Путь журнала изменений `raw` из настроек от корня `root` (`/`) — внутри проекта, иначе `None`
 /// (M8.10 §17.6в п. 3; раунд правок 1, проверки 2–3). Сначала по тексту, без обращения к
-/// файловой системе: относительный — только имена ([`is_inside`]); абсолютный — только на диске и
-/// по частям под корнем ([`under`]: корень как есть или канонический). Так сетевой путь
+/// файловой системе: относительный — только имена ([`is_inside`]); абсолютный — по частям под
+/// заданным корнем ([`under`]), затем по диску. Так сетевой путь
 /// (`\\host\share\x`, `//host/share/x`, `\\?\UNC\…`), путь устройства (`\\.\…`), `\x` и `C:x`
 /// отвергаются до `canonicalize` (проверка 3, G1: иначе SMB-сессия с NTLM-ответом пользователя
 /// прямо из хука старта сессии). Затем по диску — [`in_root`].
 fn inside_root(root: &Path, raw: &str) -> Option<String> {
     let raw = raw.trim();
+    if has_device_name(raw) {
+        return None;
+    }
     let p = Path::new(raw);
     let prefixed = matches!(p.components().next(), Some(std::path::Component::Prefix(_)));
     let rel = if prefixed || p.has_root() || raw.starts_with(['/', '\\']) {
@@ -335,12 +338,29 @@ fn inside_root(root: &Path, raw: &str) -> Option<String> {
             // Windows: `\x` и `/x` — от корня текущего диска, `C:x` — от его текущего каталога
             return None;
         }
-        let rest = under(p, root).or_else(|| under(p, &std::fs::canonicalize(root).ok()?))?;
+        let rest = under(p, root)?;
         rest.to_string_lossy().replace('\\', "/")
     } else {
         raw.replace('\\', "/").trim_start_matches("./").to_string()
     };
     (is_inside(&rel) && in_root(root, &rel).is_some()).then_some(rel)
+}
+
+/// Зарезервированное имя устройства Windows в любой части пути. Проверяется на всех ОС: проект и
+/// его настройки могут быть перенесены на Windows, а `canonicalize` такого имени обращается к
+/// устройству ещё до проверки результата.
+fn has_device_name(raw: &str) -> bool {
+    raw.split(['/', '\\']).any(|part| {
+        let part = part.trim_end_matches([' ', '.']);
+        let stem = part.split(['.', ':']).next().unwrap_or_default();
+        matches!(
+            stem.to_ascii_uppercase().as_str(),
+            "CON" | "PRN" | "AUX" | "NUL"
+        ) || (stem.len() == 4
+            && (stem.as_bytes()[..3].eq_ignore_ascii_case(b"COM")
+                || stem.as_bytes()[..3].eq_ignore_ascii_case(b"LPT"))
+            && matches!(stem.as_bytes()[3], b'1'..=b'9'))
+    })
 }
 
 /// Остаток пути `p` под `base` — по частям, без обращения к файловой системе (проверка 3, G1):
@@ -379,6 +399,13 @@ thread_local! {
     static DISK_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// Канонический корень с учётом обращения к диску для теста сетевых путей.
+fn canonical_root(root: &Path) -> Option<PathBuf> {
+    #[cfg(test)]
+    DISK_CHECKS.set(DISK_CHECKS.get() + 1);
+    std::fs::canonicalize(root).ok()
+}
+
 /// Где на диске журнал изменений `rel` проекта `root` (`rel` — только имена, [`is_inside`]) —
 /// одна точка проверки для сверки меток и записи журнала (проверка 3, G1–G3):
 /// - ссылки и точки соединения по пути проходятся вручную ([`walk_in_root`]): цель вне корня
@@ -386,19 +413,20 @@ thread_local! {
 /// - затем `init::resolve_in_root`: висячая ссылка — отказ (запись заменила бы ссылку или ушла
 ///   бы в её цель), итог сверяется с каноническим корнем.
 ///
-/// `Some` — путь записи: у ссылки внутри проекта — её цель, ссылка остаётся ссылкой.
+/// `Some` — путь записи: у ссылки внутри проекта — её цель, ссылка остаётся ссылкой. Если сам
+/// корень не канонизируется, разрешён только обычный путь без ссылок, уже пройденный вручную.
 fn in_root(root: &Path, rel: &str) -> Option<PathBuf> {
-    #[cfg(test)]
-    DISK_CHECKS.set(DISK_CHECKS.get() + 1);
-    let croot = std::fs::canonicalize(root).ok()?;
+    let croot = canonical_root(root);
+    let roots = croot
+        .as_ref()
+        .map_or_else(|| vec![root], |c| vec![root, c.as_path()]);
     let mut hops = 0;
-    walk_in_root(
-        &[root, croot.as_path()],
-        root.to_path_buf(),
-        Path::new(rel),
-        &mut hops,
-    )?;
-    super::init::resolve_in_root(root, &root.join(rel)).ok()
+    let walked = walk_in_root(&roots, root.to_path_buf(), Path::new(rel), &mut hops)?;
+    if croot.is_some() {
+        super::init::resolve_in_root(root, &root.join(rel)).ok()
+    } else {
+        (walked == root.join(rel)).then_some(walked)
+    }
 }
 
 /// Путь `rest` от `cur` по частям, как его проходит система, но цель каждой ссылки читается
@@ -1141,6 +1169,48 @@ mod tests {
         // путь внутри корня — проверка по диску есть
         assert_eq!(inside_root(&root, "docs/x.md"), Some("docs/x.md".into()));
         assert_eq!(DISK_CHECKS.get(), before + 1);
+    }
+
+    #[test]
+    fn device_names_refused_before_disk() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test-tmp")
+            .join("zam-cli-changes-devices");
+        let before = DISK_CHECKS.get();
+        for bad in [
+            "CON",
+            "con.md",
+            "docs/NUL.",
+            "docs/AUX ",
+            "PRN.txt",
+            "COM1",
+            "com9.md",
+            "LPT1",
+            "lpt9...",
+            "docs/CON/CHANGELOG.md",
+        ] {
+            assert_eq!(inside_root(&root, bad), None, "{bad}");
+            assert_eq!(DISK_CHECKS.get(), before, "{bad}");
+        }
+        for good in ["console.md", "COM0.md", "COM10.md", "docs/null.md"] {
+            assert!(inside_root(&root, good).is_some(), "{good}");
+        }
+    }
+
+    #[test]
+    fn ordinary_path_works_when_root_cannot_be_canonicalized() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test-tmp")
+            .join("zam-cli-changes-no-root/missing");
+        let _ = std::fs::remove_dir_all(root.parent().unwrap());
+        assert_eq!(
+            inside_root(&root, "CHANGELOG.md"),
+            Some("CHANGELOG.md".into())
+        );
+        assert_eq!(
+            in_root(&root, "docs/new.md"),
+            Some(root.join("docs/new.md"))
+        );
     }
 
     /// Проверка 3: [`under`] — по частям, без файловой системы; на Windows диск и имена — без

@@ -52,6 +52,7 @@ pub struct ServerConfig {
     pub ml: MlSection,
     pub index: IndexSection,
     pub search: SearchSection,
+    pub team: TeamSection,
     pub insights: InsightsSection,
     pub read: ReadSection,
     pub cache: CacheSection,
@@ -59,6 +60,7 @@ pub struct ServerConfig {
     pub limits: LimitsSection,
     pub vault: VaultSection,
     pub docs: DocsSection,
+    pub ocr: OcrSection,
     pub reports: ReportsSection,
     pub code: CodeSection,
     pub ideas: IdeasSection,
@@ -564,6 +566,40 @@ impl IndexSection {
 /// Умолчание `search.terms_first` (M7.7 §13.7): выбрано правилом eval задачи 7 M7.7.
 pub const TERMS_FIRST_DEFAULT: bool = true;
 
+/// Секция `[team]`: доля общей памяти в выдаче и потолок переносимых вложений.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TeamSection {
+    pub share: f64,
+    pub share_max_bytes: u64,
+}
+
+impl Default for TeamSection {
+    fn default() -> Self {
+        Self {
+            share: 0.15,
+            share_max_bytes: 1_073_741_824,
+        }
+    }
+}
+
+impl TeamSection {
+    fn validate(&self) -> Result<(), ConfigError> {
+        let bad = |key: &str, message: &str| ConfigError::Invalid {
+            key: format!("team.{key}"),
+            source_name: "итог".into(),
+            message: message.into(),
+        };
+        if !(self.share.is_finite() && (0.0..=0.5).contains(&self.share)) {
+            return Err(bad("share", "должно быть в 0..=0.5"));
+        }
+        if self.share_max_bytes > 68_719_476_736 {
+            return Err(bad("share_max_bytes", "должно быть в 0..=68719476736"));
+        }
+        Ok(())
+    }
+}
+
 /// Секция `[search]` (§9.2): слияние каналов weighted RRF и поправки.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -659,6 +695,8 @@ pub struct SearchSection {
     /// `budget_tokens`). `false` — общий порядок, как в 0.0.19. Умолчание — по правилу eval
     /// задачи 7 M7.7 (журнал этапа).
     pub terms_first: bool,
+    /// Вес знаний команды при слиянии уровней выдачи (0..=2).
+    pub w_team: f64,
     /// Срок векторного канала поиска, мс (аудит A21): эмбеддинг запроса и запрос к Qdrant не
     /// дольше; не уложился — ответ только из FTS с `degraded_reason: vector_timeout` (WARN в
     /// журнал). 0 — без срока (ждать сколько угодно, до 30 с запроса к Qdrant); иначе
@@ -719,6 +757,9 @@ impl SearchSection {
         }
         if !(self.w_attach.is_finite() && (0.0..=10.0).contains(&self.w_attach)) {
             return Err(bad("w_attach", "должно быть в 0..=10"));
+        }
+        if !(self.w_team.is_finite() && (0.0..=2.0).contains(&self.w_team)) {
+            return Err(bad("w_team", "должно быть в 0..=2"));
         }
         if !(1..=200_000).contains(&self.budget_tokens) {
             return Err(bad("budget_tokens", "от 1 до 200000"));
@@ -1061,6 +1102,112 @@ impl RecallSection {
 /// (M8.9 T11). Его копию держит клиент `zam` — ожидание ответа `zam docs import`
 /// (`cmd::docs::SERVER_PARSE_MS`, тест равенства — в клиенте; M8.9, волна правок стыков, W4).
 pub const DOCS_TIMEOUT_MS_DEFAULT: u64 = 600_000;
+
+/// Секция `[ocr]`: отдельный пул распознавания сканов PP-OCR.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OcrSection {
+    pub enabled: bool,
+    pub model: String,
+    pub workers: usize,
+    pub threads: usize,
+    pub memory_mb: u64,
+    pub worker_jobs: u32,
+    pub budget_ms: u64,
+    pub page_timeout_ms: u64,
+    pub user_jobs: usize,
+    pub result_ttl_hours: u64,
+    pub render_dpi: u32,
+    pub render_max_px: u32,
+    pub image_max_mpx: u32,
+    pub min_confidence: f64,
+    pub page_chars: usize,
+    pub publish_pages: usize,
+}
+
+impl Default for OcrSection {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            model: "ppocr-ru".into(),
+            workers: 1,
+            threads: 4,
+            memory_mb: 2048,
+            worker_jobs: 200,
+            budget_ms: 20_000,
+            page_timeout_ms: 120_000,
+            user_jobs: 20,
+            result_ttl_hours: 24,
+            render_dpi: 300,
+            render_max_px: 4096,
+            image_max_mpx: 100,
+            min_confidence: 0.5,
+            page_chars: 20_000,
+            publish_pages: 20,
+        }
+    }
+}
+
+impl OcrSection {
+    fn validate(&self) -> Result<(), ConfigError> {
+        let bad = |key: &str, message: &str| ConfigError::Invalid {
+            key: format!("ocr.{key}"),
+            source_name: "итог".into(),
+            message: message.into(),
+        };
+        if self.model.trim().is_empty()
+            || !self
+                .model
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return Err(bad("model", "идентификатор из букв, цифр, - и _"));
+        }
+        if self.workers > 4 {
+            return Err(bad("workers", "от 0 до 4"));
+        }
+        if !(1..=32).contains(&self.threads) {
+            return Err(bad("threads", "от 1 до 32"));
+        }
+        if !(512..=65_536).contains(&self.memory_mb) {
+            return Err(bad("memory_mb", "от 512 до 65536"));
+        }
+        if !(1..=100_000).contains(&self.worker_jobs) {
+            return Err(bad("worker_jobs", "от 1 до 100000"));
+        }
+        if !(5_000..=600_000).contains(&self.budget_ms) {
+            return Err(bad("budget_ms", "от 5000 до 600000"));
+        }
+        if !(10_000..=600_000).contains(&self.page_timeout_ms) {
+            return Err(bad("page_timeout_ms", "от 10000 до 600000"));
+        }
+        if !(1..=1000).contains(&self.user_jobs) {
+            return Err(bad("user_jobs", "от 1 до 1000"));
+        }
+        if !(1..=720).contains(&self.result_ttl_hours) {
+            return Err(bad("result_ttl_hours", "от 1 до 720"));
+        }
+        if !(100..=600).contains(&self.render_dpi) {
+            return Err(bad("render_dpi", "от 100 до 600"));
+        }
+        if !(1024..=8192).contains(&self.render_max_px) {
+            return Err(bad("render_max_px", "от 1024 до 8192"));
+        }
+        if self.image_max_mpx == 0 {
+            return Err(bad("image_max_mpx", "должно быть больше 0"));
+        }
+        if !(self.min_confidence.is_finite() && (0.0..=1.0).contains(&self.min_confidence)) {
+            return Err(bad("min_confidence", "должно быть в 0..=1"));
+        }
+        if self.page_chars == 0 {
+            return Err(bad("page_chars", "должно быть больше 0"));
+        }
+        if !(1..=1000).contains(&self.publish_pages) {
+            return Err(bad("publish_pages", "от 1 до 1000"));
+        }
+        Ok(())
+    }
+}
 
 /// Секция `[docs]` (M5 §1–2): лимиты разбора документов и рабочие процессы разбора
 /// (`zam-server doc-worker`: все виды документов, задача 5 M5).
@@ -1519,12 +1666,12 @@ impl BackupSection {
         self.dir.clone().unwrap_or_else(|| data_dir.join("backups"))
     }
 
-    /// `at` как (часы, минуты); проверено [`BackupSection::validate`].
+    /// `at` как (часы, минуты); проверено `BackupSection::validate`.
     pub fn at_hm(&self) -> (i8, i8) {
         parse_hm(&self.at).unwrap_or((3, 30))
     }
 
-    /// Пояс `at`; проверен [`BackupSection::validate`] (иначе — UTC).
+    /// Пояс `at`; проверен `BackupSection::validate` (иначе — UTC).
     pub fn time_zone(&self) -> jiff::tz::TimeZone {
         crate::schedule::parse_tz(&self.tz).unwrap_or(jiff::tz::TimeZone::UTC)
     }
@@ -1798,6 +1945,8 @@ impl WorksSection {
 
 /// Числовые ключи `[works]` и их диапазоны (включительно) — одна таблица для проверки файла
 /// конфигурации и настроек сервера из WebUI (M7.6, решение 171): границы не дублируются.
+pub const TEAM_RANGES: &[(&str, u64, u64)] = &[("share_max_bytes", 0, 68_719_476_736)];
+
 pub const WORKS_RANGES: &[(&str, u64, u64)] = &[
     ("window_min", 10, 720),
     ("check_max_min", 1, 240),
@@ -2087,8 +2236,10 @@ impl Default for ServerConfig {
                 brief_min_rel: 0.0,
                 fts_stop_words: true,
                 terms_first: TERMS_FIRST_DEFAULT,
+                w_team: 1.0,
                 vector_timeout_ms: 15_000,
             },
+            team: TeamSection::default(),
             insights: InsightsSection {
                 dedup_threshold: 0.90,
                 decision_conflict_threshold: 0.80,
@@ -2139,6 +2290,7 @@ impl Default for ServerConfig {
             },
             vault: VaultSection::default(),
             docs: DocsSection::default(),
+            ocr: OcrSection::default(),
             reports: ReportsSection::default(),
             code: CodeSection::default(),
             ideas: IdeasSection::default(),
@@ -2336,11 +2488,13 @@ pub fn load(
     cfg.ml.validate()?;
     cfg.index.validate()?;
     cfg.search.validate()?;
+    cfg.team.validate()?;
     cfg.insights.validate()?;
     cfg.read.validate()?;
     cfg.cache.validate()?;
     cfg.recall.validate()?;
     cfg.docs.validate()?;
+    cfg.ocr.validate()?;
     cfg.reports.validate()?;
     cfg.limits.validate()?;
     cfg.code.validate()?;
@@ -2501,6 +2655,9 @@ mod tests {
             (1.20, 1.10, 1.00)
         );
         assert_eq!(c.search.graph_weight, 0.5);
+        assert_eq!(c.search.w_team, 1.0);
+        assert_eq!(c.team.share, 0.15);
+        assert_eq!(c.team.share_max_bytes, 1_073_741_824);
         // канал папок выключен по сетке задачи 18 M3, карточек папок — не больше двух
         assert_eq!((c.search.w_folder, c.search.max_folders), (0.0, 2));
         assert_eq!(c.insights.dedup_threshold, 0.90);
@@ -2510,6 +2667,60 @@ mod tests {
         assert_eq!(c.insights.similar_threshold, 0.70);
         assert!(c.search.contradicts_order);
         assert_eq!(c.search.kind_boost_mode, KindBoostMode::Always);
+    }
+
+    #[test]
+    fn team_keys() {
+        let c = load(
+            None,
+            &[
+                env("ZAM_TEAM__SHARE", "0.25"),
+                env("ZAM_TEAM__SHARE_MAX_BYTES", "1024"),
+                env("ZAM_SEARCH__W_TEAM", "1.5"),
+            ],
+            &Default::default(),
+        )
+        .unwrap();
+        assert_eq!(c.team.share, 0.25);
+        assert_eq!(c.team.share_max_bytes, 1024);
+        assert_eq!(c.search.w_team, 1.5);
+        for pair in [
+            env("ZAM_TEAM__SHARE", "0.6"),
+            env("ZAM_TEAM__SHARE_MAX_BYTES", "68719476737"),
+            env("ZAM_SEARCH__W_TEAM", "2.1"),
+        ] {
+            assert!(load(None, &[pair], &Default::default()).is_err());
+        }
+    }
+
+    #[test]
+    fn ocr_keys_and_ranges() {
+        let c = load(
+            None,
+            &[
+                env("ZAM_OCR__ENABLED", "false"),
+                env("ZAM_OCR__MODEL", "ppocr-ru-medium"),
+                env("ZAM_OCR__WORKERS", "2"),
+                env("ZAM_OCR__THREADS", "8"),
+                env("ZAM_OCR__RENDER_DPI", "150"),
+                env("ZAM_OCR__MIN_CONFIDENCE", "0.6"),
+            ],
+            &Default::default(),
+        )
+        .unwrap();
+        assert!(!c.ocr.enabled);
+        assert_eq!(c.ocr.model, "ppocr-ru-medium");
+        assert_eq!((c.ocr.workers, c.ocr.threads), (2, 8));
+        assert_eq!(c.ocr.render_dpi, 150);
+        assert_eq!(c.ocr.min_confidence, 0.6);
+        for pair in [
+            env("ZAM_OCR__WORKERS", "5"),
+            env("ZAM_OCR__THREADS", "0"),
+            env("ZAM_OCR__MEMORY_MB", "511"),
+            env("ZAM_OCR__MIN_CONFIDENCE", "1.1"),
+        ] {
+            assert!(load(None, &[pair], &Default::default()).is_err());
+        }
     }
 
     /// M6 §10: `search.kind_boost_mode` из `ZAM_*`, неизвестное значение — ошибка.

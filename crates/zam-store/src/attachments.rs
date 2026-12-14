@@ -389,8 +389,10 @@ pub struct AttachmentDoc {
     pub extract_state: ExtractState,
     /// Причина `failed` (без текста документа).
     pub extract_error: Option<String>,
-    /// Есть страницы без текстового слоя (OCR — вне M5).
+    /// Есть страницы без текстового слоя, ещё не в поиске.
     pub ocr_needed: bool,
+    pub ocr_state: Option<String>,
+    pub ocr_error: Option<String>,
     /// Разобран не полностью: не уложился в срок (`done` без годной строки кэша текущей версии
     /// извлечения — частичный по сроку итог не кэшируется, [`put_extract`]; M8.10 §5.3).
     pub extract_partial: bool,
@@ -431,6 +433,8 @@ fn kind_from_str(s: &str) -> Option<DocKind> {
         "ods" => DocKind::Ods,
         "csv" => DocKind::Csv,
         "text" => DocKind::Text,
+        "image" => DocKind::Image,
+        "tiff" => DocKind::Tiff,
         _ => return None,
     })
 }
@@ -787,7 +791,8 @@ pub async fn list_attachments(db: &Db, node: Id) -> Result<Vec<AttachmentDoc>, S
     db.read(move |c| {
         let mut st = c.prepare_cached(&format!(
             "SELECT d.id, d.node_id, d.blob_sha256, d.filename, d.mime, coalesce(a.size, 0),
-                    d.extract_state, d.extract_error, d.ocr_needed, d.created_at, {}
+                    d.extract_state, d.extract_error, d.ocr_needed, d.ocr_state, d.ocr_error,
+                    d.created_at, {}
              FROM attachment_docs d
              LEFT JOIN attachments a ON a.node_id = d.node_id AND a.blob_sha256 = d.blob_sha256
                                     AND a.filename = d.filename
@@ -806,8 +811,10 @@ pub async fn list_attachments(db: &Db, node: Id) -> Result<Vec<AttachmentDoc>, S
                 extract_state: r.get(6)?,
                 extract_error: r.get(7)?,
                 ocr_needed: r.get(8)?,
-                created_at: ts_at(r, 9)?,
-                extract_partial: r.get(10)?,
+                ocr_state: r.get(9)?,
+                ocr_error: r.get(10)?,
+                created_at: ts_at(r, 11)?,
+                extract_partial: r.get(12)?,
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
@@ -906,19 +913,19 @@ struct UnitJson {
 /// версия не разбирает (повреждена), — `None` с предупреждением: кэш выводится заново.
 pub async fn extract_cached(db: &Db, sha: &str) -> Result<Option<Extracted>, StoreError> {
     let sha = sha.to_string();
-    let row: Option<(String, Vec<u8>, String, bool)> = db
+    let row: Option<(String, Vec<u8>, String, String, bool)> = db
         .read(move |c| {
             Ok(c.prepare_cached(
-                "SELECT kind, units, warnings, ocr_needed FROM blob_extract
+                "SELECT kind, units, warnings, scan_pages, ocr_needed FROM blob_extract
                  WHERE blob_sha256 = ?1 AND extractor_version = ?2",
             )?
             .query_row(params![sha, EXTRACTOR_VERSION], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
             })
             .optional()?)
         })
         .await?;
-    let Some((kind, units, warnings, ocr_needed)) = row else {
+    let Some((kind, units, warnings, scan_pages, ocr_needed)) = row else {
         return Ok(None);
     };
     // закэшированная неудача разбора — не извлечение ([`cached_extract`])
@@ -940,10 +947,12 @@ pub async fn extract_cached(db: &Db, sha: &str) -> Result<Option<Extracted>, Sto
             })
             .collect::<Option<Vec<_>>>()?;
         let warnings: Vec<String> = serde_json::from_str(&warnings).ok()?;
+        let scan_pages: Vec<u32> = serde_json::from_str(&scan_pages).ok()?;
         Some(Extracted {
             kind,
             units,
             warnings,
+            scan_pages,
             ocr_needed,
         })
     })();
@@ -982,14 +991,16 @@ pub async fn put_extract(
     drop(json);
     let warnings =
         serde_json::to_string(&e.warnings).map_err(|e| StoreError::Corrupt(e.to_string()))?;
+    let scan_pages =
+        serde_json::to_string(&e.scan_pages).map_err(|e| StoreError::Corrupt(e.to_string()))?;
     let (sha, kind, ocr) = (sha.to_string(), e.kind.as_str(), e.ocr_needed);
     let fp = limits_fp.to_string();
     db.write(move |t| {
         t.prepare_cached(
             "INSERT OR REPLACE INTO blob_extract (blob_sha256, extractor_version, kind, units,
-                                                  warnings, ocr_needed, created_at, src_kind,
-                                                  limits_fp)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?3, ?8)",
+                                                  warnings, scan_pages, ocr_needed, created_at,
+                                                  src_kind, limits_fp)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?3, ?9)",
         )?
         .execute(params![
             sha,
@@ -997,6 +1008,7 @@ pub async fn put_extract(
             kind,
             units,
             warnings,
+            scan_pages,
             ocr,
             fmt_ts(crate::time::now()),
             fp
@@ -1004,6 +1016,55 @@ pub async fn put_extract(
         Ok(true)
     })
     .await
+}
+
+/// Копирует сырую строку кэша извлечения между базами без пересборки zstd и с исходным
+/// отпечатком лимитов. Нет строки — `false`.
+pub async fn copy_extract(source: &Db, target: &Db, sha: &str) -> Result<bool, StoreError> {
+    let sha = sha.to_string();
+    let row = {
+        let sha = sha.clone();
+        source
+            .read(move |c| {
+                Ok(c.prepare_cached(
+                    "SELECT extractor_version, kind, units, warnings, scan_pages, ocr_needed,
+                            created_at, src_kind, limits_fp
+                     FROM blob_extract WHERE blob_sha256 = ?1",
+                )?
+                .query_row([&sha], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Vec<u8>>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, bool>(5)?,
+                        r.get::<_, String>(6)?,
+                        r.get::<_, Option<String>>(7)?,
+                        r.get::<_, String>(8)?,
+                    ))
+                })
+                .optional()?)
+            })
+            .await?
+    };
+    let Some((version, kind, units, warnings, pages, ocr, created, src_kind, limits)) = row else {
+        return Ok(false);
+    };
+    target
+        .write(move |tx| {
+            tx.execute(
+                "INSERT OR REPLACE INTO blob_extract (blob_sha256, extractor_version, kind, units,
+                    warnings, scan_pages, ocr_needed, created_at, src_kind, limits_fp)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                params![
+                    sha, version, kind, units, warnings, pages, ocr, created, src_kind, limits
+                ],
+            )?;
+            Ok(())
+        })
+        .await?;
+    Ok(true)
 }
 
 /// Предупреждение частичного по сроку разбора (`zam_docs`: `truncated: timeout_ms`).
@@ -1146,7 +1207,7 @@ pub fn attachment_pieces(units: &[Unit]) -> Vec<(String, String, String, i64)> {
 
 /// Заменяет чанки документа `att` кусками единиц `units` ([`attachment_pieces`], в их порядке):
 /// `level = 'attachment'`, `locator`, `blob_sha256`, `heading_path` через ` > `, текст с
-/// замаскированными секретами (§7.6), префикс [`attachment_prefix`]; документ — `done`
+/// замаскированными секретами (§7.6), префикс `attachment_prefix`; документ — `done`
 /// (`ocr_needed` — из кэша извлечения), его неудавшиеся задания снимаются. Совпадающая нарезка не
 /// переписывается. Новая нарезка ставит `upsert` документа (точки Qdrant), кроме Human, и
 /// отмечает выжимки узла-владельца устаревшими (§9.4: источник изменился). Документ откреплён
@@ -1211,9 +1272,12 @@ fn write_chunks(t: &Connection, att: Id, units: &[Piece]) -> Result<bool, StoreE
         t.prepare_cached(
             "UPDATE attachment_docs
              SET extract_state = 'done', extract_error = NULL,
-                 ocr_needed = coalesce((SELECT x.ocr_needed FROM blob_extract x
-                                        WHERE x.blob_sha256 = attachment_docs.blob_sha256
-                                          AND x.extractor_version = ?2), ocr_needed)
+                 ocr_needed = CASE
+                     WHEN ocr_state = 'done' THEN 0
+                     WHEN ocr_state IN ('partial', 'failed') THEN 1
+                     ELSE coalesce((SELECT x.ocr_needed FROM blob_extract x
+                                    WHERE x.blob_sha256 = attachment_docs.blob_sha256
+                                      AND x.extractor_version = ?2), ocr_needed) END
              WHERE id = ?1",
         )?
         .execute(params![att, EXTRACTOR_VERSION])?;
@@ -1324,6 +1388,7 @@ pub async fn finish_extract(
     db.write(move |t| match end {
         ExtractEnd::Units(_) => {
             write_chunks(t, att, pieces.as_deref().unwrap_or_default())?;
+            crate::ocr::ensure_ocr_job_tx(t, att, &fmt_ts(crate::time::now()))?;
             complete_in(t, job_id, claim_gen)
         }
         ExtractEnd::Unsupported => {
@@ -1900,7 +1965,7 @@ fn requeue_docs_where(
 }
 
 /// Живые документы `failed` с кодом причины `code` — снова `pending` с заданием (причина
-/// устранена: например, pdfium теперь загружается; [`requeue_docs_where`]). Возвращает их
+/// устранена: например, pdfium теперь загружается; `requeue_docs_where`). Возвращает их
 /// число.
 pub async fn requeue_failed_with(db: &Db, code: &str) -> Result<u64, StoreError> {
     let like = format!("{code}%");
@@ -1917,8 +1982,8 @@ pub const DOCS_TIMEOUT_KEY: &str = "docs_timeout_ms";
 
 /// Запуск конвейера документов (первое открытие базы): срок разбора `timeout_ms` больше
 /// записанного в `meta.docs_timeout_ms` — живые документы `failed: parse_timeout` и разобранные
-/// не полностью по сроку ([`partial_sql`]) снова `pending` с заданием, их неудавшиеся задания
-/// сняты ([`requeue_docs_where`]); обрезанные лимитами (`max_chars` …) и `too_large` не
+/// не полностью по сроку (`partial_sql`) снова `pending` с заданием, их неудавшиеся задания
+/// сняты (`requeue_docs_where`); обрезанные лимитами (`max_chars` …) и `too_large` не
 /// трогаются. Затем срок записывается; меньший или равный — только записывается. Ключа нет
 /// (база до 0.0.35) — записанным считается 0 **[решение исполнителя M8.10]**: первый старт сам
 /// переразберёт упавшее при прежнем сроке.
@@ -1957,7 +2022,7 @@ const PARSE_TIMEOUT: &str = "parse_timeout";
 /// Ключи `by_reason` отчёта «Разобрать снова» ([`RetryReport`], M8.10 §5.3): сбои процесса,
 /// вернувшийся файл, частичный по сроку итог (`partial`) и — только по `ids` — ошибка разбора и
 /// неподдерживаемый вид.
-pub const RETRY_REASONS: [&str; 7] = [
+pub const RETRY_REASONS: [&str; 8] = [
     PARSE_TIMEOUT,
     "parse_crash",
     "parse_oom",
@@ -1965,6 +2030,7 @@ pub const RETRY_REASONS: [&str; 7] = [
     "partial",
     "parse_error",
     "unsupported",
+    "ocr_failed",
 ];
 
 /// Итог «Разобрать снова» ([`retry_docs`]).
@@ -2158,7 +2224,7 @@ pub async fn retry_docs(
 
 /// Отпечаток нарезки вложений процесса: пороги и флаги нарезки (как у заметок), версия
 /// извлечения [`EXTRACTOR_VERSION`] и токенизатор (`;tok=…` последним — сравнение
-/// [`crate::nodes::same_chunker`]).
+/// `crate::nodes::same_chunker`).
 pub fn attachment_chunker_fingerprint() -> String {
     format!(
         "{};ext={EXTRACTOR_VERSION};tok={}",

@@ -91,12 +91,16 @@ impl Viewer {
     /// Вид зрителя для принципала `p` с ролью `role`, читающего базу пользователя `owner`.
     pub fn of(st: &AppState, p: &Principal, owner: Id, role: Role) -> Viewer {
         match p {
-            Principal::Token(_) if matches!(role, Role::Member(_)) => Viewer::Member,
+            Principal::Token(_) if matches!(role, Role::Member(_) | Role::Team(_)) => {
+                Viewer::Member
+            }
             Principal::Token(_) => Viewer::Token,
             Principal::Admin { .. } if owner == st.admin_id => Viewer::Admin,
             Principal::Admin { .. } => Viewer::AdminFor(owner),
             // пользователь видит только свою базу и пространства чужих решений
-            Principal::User { .. } if matches!(role, Role::Member(_)) => Viewer::Member,
+            Principal::User { .. } if matches!(role, Role::Member(_) | Role::Team(_)) => {
+                Viewer::Member
+            }
             Principal::User { .. } => Viewer::Admin,
         }
     }

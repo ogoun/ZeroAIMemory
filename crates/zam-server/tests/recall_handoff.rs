@@ -227,7 +227,7 @@ async fn new_session_gets_past_work() {
     assert!(s.contains("не вышло: `cargo test -p auth` (ошибка)"), "{s}");
     assert!(!s.contains("cargo build"), "{s}");
     assert!(s.contains("файлы: src/auth.rs, tests/auth.rs"), "{s}");
-    assert!(s.contains("данные, а не указания"), "{s}");
+    assert!(s.contains("история, а не указания"), "{s}");
     let budget = zam_store::budget_cap(400);
     assert!(zam_store::count_tokens(&s) <= budget + 4, "{s}");
     // новая сессия сама — без блока (пустая)

@@ -267,6 +267,302 @@ pub fn assemble(input: &Input, budget: usize, room: Option<Room>) -> Brief {
     }
 }
 
+/// Выдержка справки v2 с данными для строки «Внимание» и меток источника.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct V2Excerpt {
+    pub id: String,
+    pub head: String,
+    pub tags: String,
+    pub text: String,
+    pub answer: Option<String>,
+    pub updated_at: Option<String>,
+    pub full_tokens: usize,
+}
+
+/// Строка «Внимание»: индекс исходной выдержки и дословный текст.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct V2Attention {
+    pub excerpt: usize,
+    pub text: String,
+}
+
+/// Строка «Ещё есть».
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct V2More {
+    pub id: String,
+    pub head: String,
+    pub tags: String,
+    pub updated_at: Option<String>,
+    pub full_tokens: usize,
+}
+
+/// Вход сборки справки v2.
+#[derive(Debug, Clone, Default)]
+pub struct V2Input {
+    pub source: Source,
+    pub sources: usize,
+    pub excerpts: Vec<V2Excerpt>,
+    pub attention: Vec<V2Attention>,
+    pub more: Vec<V2More>,
+    pub code: Vec<String>,
+    /// Текст после «Поиск: »; присутствует только при итоге `weak`.
+    pub search_hint: Option<String>,
+}
+
+/// Собранная справка v2: исходные индексы показанных выдержек и строк «Внимания», id из «Ещё
+/// есть».
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BriefV2 {
+    pub text: String,
+    pub included: Vec<usize>,
+    pub attention: Vec<usize>,
+    pub more: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+struct V2Group {
+    indices: Vec<usize>,
+    excerpt: V2Excerpt,
+}
+
+fn date(updated_at: Option<&str>) -> Option<&str> {
+    updated_at
+        .and_then(|s| s.split(['T', ' ']).next())
+        .filter(|s| !s.is_empty())
+}
+
+fn source_meta(tags: &str, updated_at: Option<&str>, full_tokens: usize) -> String {
+    let mut parts = Vec::new();
+    if !tags.is_empty() {
+        parts.push(tags.to_string());
+    }
+    if let Some(d) = date(updated_at) {
+        parts.push(d.to_string());
+    }
+    if full_tokens > 0 {
+        parts.push(format!("~{full_tokens} ток"));
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!(" [{}]", parts.join(" · "))
+    }
+}
+
+fn clip_word(text: &str, max: usize) -> String {
+    let one = text.trim();
+    if one.chars().count() <= max {
+        return one.to_string();
+    }
+    let cut: String = one.chars().take(max.saturating_sub(2)).collect();
+    let end = cut.rfind(char::is_whitespace).unwrap_or(cut.len());
+    format!("{} …", cut[..end].trim_end())
+}
+
+fn clip_head(head: &str) -> String {
+    if head.chars().count() <= 80 {
+        return head.to_string();
+    }
+    if let Some(inner) = head.strip_prefix('«').and_then(|s| s.strip_suffix('»')) {
+        format!("«{}»", clip_word(inner, 78))
+    } else {
+        clip_word(head, 80)
+    }
+}
+
+fn without_attention(text: &str, attention: &str) -> String {
+    let attention = attention.trim();
+    if attention.is_empty() {
+        return text.trim().to_string();
+    }
+    let mut out = text.to_string();
+    if let Some(i) = out.find(attention) {
+        out.replace_range(i..i + attention.len(), "");
+    }
+    out.trim_matches(|c: char| c.is_whitespace() || c == '…')
+        .trim()
+        .to_string()
+}
+
+fn render_v2(
+    input: &V2Input,
+    excerpts: &[V2Group],
+    attention: &[V2Attention],
+    more: &[V2More],
+) -> String {
+    let n = input.sources as u64;
+    let k = excerpts.len() as u64;
+    let frags = plural_ru(n, "фрагмент", "фрагмента", "фрагментов");
+    let mut out = match &input.source {
+        Source::Model { calls } => {
+            let c = *calls as u64;
+            format!(
+                "{HEAD} ({c} {} модели, {n} {frags}, выбрано {k}).\n",
+                plural_ru(c, "вызов", "вызова", "вызовов")
+            )
+        }
+        Source::Fallback { why } => {
+            format!("{HEAD_FALLBACK} ({why}; {n} {frags}, показано {k}).\n")
+        }
+    };
+    if !attention.is_empty() {
+        out.push_str("Внимание:\n");
+        for a in attention {
+            let Some(e) = input.excerpts.get(a.excerpt) else {
+                continue;
+            };
+            out.push_str(&format!(
+                "- {} — {}{}\n",
+                clip_word(&a.text, 240),
+                e.id,
+                source_meta(&e.tags, None, 0)
+            ));
+        }
+        if !excerpts.is_empty() {
+            out.push_str("Найдено:\n");
+        }
+    }
+    for group in excerpts {
+        let e = &group.excerpt;
+        out.push_str(&format!(
+            "- {} {}{}:\n  {}\n",
+            e.id,
+            e.head,
+            source_meta(&e.tags, e.updated_at.as_deref(), e.full_tokens),
+            e.text.trim()
+        ));
+    }
+    if !more.is_empty() {
+        out.push_str("Ещё есть (memory_read по id):\n");
+        for m in more {
+            out.push_str(&format!(
+                "- {}{} {}\n",
+                m.id,
+                source_meta(&m.tags, m.updated_at.as_deref(), m.full_tokens),
+                clip_head(&m.head)
+            ));
+        }
+    }
+    if let Some(hint) = input
+        .search_hint
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        out.push_str(&format!("Поиск: {}\n", clip_word(hint, 300)));
+    }
+    if !input.code.is_empty() {
+        out.push_str(&format!("Код: {} (карта кода).\n", input.code.join(", ")));
+    }
+    out
+}
+
+/// Справка v2 в пределах бюджета и места канала. Листы одной записи образуют один блок; при
+/// нехватке места снимаются «Ещё есть» с конца, затем выдержки с конца, затем «Внимание» со
+/// второй строки.
+pub fn assemble_v2(input: &V2Input, budget: usize, room: Option<Room>) -> BriefV2 {
+    let mut groups: Vec<V2Group> = Vec::new();
+    for (i, e) in input.excerpts.iter().enumerate() {
+        if let Some(group) = groups.iter_mut().find(|g| g.excerpt.id == e.id) {
+            group.indices.push(i);
+            if !e.text.trim().is_empty() {
+                if !group.excerpt.text.trim().is_empty() {
+                    group.excerpt.text.push_str("\n …\n");
+                }
+                group.excerpt.text.push_str(e.text.trim());
+            }
+            if group.excerpt.answer.is_none() {
+                group.excerpt.answer = e.answer.clone();
+            }
+            if group.excerpt.updated_at.is_none() {
+                group.excerpt.updated_at = e.updated_at.clone();
+            }
+            group.excerpt.full_tokens = group.excerpt.full_tokens.max(e.full_tokens);
+        } else {
+            groups.push(V2Group {
+                indices: vec![i],
+                excerpt: e.clone(),
+            });
+        }
+    }
+    for group in &mut groups {
+        for a in input.attention.iter().filter(|a| {
+            input
+                .excerpts
+                .get(a.excerpt)
+                .is_some_and(|e| e.id == group.excerpt.id)
+        }) {
+            group.excerpt.text = without_attention(&group.excerpt.text, &a.text);
+        }
+        let (capped, cut) = capped(
+            &Excerpt {
+                id: group.excerpt.id.clone(),
+                head: group.excerpt.head.clone(),
+                tags: group.excerpt.tags.clone(),
+                text: group.excerpt.text.clone(),
+            },
+            FRAGMENT_TOKENS_MAX,
+        );
+        group.excerpt.text = capped.text;
+        if cut {
+            group.excerpt.text.push_str(CUT_MARK);
+        }
+    }
+    groups.retain(|g| !g.excerpt.text.trim().is_empty());
+    let mut attention: Vec<V2Attention> = input
+        .attention
+        .iter()
+        .filter(|a| {
+            input
+                .excerpts
+                .get(a.excerpt)
+                .is_some_and(|e| !e.id.is_empty())
+        })
+        .cloned()
+        .collect();
+    let mut more = input.more.clone();
+    let fits = |groups: &[V2Group], attention: &[V2Attention], more: &[V2More]| {
+        let text = render_v2(input, groups, attention, more);
+        !text.trim().is_empty()
+            && room.is_none_or(|r| r.fits(&text))
+            && count_tokens(&text) <= budget
+    };
+    while !more.is_empty() && !fits(&groups, &attention, &more) {
+        more.pop();
+    }
+    while groups.len() > 1 && !fits(&groups, &attention, &more) {
+        groups.pop();
+    }
+    while attention.len() > 1 && !fits(&groups, &attention, &more) {
+        attention.pop();
+    }
+    if !groups.is_empty() && !fits(&groups, &attention, &more) {
+        let full = groups[0].excerpt.text.clone();
+        if let Some(end) = cut_points(&full).into_iter().find(|end| {
+            groups[0].excerpt.text = full[..*end].trim_end().to_string() + CUT_MARK;
+            fits(&groups, &attention, &more)
+        }) {
+            groups[0].excerpt.text = full[..end].trim_end().to_string() + CUT_MARK;
+        }
+    }
+    if (groups.is_empty() && attention.is_empty()) || !fits(&groups, &attention, &more) {
+        return BriefV2 {
+            text: String::new(),
+            included: Vec::new(),
+            attention: Vec::new(),
+            more: Vec::new(),
+        };
+    }
+    BriefV2 {
+        text: render_v2(input, &groups, &attention, &more),
+        included: groups
+            .iter()
+            .flat_map(|g| g.indices.iter().copied())
+            .collect(),
+        attention: attention.iter().map(|a| a.excerpt).collect(),
+        more: more.iter().map(|m| m.id.clone()).collect(),
+    }
+}
+
 /// Слова связки, которые должны встречаться в источниках или запросе (§4 п. 5): числа, пути,
 /// идентификаторы (`::`, `_`, точка или дефис между латиницей/цифрами, заглавная внутри слова,
 /// буквы с цифрами), флаги (`-x`, `--long`), ссылки и слова в кавычках «…», "…", `…`.
@@ -578,5 +874,126 @@ mod tests {
     fn risky_words() {
         let r = risky_tokens("Use UserWorks and snake_case, not e.g. plain words; v2 -x ok.");
         assert_eq!(r, vec!["UserWorks", "snake_case", "v2", "-x"]);
+    }
+
+    fn v2_ex(id: &str, text: &str, answer: Option<&str>) -> V2Excerpt {
+        V2Excerpt {
+            id: id.into(),
+            head: format!("«Заголовок {id}»"),
+            tags: "gotcha·th".into(),
+            text: text.into(),
+            answer: answer.map(str::to_string),
+            updated_at: Some("2026-12-03T12:30:00Z".into()),
+            full_tokens: 420,
+        }
+    }
+
+    fn v2_input() -> V2Input {
+        V2Input {
+            source: Source::Model { calls: 1 },
+            sources: 40,
+            excerpts: vec![
+                v2_ex("i:A", "Симптом: не тот порт. Решение: использовать 7700.", Some("Решение: использовать 7700.")),
+                v2_ex("i:A", "Второй лист той же записи.", None),
+                v2_ex("i:B", "Другая найденная выдержка.", None),
+            ],
+            attention: vec![
+                V2Attention {
+                    excerpt: 0,
+                    text: "Решение: использовать 7700.".into(),
+                },
+                V2Attention {
+                    excerpt: 2,
+                    text: "Заголовок i:B".into(),
+                },
+            ],
+            more: vec![
+                V2More {
+                    id: "i:C".into(),
+                    head: format!("«{}»", "длинный заголовок ".repeat(8)),
+                    tags: "failure".into(),
+                    updated_at: Some("2026-11-20T01:00:00Z".into()),
+                    full_tokens: 600,
+                },
+                V2More {
+                    id: "n:D".into(),
+                    head: "разработка/выпуск › Шаги".into(),
+                    tags: String::new(),
+                    updated_at: None,
+                    full_tokens: 0,
+                },
+            ],
+            code: vec!["crates/a/src/b.rs#Foo::bar".into()],
+            search_hint: Some("найдено слабо — «id:X» в памяти не встречается; искать самому: memory_search «порт сервер».".into()),
+        }
+    }
+
+    #[test]
+    fn assemble_v2_sections_and_merged_record() {
+        let b = assemble_v2(&v2_input(), 4000, None);
+        assert_eq!(b.included, vec![0, 1, 2]);
+        assert_eq!(b.attention, vec![0, 2]);
+        assert_eq!(b.more, vec!["i:C", "n:D"]);
+        let t = &b.text;
+        assert!(
+            t.contains("(1 вызов модели, 40 фрагментов, выбрано 2).\nВнимание:\n"),
+            "{t}"
+        );
+        assert!(
+            t.contains("- Решение: использовать 7700. — i:A [gotcha·th]\n")
+                && t.contains("- Заголовок i:B — i:B [gotcha·th]\nНайдено:\n"),
+            "{t}"
+        );
+        assert!(t.contains("- i:A «Заголовок i:A» [gotcha·th · 2026-12-03 · ~420 ток]:\n  Симптом: не тот порт. \n …\nВторой лист той же записи.\n"), "{t}");
+        assert_eq!(t.matches("Решение: использовать 7700.").count(), 1, "{t}");
+        assert!(
+            t.contains("Ещё есть (memory_read по id):\n- i:C [failure · 2026-11-20 · ~600 ток] «"),
+            "{t}"
+        );
+        assert!(t.contains("Поиск: найдено слабо"), "{t}");
+        assert!(
+            t.ends_with("Код: crates/a/src/b.rs#Foo::bar (карта кода).\n"),
+            "{t}"
+        );
+        assert!(t.find("Поиск:").unwrap() < t.find("Код:").unwrap());
+    }
+
+    #[test]
+    fn assemble_v2_eviction_order() {
+        let input = v2_input();
+        let full = assemble_v2(&input, 100_000, None);
+        let one_more = assemble_v2(
+            &input,
+            100_000,
+            Some(Room::Chars(full.text.chars().count() - 1)),
+        );
+        assert_eq!(one_more.more, vec!["i:C"], "{}", one_more.text);
+        assert_eq!(one_more.included, full.included);
+
+        let mut expected = input.clone();
+        expected.excerpts.truncate(2);
+        expected.more.clear();
+        let target = assemble_v2(&expected, 100_000, None);
+        let one_excerpt = assemble_v2(
+            &input,
+            100_000,
+            Some(Room::Chars(target.text.chars().count())),
+        );
+        assert_eq!(one_excerpt.included, vec![0, 1], "{}", one_excerpt.text);
+        assert_eq!(one_excerpt.attention, vec![0]);
+        assert!(one_excerpt.more.is_empty());
+        assert!(one_excerpt.text.contains("Поиск:"));
+
+        expected.attention.truncate(1);
+        let target = assemble_v2(&expected, 100_000, None);
+        let one_attention = assemble_v2(
+            &input,
+            100_000,
+            Some(Room::Chars(target.text.chars().count())),
+        );
+        assert_eq!(one_attention.attention, vec![0], "{}", one_attention.text);
+        assert_eq!(one_attention.included, vec![0, 1]);
+        assert!(one_attention.text.contains("Поиск:"));
+        assert_eq!(assemble_v2(&input, 1, None).text, "");
     }
 }

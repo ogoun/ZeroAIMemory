@@ -64,7 +64,7 @@ impl From<TaskError> for ApiError {
 /// администратору — любые (M6.5 §9).
 pub fn idea_spaces(role: Role, space: Id) -> IdeaSpaces {
     match role {
-        Role::Member(_) => IdeaSpaces::Only(vec![space]),
+        Role::Member(_) | Role::Team(_) => IdeaSpaces::Only(vec![space]),
         Role::Personal | Role::Owner | Role::Admin => IdeaSpaces::All,
     }
 }

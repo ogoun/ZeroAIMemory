@@ -109,7 +109,7 @@ impl ToolName {
                  note|insight, path?, kind?} — сразу превратить в заметку или insight."
             }
             ToolName::Tree => {
-                "Дерево узлов пространства с L0: space — knowledge, rules или GUID решения (по \
+                "Дерево узлов пространства с L0: space — knowledge, rules, team или GUID решения (по \
                  умолчанию решение из X-Zam-Solution, иначе knowledge), path — поддерево, можно \
                  с префиксом пространства (rules:/a), depth 1–5."
             }
@@ -272,7 +272,7 @@ impl ToolName {
             ToolName::Write => (
                 json!({
                     "path": {"type": "string", "description":
-                        "[<пространство>:/]<путь>: rules, knowledge, human, solution или GUID решения"},
+                        "[<пространство>:/]<путь>: rules, knowledge, human, team, solution или GUID решения"},
                     "content": {"type": "string"},
                     "ops": {"type": "array", "items": {
                         "type": "object",
@@ -320,7 +320,9 @@ impl ToolName {
                     "triggers": {"type": "array", "items": trigger_schema()},
                     "links": {"type": "array", "items": {"type": "object"}},
                     "refs": {"type": "object", "description": "ссылки на файлы {files: [{path, hash?, commit?}]}, path от корня решения"},
-                    "scope": {"type": "string", "enum": ["solution", "global"]},
+                    "scope": {"type": "string", "enum": ["solution", "global", "team"]},
+                    "share_reason": {"type": "string", "description":
+                        "scope=team: почему знание полезно команде, 20–2000 символов; запись остаётся и в своих Knowledge"},
                     "space": {"type": "string"},
                     "force": {"type": "boolean"},
                     "message": {"type": "string"},
@@ -339,7 +341,7 @@ impl ToolName {
                         "description": "ревизия записи; не нужна у feedback, claim, release, answer, propose, decide, review"},
                     "action": {"type": "string", "enum": ["supersede", "retract", "revisit",
                         "certify", "append", "feedback", "status", "triggers", "claim", "release",
-                        "answer", "propose", "decide", "review"]},
+                        "answer", "propose", "decide", "review", "share"]},
                     "status": {"type": "string", "description": "задача: open, in_progress, blocked, done, dropped"},
                     "next_step": {"type": ["string", "null"]},
                     "blocked_by": {"type": ["string", "null"]},
@@ -582,6 +584,8 @@ fn scope_schema() -> Value {
         "include_knowledge": {"type": "boolean"},
         "include_rules": {"type": "boolean"},
         "all_solutions": {"type": "boolean"},
+        "include_team": {"type": "boolean"},
+        "team_only": {"type": "boolean"},
         "path_prefix": {"type": "string"},
         "area": {"type": "string"},
     }})
@@ -1008,7 +1012,13 @@ fn opt_int(args: &JsonObject, key: &str) -> Result<Option<i64>, Fail> {
 }
 
 /// Логические поля `scope` ([`scope_filters`]).
-const SCOPE_BOOLS: [&str; 3] = ["include_knowledge", "include_rules", "all_solutions"];
+const SCOPE_BOOLS: [&str; 5] = [
+    "include_knowledge",
+    "include_rules",
+    "all_solutions",
+    "include_team",
+    "team_only",
+];
 /// Поля-списки `filters` и пример значения для текста ошибки ([`scope_filters`]).
 const FILTER_LISTS: [(&str, &str); 4] = [
     ("kinds", "insight"),
@@ -1419,7 +1429,7 @@ fn space_prefix<'a>(rest: &Rest, raw: &'a str) -> Result<(Option<String>, &'a st
                     return Ok((Some(word.to_string()), tail.trim_matches('/')));
                 }
                 return Err(Fail::Invalid(format!(
-                    "path: неизвестное пространство «{word}» — rules, knowledge, human, \
+                    "path: неизвестное пространство «{word}» — rules, knowledge, human, team, \
                      solution, GUID решения или id пространства; без префикса — пространство по \
                      умолчанию"
                 )));
@@ -1516,6 +1526,14 @@ async fn write(rest: &Rest, args: &JsonObject) -> Res {
     }
     let f = fmt(args)?;
     let (space, path) = split_path(rest, req_str(args, "path")?)?;
+    if space == "team" {
+        return Err(Fail::Problem {
+            status: StatusCode::FORBIDDEN,
+            detail: "team-write: агент не пишет в знания команды; предложите запись через \
+                     memory_update_entry action=share"
+                .into(),
+        });
+    }
     let content = opt_str(args, "content")?;
     let ops = args.get("ops").filter(|v| !v.is_null());
     let base_rev = opt_int(args, "base_rev")?;
@@ -1819,9 +1837,24 @@ async fn log(rest: &Rest, args: &mut JsonObject) -> Res {
     }
     req_str(args, "title")?;
     let report = kind == "report";
-    let space = opt_str(args, "space")?
-        .map(str::to_string)
-        .unwrap_or_else(|| default_space(rest));
+    let team = opt_str(args, "scope")? == Some("team");
+    if team && !matches!(kind, "insight" | "term") {
+        return Err(Fail::Invalid(
+            "scope=team: kind может быть только insight или term".into(),
+        ));
+    }
+    let share_reason = if team {
+        Some(req_str(args, "share_reason")?.to_string())
+    } else {
+        None
+    };
+    let space = if team {
+        "knowledge".to_string()
+    } else {
+        opt_str(args, "space")?
+            .map(str::to_string)
+            .unwrap_or_else(|| default_space(rest))
+    };
     let keys = [
         "kind",
         "title",
@@ -1841,6 +1874,9 @@ async fn log(rest: &Rest, args: &mut JsonObject) -> Res {
         "supersedes_rev",
     ];
     let mut body = pick(args, &keys);
+    if team {
+        body.insert("scope".into(), json!("global"));
+    }
     // `supersedes_id` — ссылкой (`i:<id>`, `e:<id>`, как в подсказке 428) или голым id: REST
     // принимает только голый (рецензия T13а, Minor 2), как `id` у `memory_update_entry`
     if let Some(Value::String(s)) = body.get_mut("supersedes_id") {
@@ -1879,6 +1915,30 @@ async fn log(rest: &Rest, args: &mut JsonObject) -> Res {
         // отчёт — для человека: агенту только ссылка (тела и `p:` нет, спецификация §7)
         return done(f, &r, |v| {
             format!("Отчёт записан: {}", v["url"].as_str().unwrap_or("?"))
+        });
+    }
+    if team {
+        let entry = r.json();
+        let proposal = call_rest(
+            rest,
+            Method::POST,
+            "/api/v1/proposals",
+            Some(&json!({
+                "type": "team",
+                "source": entry_ref_of(&entry),
+                "reason": share_reason.unwrap_or_default(),
+            })),
+            &[],
+        )
+        .await?;
+        return Ok(match f {
+            Fmt::Json => Done::Json(json!({"entry": entry, "team": proposal.json()})),
+            Fmt::Md => Done::Md(format!(
+                "Записано {}{} · {}",
+                entry_line(&entry),
+                warnings_inline(&entry),
+                share_line(&proposal.json())
+            )),
         });
     }
     done(f, &r, |v| {
@@ -2039,13 +2099,75 @@ fn rev_fail(e: Fail, reference: &str) -> Fail {
     })
 }
 
+fn share_line(v: &Value) -> String {
+    let proposal = v["proposal"].as_str().unwrap_or("o:?");
+    let name = v["confirm_by"]["name"].as_str().unwrap_or("владелец");
+    format!("Предложено команде {proposal} · подтвердит {name} в WebUI («Предложения» → «Команде»)")
+}
+
+async fn share(f: Fmt, rest: &Rest, args: &JsonObject, source: &str) -> Res {
+    let valid_source = source
+        .split_once(':')
+        .is_some_and(|(letter, _)| letter == "n" || zam_store::is_entry_ref_letter(letter));
+    if !valid_source {
+        return Err(Fail::Invalid(
+            "share: id вида i:<id>, t:<id> или n:<id>".into(),
+        ));
+    }
+    let mut body = json!({
+        "type": "team",
+        "source": source.trim(),
+        "reason": req_str(args, "reason")?,
+    });
+    if let Some(rev) = opt_int(args, "rev")? {
+        body["rev"] = json!(rev);
+    }
+    let mut contradicts = Vec::new();
+    let mut supersedes = None;
+    if let Some(links) = args.get("links").filter(|v| !v.is_null()) {
+        let links = links
+            .as_array()
+            .ok_or_else(|| Fail::Invalid("share: links — массив {type, target}".into()))?;
+        for link in links {
+            let link = link
+                .as_object()
+                .ok_or_else(|| Fail::Invalid("share: links[] — объект {type, target}".into()))?;
+            let kind = req_str(link, "type")?;
+            let target = req_str(link, "target")?;
+            match kind {
+                "contradicts" => contradicts.push(json!(target)),
+                "supersedes" if supersedes.is_none() => supersedes = Some(json!(target)),
+                "supersedes" => {
+                    return Err(Fail::Invalid(
+                        "share: supersedes может быть только один".into(),
+                    ));
+                }
+                _ => {
+                    return Err(Fail::Invalid(
+                        "share: links[].type — contradicts или supersedes".into(),
+                    ));
+                }
+            }
+        }
+    }
+    body["contradicts"] = Value::Array(contradicts);
+    if let Some(target) = supersedes {
+        body["supersedes"] = target;
+    }
+    let r = call_rest(rest, Method::POST, "/api/v1/proposals", Some(&body), &[]).await?;
+    done(f, &r, share_line)
+}
+
 async fn update_entry(rest: &Rest, args: &JsonObject) -> Res {
     let f = fmt(args)?;
     let raw_ref = req_str(args, "id")?;
+    let action = req_str(args, "action")?;
+    if action == "share" {
+        return share(f, rest, args, raw_ref).await;
+    }
     let reference = entry_ref_arg(raw_ref);
     let raw_id = entry_id(raw_ref);
     let id = enc(raw_id);
-    let action = req_str(args, "action")?;
     let rev = opt_int(args, "rev")?;
     // без `rev` такая правка заведомо не пройдёт: запрос не уходит (M8.10 §17.1)
     if rev.is_none() && REV_ACTIONS.contains(&action) {
@@ -2267,7 +2389,7 @@ async fn update_entry(rest: &Rest, args: &JsonObject) -> Res {
         _ => {
             return Err(Fail::Invalid(
                 "action: supersede, retract, revisit, certify, append, feedback, status, \
-                 triggers, claim, release, answer, propose, decide или review"
+                 triggers, claim, release, answer, propose, decide, review или share"
                     .into(),
             ));
         }

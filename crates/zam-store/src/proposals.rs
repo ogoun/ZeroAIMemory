@@ -47,6 +47,8 @@ use crate::{Db, StoreError};
 /// Открытых (`proposed`) предложений одного типа в базе пользователя — не больше (§6.7 п. 2:
 /// 409 `/problems/proposals-full`).
 pub const PROPOSALS_OPEN_MAX: u32 = 50;
+/// Открытых рассмотрений TeamReview в базе команды — не больше.
+pub const TEAM_REVIEW_OPEN_MAX: u32 = 200;
 /// Предложений в одной выборке [`list`] — не больше.
 pub const LIST_MAX: usize = 200;
 
@@ -88,12 +90,13 @@ impl ProposalStatus {
     }
 }
 
-/// Автор предложения (`proposals.author_kind`): агент (сессия, токен) или подключённая модель.
+/// Автор предложения (`proposals.author_kind`): агент, подключённая модель или человек.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ProposalAuthor {
     Agent,
     Model,
+    Human,
 }
 
 impl ProposalAuthor {
@@ -101,13 +104,18 @@ impl ProposalAuthor {
         match self {
             ProposalAuthor::Agent => "agent",
             ProposalAuthor::Model => "model",
+            ProposalAuthor::Human => "human",
         }
     }
 
     pub fn parse(s: &str) -> Option<ProposalAuthor> {
-        [ProposalAuthor::Agent, ProposalAuthor::Model]
-            .into_iter()
-            .find(|x| x.as_str() == s)
+        [
+            ProposalAuthor::Agent,
+            ProposalAuthor::Model,
+            ProposalAuthor::Human,
+        ]
+        .into_iter()
+        .find(|x| x.as_str() == s)
     }
 }
 
@@ -309,7 +317,11 @@ pub(crate) fn insert_tx(c: &Connection, p: &NewProposal) -> Result<InsertOutcome
             return Ok(InsertOutcome::Existing(id));
         }
     }
-    if p.status == ProposalStatus::Proposed && open_count(c, p.ptype)? >= PROPOSALS_OPEN_MAX {
+    let open_max = match p.ptype {
+        ProposalType::TeamReview => TEAM_REVIEW_OPEN_MAX,
+        _ => PROPOSALS_OPEN_MAX,
+    };
+    if p.status == ProposalStatus::Proposed && open_count(c, p.ptype)? >= open_max {
         return Ok(InsertOutcome::Full);
     }
     if !matches!(p.status, ProposalStatus::Proposed | ProposalStatus::Skipped) {
@@ -508,6 +520,10 @@ pub struct ProposalCounts {
     pub rules: u32,
     /// Открытых кандидатов уборки (`type = 'tidy'`, `proposed`; M7.5 §8.8).
     pub tidy: u32,
+    /// Открытых предложений в общую память команды (`type = 'team'`, `proposed`).
+    pub team: u32,
+    /// Открытых рассмотрений в базе команды (`type = 'team_review'`, `proposed`).
+    pub review: u32,
 }
 
 /// [`ProposalCounts`] базы.
@@ -516,6 +532,8 @@ pub async fn counts(db: &Db) -> Result<ProposalCounts, StoreError> {
         Ok(ProposalCounts {
             rules: open_count(c, ProposalType::Rule)?,
             tidy: open_count(c, ProposalType::Tidy)?,
+            team: open_count(c, ProposalType::Team)?,
+            review: open_count(c, ProposalType::TeamReview)?,
         })
     })
     .await
@@ -540,6 +558,8 @@ pub async fn counts_in(db: &Db, spaces: Option<Vec<Id>>) -> Result<ProposalCount
         Ok(ProposalCounts {
             rules: n(ProposalType::Rule)?,
             tidy: n(ProposalType::Tidy)?,
+            team: n(ProposalType::Team)?,
+            review: n(ProposalType::TeamReview)?,
         })
     })
     .await
@@ -724,7 +744,7 @@ mod tests {
         }
         assert_eq!(ProposalStatus::parse("open"), None);
         assert_eq!(ProposalAuthor::parse("agent"), Some(ProposalAuthor::Agent));
-        assert_eq!(ProposalAuthor::parse("human"), None);
+        assert_eq!(ProposalAuthor::parse("human"), Some(ProposalAuthor::Human));
     }
 
     /// Ключи отсева различают вид и границы частей.

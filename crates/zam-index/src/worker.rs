@@ -1002,7 +1002,7 @@ impl Worker {
     }
 
     async fn users(&self) -> Vec<Id> {
-        match self.deps.system.list_users().await {
+        match self.deps.system.list_bases().await {
             Ok(v) => v.into_iter().map(|u| u.id).collect(),
             Err(e) => {
                 tracing::warn!(error = %e, "список пользователей недоступен");
@@ -1040,7 +1040,7 @@ impl Worker {
         let Some(mut p) = self.pending.take() else {
             return;
         };
-        let users = match self.deps.system.list_users().await {
+        let users = match self.deps.system.list_bases().await {
             Ok(u) => u,
             Err(e) => {
                 tracing::warn!(error = %e, "пересборка: список пользователей недоступен");

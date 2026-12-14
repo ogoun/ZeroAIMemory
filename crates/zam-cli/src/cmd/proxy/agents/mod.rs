@@ -144,17 +144,37 @@ pub struct Change {
     pub notes: Vec<String>,
 }
 
-/// Адрес посредника: `http://127.0.0.1:<порт>/k/<32 hex>`, дальше конец или `/`.
+/// Адрес посредника на петле: `http://<localhost или loopback IP>:<порт>/k/<32 hex>`, дальше
+/// конец или `/`. Схема и хост — без учёта регистра.
 pub fn is_loop_url(v: &str) -> bool {
-    let Some(rest) = v.trim().strip_prefix("http://127.0.0.1:") else {
+    let Ok(uri) = v.trim().parse::<ureq::http::Uri>() else {
         return false;
     };
-    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
-    let Some(rest) = rest[digits..].strip_prefix("/k/") else {
+    if !uri
+        .scheme_str()
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("http"))
+        || uri.port_u16().is_none()
+    {
+        return false;
+    }
+    let host = uri
+        .host()
+        .unwrap_or("")
+        .trim_start_matches('[')
+        .trim_end_matches(']');
+    let loopback = host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    if !loopback {
+        return false;
+    }
+    let path = uri.path();
+    let Some(rest) = path.strip_prefix("/k/") else {
         return false;
     };
     let hex = rest.bytes().take_while(u8::is_ascii_hexdigit).count();
-    digits > 0 && hex == 32 && (rest.len() == 32 || rest[32..].starts_with('/'))
+    hex == 32 && (rest.len() == 32 || rest[32..].starts_with('/'))
 }
 
 /// Текущее значение адреса как прежнее: адрес посредника — `None` (см. модуль).
@@ -486,11 +506,13 @@ pub fn enable(
             // названных, порт и отпечаток ключа — прежние (следующее включение повторит)
             // **[решение контроллера M9.1]**
             Err(e) if !is_named => {
+                let prefix = format!("{}: ", title(agent));
+                let detail = e.msg.strip_prefix(&prefix).unwrap_or(&e.msg);
                 lines.push(format!(
                     "{WARN}{}: адреса посредника с прежним портом или ключом не обновлены — {}; \
                      исправьте и повторите zam proxy enable",
                     title(agent),
-                    e.msg
+                    detail
                 ));
                 all_current = false;
             }
@@ -598,6 +620,7 @@ fn apply(
     e.auto_disabled = None;
     e.file = path.display().to_string();
     e.saved = ch.saved;
+    let default_model = ch.ours.get("default_model").cloned();
     e.ours = ch.ours;
     e.sha_after = sha256_hex(ch.text.as_bytes());
     e.upstream = ch.upstream;
@@ -617,12 +640,97 @@ fn apply(
             path.display()
         )
     });
+    if agent == Agent::Kimi
+        && let Some(model) = default_model
+    {
+        lines.push(format!(
+            "Kimi Code: новая сессия — kimi -m {model}; уже запущенный процесс не переключается"
+        ));
+        lines.push(format!(
+            "Kimi Code: существующая сессия — kimi --session <id> -m {model}"
+        ));
+    }
     Ok(lines)
+}
+
+/// Итог аварийного возврата из копий при нечитаемом `agents.json`.
+pub(crate) struct BackupFallback {
+    /// Строки отчёта по каждому установленному агенту.
+    pub(crate) lines: Vec<String>,
+    /// Агенты, файл которых восстановлен, а копия удалена.
+    pub(crate) returned: Vec<Agent>,
+    /// Агенты, которых восстановить не удалось.
+    pub(crate) left: Vec<Agent>,
+}
+
+impl BackupFallback {
+    /// Обычный отчёт выключения: хотя бы один невозвращённый агент — ошибка со всеми строками.
+    pub(crate) fn into_result(self) -> Result<Vec<String>, CliError> {
+        if self.left.is_empty() {
+            Ok(self.lines)
+        } else {
+            Err(CliError::config(self.lines.join("\n")))
+        }
+    }
+}
+
+/// Аварийный возврат без записей `agents.json`: восстановить файлы установленных агентов из
+/// `<файл>.zam-proxy.bak`. Повреждённый реестр не перезаписывается: без него нельзя достоверно
+/// отличить включённого агента от оставленной пользователем копии.
+pub(crate) fn disable_from_backups(
+    home: &Path,
+    agents: &[Agent],
+    read_error: &str,
+) -> BackupFallback {
+    let env = net::process_env();
+    let mut out = BackupFallback {
+        lines: vec![format!(
+            "{WARN}agents.json не читается ({read_error}) — возвращаю файлы настроек из копий"
+        )],
+        returned: Vec::new(),
+        left: Vec::new(),
+    };
+    for agent in unique(agents) {
+        if !installed(agent, home, &env) {
+            continue;
+        }
+        let settings = settings_path(agent, home, &env);
+        let backup = files::backup_path(&settings);
+        let restored = match files::read_bytes(&backup) {
+            Ok(Some(bytes)) => files::write_settings(&settings, &bytes)
+                .map_err(|e| e.to_string())
+                .and_then(|()| std::fs::remove_file(&backup).map_err(|e| e.to_string())),
+            Ok(None) => Err(format!("копии {} нет", backup.display())),
+            Err(e) => Err(e),
+        };
+        match restored {
+            Ok(()) => {
+                out.lines.push(format!(
+                    "{}: {} — прежний файл из копии {}, запросы к API модели напрямую",
+                    title(agent),
+                    settings.display(),
+                    backup.display()
+                ));
+                out.returned.push(agent);
+            }
+            Err(e) => {
+                out.lines.push(format!(
+                    "ошибка: {}: {} не восстановлен из {}: {e}",
+                    title(agent),
+                    settings.display(),
+                    backup.display()
+                ));
+                out.left.push(agent);
+            }
+        }
+    }
+    out
 }
 
 /// Вернуть агентов `agents` на прямой путь к API модели (см. модуль); `auto_reason` —
 /// аварийный возврат (§9.4, причина — в `auto_disabled`). Сбой агента — ошибка со всеми строками
-/// отчёта, остальные агенты возвращены.
+/// отчёта, остальные агенты возвращены. При нечитаемом `agents.json` аварийный возврат использует
+/// только копии файлов и сохраняет повреждённый реестр для разбора человеком.
 pub fn disable(
     home: &Path,
     agents: &[Agent],
@@ -640,7 +748,13 @@ pub fn disable_locked(
     auto_reason: Option<&str>,
 ) -> Result<Vec<String>, CliError> {
     let paths = ProxyPaths::new(home);
-    let mut af = read_agents(&paths).map_err(|e| CliError::config(e.to_string()))?;
+    let mut af = match read_agents(&paths) {
+        Ok(af) => af,
+        Err(e) if auto_reason.is_some() => {
+            return disable_from_backups(home, agents, &e.to_string()).into_result();
+        }
+        Err(e) => return Err(CliError::config(e.to_string())),
+    };
     let before = af.clone();
     let mut lines = Vec::new();
     let mut failed = false;
@@ -832,12 +946,17 @@ fn revert(agent: Agent, e: &AgentEntry) -> Result<(Vec<String>, bool), String> {
 mod tests {
     use super::*;
 
-    /// Адрес посредника — только `http://127.0.0.1:<порт>/k/<32 hex>` с концом или `/` дальше.
+    /// Адрес посредника — HTTP на любом loopback с явным портом и ключом из 32 hex.
     #[test]
     fn loop_url_shape() {
         let k = "0123456789abcdef0123456789abcdef";
         assert!(is_loop_url(&format!("http://127.0.0.1:7811/k/{k}/claude")));
         assert!(is_loop_url(&format!("http://127.0.0.1:1/k/{k}")));
+        for host in ["localhost", "LOCALHOST", "127.0.0.2", "[::1]"] {
+            let url = format!("HTTP://{host}:7811/k/{k}/claude");
+            assert!(is_loop_url(&url), "{url}");
+            assert_eq!(clean_url(&url), None, "{url}");
+        }
         for v in [
             format!("http://127.0.0.1:7811/k/{}/claude", &k[1..]),
             format!("http://127.0.0.1:/k/{k}/claude"),

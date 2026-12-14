@@ -9,6 +9,7 @@
 //! - [`ReqHead`] не печатает значения заголовков и ключ в пути ни в `Debug`, ни в журнал
 //!   ([`ReqHead::masked_target`]): там токены агентов.
 use std::io::{BufRead, Read, Write};
+use std::time::{Duration, Instant};
 
 /// Предел заголовков запроса вместе со строкой запроса и пустой строкой в конце, байт (§10.1).
 pub const HEAD_MAX: usize = 64 * 1024;
@@ -154,10 +155,46 @@ fn head_end(buf: &[u8], from: usize) -> Option<usize> {
 /// байта (конец keep-alive). Из `r` забираются ровно байты заголовков: тело остаётся для
 /// [`read_body`].
 pub(crate) fn read_head(r: &mut impl BufRead) -> Result<Option<ReqHead>, HttpError> {
+    read_head_inner(r, None)
+}
+
+/// Заголовки с проверкой закрытия приёма на сроках чтения. Общий срок без новых байтов — `idle`.
+pub(crate) fn read_head_while(
+    r: &mut impl BufRead,
+    idle: Duration,
+    closing: impl Fn() -> bool,
+) -> Result<Option<ReqHead>, HttpError> {
+    read_head_inner(r, Some((idle, &closing)))
+}
+
+fn read_head_inner(
+    r: &mut impl BufRead,
+    watch: Option<(Duration, &dyn Fn() -> bool)>,
+) -> Result<Option<ReqHead>, HttpError> {
+    let mut last_read = Instant::now();
     let mut buf: Vec<u8> = Vec::new();
     let mut skipped = 0usize;
     let end = loop {
-        let avail = fill(r)?;
+        let avail = match fill(r) {
+            Err(HttpError::Io(e))
+                if watch.is_some()
+                    && matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+            {
+                let (idle, closing) = watch.expect("проверено выше");
+                if closing() {
+                    return Ok(None);
+                }
+                if last_read.elapsed() >= idle {
+                    return Err(HttpError::Io(e));
+                }
+                continue;
+            }
+            result => result?,
+        };
+        last_read = Instant::now();
         if avail.is_empty() {
             return if buf.is_empty() {
                 Ok(None)
@@ -245,6 +282,72 @@ fn content_length(h: &ReqHead) -> Result<Option<u64>, HttpError> {
         }
     }
     Ok(len)
+}
+
+/// Чтение тела с проверкой закрытия приёма на сроках сокета и общим сроком без новых байтов.
+struct BodyWatch<'a, R: BufRead> {
+    inner: &'a mut R,
+    idle: Duration,
+    last_read: Instant,
+    closing: &'a dyn Fn() -> bool,
+}
+
+impl<R: BufRead> Read for BodyWatch<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            let n = match self.inner.fill_buf() {
+                Ok([]) => return Ok(0),
+                Ok(avail) => {
+                    let n = buf.len().min(avail.len());
+                    buf[..n].copy_from_slice(&avail[..n]);
+                    n
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    if (self.closing)() {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::ConnectionAborted,
+                            "приём закрывается",
+                        ));
+                    }
+                    if self.last_read.elapsed() >= self.idle {
+                        return Err(e);
+                    }
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            self.inner.consume(n);
+            self.last_read = Instant::now();
+            return Ok(n);
+        }
+    }
+}
+
+/// Тело с проверкой закрытия приёма, как у [`read_head_while`]. Сокет вызывающий настроил на
+/// короткий срок чтения; без новых байтов дольше `idle` чтение завершается ошибкой.
+pub(crate) fn read_body_while(
+    r: &mut impl BufRead,
+    h: &ReqHead,
+    max: u64,
+    idle: Duration,
+    closing: impl Fn() -> bool,
+) -> Result<Vec<u8>, HttpError> {
+    let watched = BodyWatch {
+        inner: r,
+        idle,
+        last_read: Instant::now(),
+        closing: &closing,
+    };
+    read_body(&mut std::io::BufReader::new(watched), h, max)
 }
 
 /// Тело запроса `h` не больше `max` байт: по `Content-Length` или `Transfer-Encoding: chunked`
@@ -376,6 +479,18 @@ fn read_chunked(r: &mut impl BufRead, max: u64) -> Result<Vec<u8>, HttpError> {
     }
 }
 
+/// Первое значение заголовка как UTF-8 без пробелов по краям.
+pub(crate) fn header<'a, V: AsRef<[u8]>>(
+    headers: &'a [(String, V)],
+    name: &str,
+) -> Option<&'a str> {
+    headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .and_then(|(_, v)| std::str::from_utf8(v.as_ref()).ok())
+        .map(str::trim)
+}
+
 /// Текст статуса ответа.
 pub(crate) fn reason(status: u16) -> &'static str {
     match status {
@@ -406,6 +521,31 @@ pub(crate) fn write_response(
     body: &[u8],
     close: bool,
 ) -> std::io::Result<()> {
+    write_response_impl(out, status, content_type, extra, body, close, true)
+}
+
+/// Ответ на `HEAD`: заголовки и длина как у обычного ответа, тело не отправляется.
+pub(crate) fn write_head_response(
+    out: &mut impl Write,
+    status: u16,
+    content_type: &str,
+    extra: &[(&str, &str)],
+    body: &[u8],
+    close: bool,
+) -> std::io::Result<()> {
+    write_response_impl(out, status, content_type, extra, body, close, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_response_impl(
+    out: &mut impl Write,
+    status: u16,
+    content_type: &str,
+    extra: &[(&str, &str)],
+    body: &[u8],
+    close: bool,
+    send_body: bool,
+) -> std::io::Result<()> {
     let mut head = format!(
         "HTTP/1.1 {status} {}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n",
         reason(status),
@@ -419,7 +559,9 @@ pub(crate) fn write_response(
     }
     head.push_str("\r\n");
     let mut msg = head.into_bytes();
-    msg.extend_from_slice(body);
+    if send_body {
+        msg.extend_from_slice(body);
+    }
     out.write_all(&msg)?;
     out.flush()
 }

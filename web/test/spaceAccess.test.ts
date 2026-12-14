@@ -15,6 +15,9 @@ test('spaceRight: своё, участник rw и ro, администрато�
   // администратор пишет и в чужом решении пользователя (сервер: роль Admin)
   assert.equal(spaceRight({ role: 'member', access: 'ro' }, 'admin'), 'admin');
   assert.equal(spaceRight({ role: 'personal' }, 'admin'), 'admin');
+  assert.equal(spaceRight({ role: 'team', team_role: 'moderate' }, 'rw'), 'rw');
+  assert.equal(spaceRight({ role: 'team', team_role: 'write' }, 'rw'), 'ro');
+  assert.equal(spaceRight({ role: 'team', team_role: 'read' }, 'rw'), 'ro');
   // токен `ro` (не сессия WebUI) — только чтение везде
   assert.equal(spaceRight({ role: 'owner' }, 'ro'), 'ro');
   // старый ответ без `role` — своё

@@ -232,6 +232,24 @@
           {#if st.queue.oldest}<div class="muted small">старейшее задание: {fmtTime(st.queue.oldest)}</div>{/if}
         </dd>
       </div>
+      {#if st.ocr}
+        <div>
+          <dt>OCR</dt>
+          <dd>
+            {st.ocr.state === 'ready' ? 'работает' : st.ocr.state === 'disabled' ? 'выключено' : 'недоступно'}
+            {#if st.ocr.model}<div class="muted small">набор: <code>{st.ocr.model}</code></div>{/if}
+            <div class="muted small">
+              документов в очереди: {st.ocr.queue_docs} · страниц ждёт: {st.ocr.queue_pages} ·
+              готово: {st.ocr.pages_done} · ошибок: {st.ocr.pages_failed}
+            </div>
+            <div class="muted small">
+              среднее время страницы: {(st.ocr.avg_page_ms / 1000).toLocaleString('ru-RU', { maximumFractionDigits: 1 })} с ·
+              задания вставки: {st.ocr.jobs.queued + st.ocr.jobs.running}, страниц осталось: {st.ocr.jobs.pages_left}
+            </div>
+            {#if st.ocr.reason && st.ocr.state !== 'ready'}<div class="warn small">{st.ocr.reason}</div>{/if}
+          </dd>
+        </div>
+      {/if}
     </dl>
 
     {#if st.backup}

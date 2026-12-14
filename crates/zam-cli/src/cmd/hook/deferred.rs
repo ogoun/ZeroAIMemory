@@ -72,6 +72,9 @@
 //!   и следующий `prompt` получает пакет восстановления (`/recall event=recovery`: задачи с
 //!   `next_step`, «Прошлая работа», решения) первым текстом — на месте отложенного вывода
 //!   ([`super::prompt`]); очередь ждёт следующего запроса. Метка снимается, когда сервер ответил.
+//!   Непустой пакет дополнительно ставит `cache/krecovery-<сессия>.json` ([`mark_recovery`]):
+//!   `pre-tool` не даёт повторять общий обзор до первой правки или команды; новый запрос человека
+//!   снимает защиту. Сетевая метка сжатия и защита поведения разделены.
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::{LazyLock, Mutex};
@@ -1084,6 +1087,35 @@ pub fn clear_compacted(env: &Env, session: &str) {
     let _ = std::fs::remove_file(compact_mark_path(env, session));
 }
 
+const RECOVERY_PREFIX: &str = "krecovery-";
+
+fn recovery_mark_path(env: &Env, session: &str) -> PathBuf {
+    env.cache_dir().join(format!(
+        "{RECOVERY_PREFIX}{}.json",
+        session_file_part(session)
+    ))
+}
+
+/// После пакета восстановления Kimi следующий шаг должен продвинуть работу, а не повторять обзор.
+pub fn mark_recovery(env: &Env, session: &str) {
+    if env.agent != Agent::Kimi {
+        return;
+    }
+    let _ = super::cache::create_cache_dir(&env.cache_dir());
+    let body = format!("{{\"at\":{}}}", Timestamp::now().0);
+    if let Err(e) = cache::write_atomic(&recovery_mark_path(env, session), body.as_bytes()) {
+        env.log(&format!("метка восстановления Kimi: {e}"));
+    }
+}
+
+pub fn recovery_pending(env: &Env, session: Option<&str>) -> bool {
+    env.agent == Agent::Kimi && session.is_some_and(|id| recovery_mark_path(env, id).is_file())
+}
+
+pub fn clear_recovery(env: &Env, session: &str) {
+    let _ = std::fs::remove_file(recovery_mark_path(env, session));
+}
+
 /// Вывод `prompt` с отложенным текстом `pending` первым (через пустую строку); предел канала
 /// применит вывод ([`Output::render`]).
 pub fn join(event: &str, pending: &str, out: Output) -> Output {
@@ -1128,6 +1160,7 @@ mod tests {
             agent_ms: None,
             stale: Vec::new(),
             raised: Vec::new(),
+            compact_prompt: None,
             start_hooks: None,
             inject: false,
             proxy_note: None,

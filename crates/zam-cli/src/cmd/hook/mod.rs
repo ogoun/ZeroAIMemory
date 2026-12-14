@@ -694,6 +694,8 @@ pub struct Env {
     pub stale: Vec<agent_timeout::StaleHook>,
     /// Файлы агента, где `session-start` поднял сроки наших хуков (M8.9 T12, [`raise`]).
     pub raised: Vec<agent_timeout::RaisedFile>,
+    /// Выпущенная zam инструкция сжатия Codex, обновлённая на этом старте.
+    pub compact_prompt: Option<agent_timeout::RaisedFile>,
     /// Сроки хуков `zam` у агента на старте сессии, прочитанные до автоподъёма
     /// ([`agent_timeout::start`]): их закрепляет и сверяет `session-start`; `None` — не читались.
     pub start_hooks: Option<std::collections::BTreeMap<String, Option<u64>>>,
@@ -723,6 +725,7 @@ impl Env {
             agent_ms: None,
             stale: Vec::new(),
             raised: Vec::new(),
+            compact_prompt: None,
             start_hooks: None,
             inject: false,
             proxy_note: None,
@@ -1293,6 +1296,7 @@ fn handle(kind: Kind, agent: Agent, started: Instant, raw: &input::Raw) -> (Outp
     env.agent_ms = t.agent_ms;
     env.stale = t.stale;
     env.raised = t.raised;
+    env.compact_prompt = t.compact_prompt;
     env.start_hooks = t.start;
     // Kimi Code ≥ порога (M8.10 §4.3): `session-start` сверяет версию Kimi (проба — только при
     // смене бинарника), `post-tool` читает кэш версии
@@ -1334,8 +1338,9 @@ fn handle(kind: Kind, agent: Agent, started: Instant, raw: &input::Raw) -> (Outp
         return (out, Some(env));
     }
     // Kimi Code: вывод, который агент не берёт, — в очередь сессии до следующего `prompt` (M8);
-    // вставка в результат инструмента (M8.10 §4.3) уже выдана — её агент берёт
-    if env.defers(kind) && !matches!(out, Output::ToolResult { .. }) {
+    // вставка в результат инструмента (M8.10 §4.3) уже выдана — её агент берёт. Блокировку
+    // `PreToolUse` откладывать нельзя: Kimi принимает её немедленным JSON-ответом.
+    if env.defers(kind) && !matches!(out, Output::ToolResult { .. } | Output::Block { .. }) {
         // действия «после вывода» (D50) — после записи в очередь: её выдаст следующий `prompt`
         if deferred::push(&env, inp.session_id.as_deref(), &out) {
             output::run_emitted(|msg| env.log(&format!("паника после вывода: {msg}")));

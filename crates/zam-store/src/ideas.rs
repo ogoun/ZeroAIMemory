@@ -10,13 +10,13 @@
 //! - операции — по одной транзакции писателя: [`propose_idea`] (вопрос с вариантами
 //!   [`IDEA_OPTIONS`]), [`decide_idea`] (переход и задача при `accept`), [`adopt_idea`],
 //!   разбор агентом [`review_idea`] (M6.5 §5: исходы [`ReviewOutcome`], задача плана, история
-//!   разборов); общий шаг перехода [`apply_decision_tx`] вызывает и ответ на
+//!   разборов); общий шаг перехода `apply_decision_tx` вызывает и ответ на
 //!   вопрос-предложение ([`crate::answer_question`]). Логическая ошибка после записи откатывает
-//!   всё ([`atomic`]);
-//! - хуки транзакций журналов: смена статуса задачи ([`on_task_status_tx`]; у задачи может быть
-//!   несколько идей — [`ideas_of_task`], M6.5 §5), устаревание и
-//!   удаление вопроса-предложения ([`on_proposal_closed_tx`]), удаление идеи
-//!   ([`on_entry_deleted_tx`]);
+//!   всё (`atomic`);
+//! - хуки транзакций журналов: смена статуса задачи (`on_task_status_tx`; у задачи может быть
+//!   несколько идей — `ideas_of_task`, M6.5 §5), устаревание и
+//!   удаление вопроса-предложения (`on_proposal_closed_tx`), удаление идеи
+//!   (`on_entry_deleted_tx`);
 //! - отбор для проактивности: [`proactive_ideas`] и предикат [`idea_candidate`] (§6).
 
 use std::collections::HashSet;
@@ -405,7 +405,7 @@ pub struct IdeaData {
     /// История разборов: не больше 10, новые в начале (предел держит запись разбора).
     pub reviews: Vec<Review>,
     /// Когда идея ушла «На доработку» (`returned`); снимается при любом выходе из `returned`
-    /// ([`returned_exit_data`]).
+    /// (`returned_exit_data`).
     pub returned_at: Option<Timestamp>,
 }
 
@@ -555,7 +555,7 @@ impl IdeaData {
     /// Применяет клиентский патч `data`: `priority`, `horizon`, `links`; `null` снимает поле
     /// (`priority` — к `normal`). `origin` (только при создании) и поля сервера — ошибка
     /// `data.<поле>: …` (422). Ошибка не оставляет частичного результата. `horizon` — строго
-    /// позже сегодняшней даты UTC ([`check_horizon`]).
+    /// позже сегодняшней даты UTC (`check_horizon`).
     pub fn apply_patch(&mut self, patch: &Value) -> Result<(), String> {
         self.patch_at(patch, Some(utc_today()))
     }
@@ -603,7 +603,7 @@ impl IdeaData {
     /// предложен позже последнего решения. У принятой «начать» идеи `question_id` — отвеченный
     /// вопрос «начать» (предложен раньше решения). Согласованность держат хуки транзакций:
     /// вопрос «вернуть» устарел, удалён или задача снова живая — `question_id` снимается
-    /// ([`on_proposal_closed_tx`], [`on_task_status_tx`], [`on_entry_restored_tx`]).
+    /// (`on_proposal_closed_tx`, `on_task_status_tx`, `on_entry_restored_tx`).
     pub fn reopen_proposed(&self) -> bool {
         match (self.question_id, self.proposed_at) {
             (Some(_), Some(p)) => self.decided.as_ref().is_none_or(|d| p > d.at),
@@ -1479,7 +1479,7 @@ pub(crate) fn apply_decision_tx(
     Ok(Ok((load_entry(tx, idea.id)?, task)))
 }
 
-/// Решение по идее одной транзакцией писателя (§5.2): [`apply_decision_tx`]; открытый
+/// Решение по идее одной транзакцией писателя (§5.2): `apply_decision_tx`; открытый
 /// вопрос-предложение отвечается вариантом решения (ровно одно решение-`decision`). Ошибка на
 /// любом шаге откатывает всё: нет ни идеи `accepted` без задачи, ни задачи без ребра.
 pub async fn decide_idea(
@@ -1520,7 +1520,7 @@ pub enum ReviewTask {
     /// Без задачи: исходы `return`, `decline`, `done`; у `plan` — новая задача с умолчаниями.
     None,
     /// Новая задача `open` в пространстве идеи: заголовок — `title` или заголовок идеи, тело —
-    /// `body` (план шагов; нет — тело идеи) и строка «Идея: w:<id>», `data.priority` —
+    /// `body` (план шагов; нет — тело идеи) и строка «Идея: w:`<id>`», `data.priority` —
     /// `priority` или приоритет идеи.
     New {
         title: Option<String>,
@@ -1936,15 +1936,15 @@ const REVIEW_DONE_REF_REQUIRED: &str =
 /// 2. условия — живая идея ([`IdeaError::IdeaDeleted`], [`IdeaError::NotIdea`]) человека
 ///    ([`IdeaError::AgentOrigin`]) в статусе `new` (иначе [`IdeaError::Transition`] с `to:
 ///    "review"`; второй разбор той же идеи получает его же — захват не нужен), поля
-///    ([`check_review_fields`]), ссылки `basis` и `similar` ([`review_refs`]), у `done` —
+///    (`check_review_fields`), ссылки `basis` и `similar` (`review_refs`), у `done` —
 ///    ссылка на сделанное; ошибка — [`IdeaError::ReviewInput`] с именем поля;
-/// 3. `plan` — задача плана ([`review_task_tx`]; не открытая — [`IdeaError::ReviewTaskNotOpen`]);
+/// 3. `plan` — задача плана (`review_task_tx`; не открытая — [`IdeaError::ReviewTaskNotOpen`]);
 /// 4. новая ревизия идеи: статус по исходу (`accepted`, `returned` с `returned_at`, `declined`,
 ///    `done` с `done_at`), `task_id` (прежняя снятая задача идеи `new` — в `prev_task_ids`),
 ///    `review` и `reviews` (новый в начале, не больше [`REVIEWS_MAX`]), `decided` агента канала
 ///    `review`.
 ///
-/// Ошибка на любом шаге откатывает всё ([`atomic`]): нет ни задачи без идеи `accepted`, ни
+/// Ошибка на любом шаге откатывает всё (`atomic`): нет ни задачи без идеи `accepted`, ни
 /// ребра без задачи. Права «кто разбирает» (только токен), Knowledge и режим `ideas.mode`
 /// проверяет вызывающий.
 pub async fn review_idea(
@@ -2193,7 +2193,7 @@ impl IdeaSpaces {
 }
 
 /// Идеи задач `tasks` одним запросом (лента «Задач» — без запроса на задачу): живые идеи из
-/// пространств `spaces` по системным рёбрам `derived_from` — тем же, что у [`ideas_of_task`]; у
+/// пространств `spaces` по системным рёбрам `derived_from` — тем же, что у `ideas_of_task`; у
 /// задачи — по времени ребра (первая — исходная идея задачи: ребро «начать» или разбора `plan`
 /// появляется вместе с задачей, привязки других идей разбором с `task.id` — позже). Задач без
 /// идей в ответе нет.
@@ -2523,7 +2523,7 @@ pub fn idea_candidate(e: &Entry, task: Option<TaskState>, today: Date) -> bool {
 }
 
 /// Есть ли среди `ids` запись вида `idea` — любого статуса, в том числе в корзине (показ идеи
-/// сессии, §6.1). Пачками по [`ANY_IDEA_CHUNK`] параметров.
+/// сессии, §6.1). Пачками по `ANY_IDEA_CHUNK` параметров.
 pub async fn any_idea(db: &Db, ids: &[Id]) -> Result<bool, StoreError> {
     if ids.is_empty() {
         return Ok(false);
@@ -2777,7 +2777,7 @@ const PLANNED_SQL: &str = "FROM entries e
                      AND i.kind = 'idea' AND i.deleted_at IS NULL)";
 
 /// Строка плана дайджеста (M6.5 §7): число пунктов плана из идей пространства `space`
-/// ([`PLANNED_SQL`]: `open`, `in_progress`, `blocked`) и следующий — только среди `open` (взятый
+/// (`PLANNED_SQL`: `open`, `in_progress`, `blocked`) и следующий — только среди `open` (взятый
 /// в работу или заблокированный пункт «следующим» не бывает), по `data.priority` (`high`,
 /// `normal`, `low`; нет — `normal`), затем самый старый (`created_at`). Пунктов нет —
 /// `(0, None)`; открытых среди них нет — `(N, None)`.

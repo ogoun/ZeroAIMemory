@@ -182,7 +182,7 @@ impl CliError {
         self.contact == Some(NoContact::Timeout)
     }
 
-    /// Уточнение: «<ctx>: <текст>».
+    /// Уточнение: «`<ctx>: <текст>`».
     pub fn context(mut self, ctx: impl fmt::Display) -> CliError {
         self.msg = format!("{ctx}: {}", self.msg);
         self
@@ -202,6 +202,8 @@ pub enum Timeouts {
     Probe,
     /// Команды заметок: тело (вложение до 200 МБ) может идти долго, общего предела нет.
     Transfer,
+    /// Запись шагов посредника: вся попытка короче срока закрытия `serve` (15 с).
+    ProxyRecord,
     /// Хуки агента (§10.3): абсолютный срок — момент, к которому кончаются все запросы клиента
     /// (старт хука + бюджет − резерв). Срок каждого запроса — остаток до этого момента в момент
     /// отправки (весь запрос, включая чтение ответа): последовательные запросы и параллельные
@@ -318,6 +320,7 @@ pub const PROBE_CONNECT: Duration = Duration::from_secs(2);
 fn connect_of(t: Timeouts) -> Duration {
     match t {
         Timeouts::Probe => PROBE_CONNECT,
+        Timeouts::ProxyRecord => Duration::from_secs(3),
         _ => CONNECT_TIMEOUT,
     }
 }
@@ -332,6 +335,12 @@ pub fn agent(t: Timeouts) -> ureq::Agent {
     b = match t {
         Timeouts::Probe => b
             .timeout_global(Some(Duration::from_secs(10)))
+            .timeout_recv_response(Some(Duration::from_secs(5)))
+            .timeout_recv_body(Some(Duration::from_secs(5))),
+        Timeouts::ProxyRecord => b
+            .timeout_global(Some(Duration::from_secs(10)))
+            .timeout_send_request(Some(Duration::from_secs(5)))
+            .timeout_send_body(Some(Duration::from_secs(5)))
             .timeout_recv_response(Some(Duration::from_secs(5)))
             .timeout_recv_body(Some(Duration::from_secs(5))),
         Timeouts::Transfer => b
@@ -1256,6 +1265,16 @@ mod tests {
             c.agent.config().timeouts().recv_response,
             Some(MCP_RECV_RESPONSE)
         );
+    }
+
+    /// Запись посредника завершает попытку до 15-секундного ожидания закрытия `serve`.
+    #[test]
+    fn proxy_record_profile_shorter_than_shutdown_wait() {
+        let t = agent(Timeouts::ProxyRecord).config().timeouts();
+        assert_eq!(t.global, Some(Duration::from_secs(10)));
+        assert_eq!(t.connect, Some(Duration::from_secs(3)));
+        assert_eq!(t.recv_response, Some(Duration::from_secs(5)));
+        assert_eq!(Retry::of(Timeouts::ProxyRecord), Retry::Off);
     }
 
     /// Повторное ревью 76458e3 (17b), I1: срок клиента — типизированный признак ошибки.

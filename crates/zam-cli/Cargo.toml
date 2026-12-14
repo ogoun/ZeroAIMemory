@@ -54,9 +54,15 @@ zstd.workspace = true
 [target.'cfg(windows)'.dependencies]
 windows = { workspace = true, features = [
     "Win32_Foundation",
+    "Win32_Networking_WinSock",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_Threading",
 ] }
+# `codex login status`: завершение всего дерева по сроку (уже используется zam-index)
+process-wrap = { workspace = true, features = ["std", "job-object", "creation-flags"] }
+
+[target.'cfg(unix)'.dependencies]
+process-wrap = { workspace = true, features = ["std", "process-group"] }
 
 [features]
 # точки подмены для тестов (цепочка предков процесса `hook::procs`; задержка записи привязки

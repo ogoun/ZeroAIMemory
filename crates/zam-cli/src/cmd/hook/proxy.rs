@@ -24,6 +24,10 @@
 //!   ([`own_base_url`]); его сессии идут мимо посредника. Один раз на сессию: повторный
 //!   `session-start` той же сессии и `prompt` с готовой регистрацией файлы проекта не читают, а
 //!   регистрация не записалась — строки нет (её даст следующая удачная).
+//! - Kimi Code, первая удачная регистрация: поле `model` хука не начинается с `zam/` — сессия идёт
+//!   мимо посредника. Одна строка в `hooks.log` и заметка человеку ([`with_note`]); повторный
+//!   `session-start` и `prompt` с готовой регистрацией не повторяют их. Пустое или отсутствующее
+//!   поле маршрут не доказывает — заметки нет.
 //!
 //! Проверка надзирателя (M9.1 §9.3, §9.4; [`ensure`]) — хуки `session-start` и `prompt` (вызов —
 //! в `handle`, до работы хука; у Kimi Code — и вне проектов памяти, решение контроллера M9.1):
@@ -65,20 +69,39 @@ pub struct Extra {
 /// Записать регистрацию сессии `session_id` агента `agent` со сведениями `extra`, если проект
 /// подключён и агент включён в `agents.json` (модуль). Первая удачная регистрация сессии (файла
 /// не было, записан) Claude Code — и проверка своего `ANTHROPIC_BASE_URL` проекта
-/// ([`own_base_url`]).
-pub fn register(env: &Env, agent: Agent, session_id: &str, extra: Extra) {
-    let Some(solution) = env.solution.as_ref() else {
-        return;
-    };
+/// ([`own_base_url`]). У Kimi Code `model` вне `zam/…` — заметка человеку после записи в журнал.
+pub fn register(
+    env: &Env,
+    agent: Agent,
+    session_id: &str,
+    extra: Extra,
+    model: Option<&str>,
+) -> Option<String> {
+    let solution = env.solution.as_ref()?;
     let paths = ProxyPaths::new(&env.home);
-    let Some(entry) = enabled(env, &paths, agent, true) else {
-        return;
-    };
-    // повторный старт той же сессии (`resume`, `compact`) строку проекта не повторяет
+    let entry = enabled(env, &paths, agent, true)?;
+    // повторный старт той же сессии (`resume`, `compact`) заметку маршрута не повторяет
     let first = !reg_path(&paths, agent.name(), session_id).exists();
-    if write(env, &paths, agent, session_id, &solution.id, extra) && first {
-        own_base_url(env, agent, &entry);
+    if !write(env, &paths, agent, session_id, &solution.id, extra) || !first {
+        return None;
     }
+    own_base_url(env, agent, &entry);
+    let model = model.map(str::trim).filter(|m| !m.is_empty())?;
+    if agent != Agent::Kimi || model.starts_with("zam/") {
+        return None;
+    }
+    let target = model
+        .strip_prefix("kimi-code/")
+        .map(|m| format!("zam/{m}"))
+        .unwrap_or_else(|| "zam/<доступная-модель>".to_string());
+    let note = format!(
+        "ZeroAIMemory: Kimi Code использует модель «{model}» мимо посредника — режим «Чистая память» \
+         не действует. Возобновите сессию командой: kimi --session {session_id} -m {target}."
+    );
+    env.log(&format!(
+        "посредник памяти: Kimi Code использует модель «{model}» мимо посредника"
+    ));
+    Some(note)
 }
 
 /// Регистрация сессии `session_id` агента хука, если проект подключён, файла регистрации нет и
@@ -128,7 +151,9 @@ const PROJECT_SETTINGS: [&str; 2] = ["settings.local.json", "settings.json"];
 /// Свой `ANTHROPIC_BASE_URL` проекта Claude Code (M9.1 §4.1; решения контроллера M9.1
 /// i:01M9B5DQ71EPKADBGVHSW6BCAN, i:01M9BM7MK4EZHS44K8J039758T): в каталоге настроек проекта
 /// ([`claude_project_dir`]) действующий `env.ANTHROPIC_BASE_URL` — из
-/// `.claude/settings.local.json`, нет там ключа — из `.claude/settings.json`. Оно не ведёт на
+/// `.claude/settings.local.json`, нет там ключа — из `.claude/settings.json`. На Linux и macOS
+/// Claude Code ≥ 2.1.211 сначала читает `settings.local.json` из корня git — посредник делает так
+/// же ([`own_project_setting`]). Адрес не ведёт на
 /// посредник по записи агента `e` ([`claude::leads_here`]) — строка в `hooks.log` проекта без
 /// адреса: сессии проекта идут мимо посредника. Пустое значение — тоже строка (с пометкой
 /// «пустой»): ключ проекта перекрывает адрес посредника в настройках пользователя, а пустой адрес
@@ -139,21 +164,21 @@ fn own_base_url(env: &Env, agent: Agent, e: &AgentEntry) {
         return;
     }
     let dir = claude_project_dir(env);
-    let found = PROJECT_SETTINGS.iter().find_map(|name| {
-        let v = settings_base_url(&dir.join(".claude").join(name))?;
-        Some((*name, v))
-    });
-    let Some((name, v)) = found else {
+    let Some((settings_dir, name, v)) = own_project_setting(&dir) else {
         return;
     };
     let empty = v.trim().is_empty();
     if !empty && claude::leads_here(e, &v) {
         return;
     }
-    let file = if dir == env.root {
+    let file = if settings_dir == env.root {
         format!(".claude/{name}")
     } else {
-        dir.join(".claude").join(name).display().to_string()
+        settings_dir
+            .join(".claude")
+            .join(name)
+            .display()
+            .to_string()
     };
     env.log(&format!(
         "посредник памяти: проект задаёт свой{} {} в {file} — сессии Claude Code идут мимо \
@@ -163,11 +188,25 @@ fn own_base_url(env: &Env, agent: Agent, e: &AgentEntry) {
     ));
 }
 
+fn own_project_setting(dir: &Path) -> Option<(PathBuf, &'static str, String)> {
+    #[cfg(unix)]
+    if let Some(root) = crate::cmd::code::scan::git_marker(dir)
+        .and_then(|marker| marker.parent().map(Path::to_path_buf))
+        .filter(|root| root != dir)
+        && let Some(v) = settings_base_url(&root.join(".claude/settings.local.json"))
+    {
+        return Some((root, "settings.local.json", v));
+    }
+    PROJECT_SETTINGS.iter().find_map(|name| {
+        let v = settings_base_url(&dir.join(".claude").join(name))?;
+        Some((dir.to_path_buf(), *name, v))
+    })
+}
+
 /// Каталог настроек проекта Claude Code: `CLAUDE_PROJECT_DIR` (задан агентом — основной рабочий
 /// каталог сессии: его `.claude/settings*.json` и берёт Claude Code), не задан — корень проекта.
-/// Корень решения при заданном каталоге не смотрится: его настроек Claude Code не читает (решение
-/// контроллера M9.1 i:01M9BM7MK4EZHS44K8J039758T; `settings.local.json` из корня git на Linux и
-/// macOS, Claude Code ≥ 2.1.211, — задача 0.0.37).
+/// Корень решения при заданном каталоге не смотрится: его настроек Claude Code не читает. Исключение
+/// на Linux и macOS — `settings.local.json` ближайшего корня git ([`own_project_setting`]).
 fn claude_project_dir(env: &Env) -> PathBuf {
     std::env::var_os("CLAUDE_PROJECT_DIR")
         .filter(|v| !v.is_empty())
@@ -185,6 +224,10 @@ fn settings_base_url(path: &Path) -> Option<String> {
         .map(str::to_string)
 }
 
+fn registration_cwd(cwd: &Path) -> String {
+    cwd.to_string_lossy().replace('\\', "/")
+}
+
 /// Файл регистрации: записан — `true`; сбой — строка в `hooks.log` и `false`.
 fn write(
     env: &Env,
@@ -197,7 +240,7 @@ fn write(
     let r = Registration {
         agent: agent.name().to_string(),
         session_id: session_id.to_string(),
-        cwd: env.cwd.to_string_lossy().into_owned(),
+        cwd: registration_cwd(&env.cwd),
         root: env.root.to_string_lossy().into_owned(),
         solution: Some(solution.to_string()),
         server: x.server,
@@ -284,5 +327,117 @@ pub fn unnote(home: &Path) {
 pub fn with_note(agent: Agent, event: &str, out: Output, note: &str) -> Output {
     match super::session_start::add_note(agent, event, out, note) {
         Ok(out) | Err(out) => out,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn registration_cwd_uses_forward_slashes() {
+        assert_eq!(registration_cwd(Path::new(r"H:\repo\src")), "H:/repo/src");
+        assert_eq!(registration_cwd(Path::new("/srv/app")), "/srv/app");
+    }
+
+    #[test]
+    fn claude_own_base_url_logged_only_after_successful_registration() {
+        use crate::cmd::proxy::agents_file::{AgentsFile, write_agents};
+
+        let target = std::env::var_os("CARGO_TARGET_DIR").map_or_else(
+            || Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target"),
+            PathBuf::from,
+        );
+        let root = target.join("test-tmp/zam-cli-hook-proxy/own-base-url");
+        let _ = std::fs::remove_dir_all(&root);
+        let home = root.join("home");
+        std::fs::create_dir_all(root.join(".claude")).unwrap();
+        std::fs::write(
+            root.join(".claude/settings.local.json"),
+            r#"{"env":{"ANTHROPIC_BASE_URL":"https://api.example"}}"#,
+        )
+        .unwrap();
+        let mut env = Env::new(
+            crate::cmd::hook::Kind::SessionStart,
+            Agent::Claude,
+            std::time::Instant::now(),
+            root.clone(),
+            home.clone(),
+        );
+        env.root = root.clone();
+        env.solution = Some(crate::target::Solution {
+            id: "0192f1c4-7a1e-7c3b-9a55-2b1f6f0d9e77".into(),
+            name: "Проект".into(),
+        });
+        let paths = ProxyPaths::new(&home);
+        let mut agents = AgentsFile::default();
+        agents.agents.insert(
+            Agent::Claude.name().into(),
+            AgentEntry {
+                enabled: true,
+                ..AgentEntry::default()
+            },
+        );
+        write_agents(&paths, &agents).unwrap();
+        std::fs::write(paths.reg_dir(), "не каталог").unwrap();
+
+        register(
+            &env,
+            Agent::Claude,
+            "session-own-base",
+            Extra::default(),
+            None,
+        );
+        let log = std::fs::read_to_string(env.log_path()).unwrap();
+        assert!(log.contains("регистрация сессии не записана"), "{log}");
+        assert!(!log.contains("проект задаёт свой"), "{log}");
+
+        std::fs::remove_file(paths.reg_dir()).unwrap();
+        ensure_registered(&env, "session-own-base");
+        register(
+            &env,
+            Agent::Claude,
+            "session-own-base",
+            Extra::default(),
+            None,
+        );
+        ensure_registered(&env, "session-own-base");
+        let log = std::fs::read_to_string(env.log_path()).unwrap();
+        assert_eq!(log.matches("проект задаёт свой").count(), 1, "{log}");
+        assert!(!log.contains("https://api.example"), "{log}");
+        assert!(reg_path(&paths, Agent::Claude.name(), "session-own-base").is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn claude_git_root_local_settings_unix() {
+        let target = std::env::var_os("CARGO_TARGET_DIR").map_or_else(
+            || Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target"),
+            PathBuf::from,
+        );
+        let base = target.join(format!(
+            "test-tmp/zam-claude-git-root-settings-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("repo");
+        let nested = root.join("crates/app");
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::create_dir_all(root.join(".claude")).unwrap();
+        std::fs::create_dir_all(nested.join(".claude")).unwrap();
+        std::fs::write(
+            root.join(".claude/settings.local.json"),
+            r#"{"env":{"ANTHROPIC_BASE_URL":"https://root.example"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            nested.join(".claude/settings.local.json"),
+            r#"{"env":{"ANTHROPIC_BASE_URL":"https://nested.example"}}"#,
+        )
+        .unwrap();
+        let got = own_project_setting(&nested).unwrap();
+        assert_eq!(got.0, crate::cmd::code::scan::real_dir(&root));
+        assert_eq!(got.1, "settings.local.json");
+        assert_eq!(got.2, "https://root.example");
     }
 }

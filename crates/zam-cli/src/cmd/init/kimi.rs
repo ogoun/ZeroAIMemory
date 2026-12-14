@@ -14,7 +14,7 @@
 //!   записи и прочие настройки остаются на своих местах и байт в байт; наши записи уже совпадают
 //!   с фрагментом — файл не меняется;
 //! - запись — копия прежнего файла `config.toml.bak-zam` ([`BACKUP_SUFFIX`]), затем временный
-//!   файл и rename ([`write`]: [`write_copy`] и [`replace`], их же берёт `zam proxy enable`);
+//!   файл и rename ([`write()`]: [`write_copy`] и [`replace`], их же берёт `zam proxy enable`);
 //!   копия и временный файл — только новые и с правами прежнего файла
 //!   с самого создания (`zam_core::fsx::create_new_like`, `create_copy_like`; 0600 с `api_key`
 //!   не становится 0644);
@@ -465,7 +465,7 @@ pub fn write_copy(bak: &Path, old: &[u8], meta: Option<&std::fs::Metadata>) -> s
         })
 }
 
-/// Замена файла `path` байтами `bytes` без копии (общая часть [`write`] и `zam proxy
+/// Замена файла `path` байтами `bytes` без копии (общая часть [`write()`] и `zam proxy
 /// enable|disable` **[решение контроллера M9.1]**): временный файл `.<имя>.zam-init.<pid>.<нс>.tmp`
 /// рядом с целью ([`write_target`]: ссылка на файл — в её цель) — только новый и с правами
 /// прежнего файла с самого создания (`zam_core::fsx::write_new_like`) — и rename
@@ -495,7 +495,7 @@ pub fn replace(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 mod tests {
     use super::*;
 
-    const FRAGMENT: &str = "[[hooks]]\nevent = \"SessionStart\"\ncommand = \"zam hook session-start --agent kimi\"\ntimeout = 2\n\n[[hooks]]\nevent = \"PreToolUse\"\nmatcher = \"^(Bash|Write|Edit)$\"\ncommand = \"zam hook pre-tool --agent kimi\"\ntimeout = 1\n";
+    const FRAGMENT: &str = "[[hooks]]\nevent = \"SessionStart\"\ncommand = \"zam hook session-start --agent kimi\"\ntimeout = 2\n\n[[hooks]]\nevent = \"PreToolUse\"\nmatcher = \"^(Write|Edit|Bash|Read|Grep|Glob|Agent|Task)$\"\ncommand = \"zam hook pre-tool --agent kimi\"\ntimeout = 1\n";
 
     #[test]
     fn ours_by_command() {
@@ -520,7 +520,10 @@ mod tests {
     fn fragment_is_validated() {
         let h = parse_fragment(FRAGMENT).unwrap();
         assert_eq!(h.len(), 2);
-        assert_eq!(h[1].matcher.as_deref(), Some("^(Bash|Write|Edit)$"));
+        assert_eq!(
+            h[1].matcher.as_deref(),
+            Some("^(Write|Edit|Bash|Read|Grep|Glob|Agent|Task)$")
+        );
         for bad in [
             "[[hooks]]\nevent = \"Stop\"\ncommand = \"zam hook checkpoint --agent kimi\"\ncwd = \"/x\"\n",
             "[[hooks]]\nevent = \"Stop\"\ncommand = \"rm -rf ~\"\n",
@@ -643,7 +646,7 @@ command = '"C:\zam\zam.exe" hook checkpoint --agent kimi'
     #[test]
     fn merge_layout() {
         let ours = parse_fragment(FRAGMENT).unwrap();
-        let ours_text = "[[hooks]]\nevent = \"SessionStart\"\ncommand = \"zam hook session-start --agent kimi\"\ntimeout = 2\n\n[[hooks]]\nevent = \"PreToolUse\"\nmatcher = \"^(Bash|Write|Edit)$\"\ncommand = \"zam hook pre-tool --agent kimi\"\ntimeout = 1\n";
+        let ours_text = "[[hooks]]\nevent = \"SessionStart\"\ncommand = \"zam hook session-start --agent kimi\"\ntimeout = 2\n\n[[hooks]]\nevent = \"PreToolUse\"\nmatcher = \"^(Write|Edit|Bash|Read|Grep|Glob|Agent|Task)$\"\ncommand = \"zam hook pre-tool --agent kimi\"\ntimeout = 1\n";
         assert_eq!(merge(None, &ours).unwrap(), ours_text);
         let old = "x = 1\n\n[[hooks]]\nevent = \"Stop\"\ncommand = \"my\"\n\n[ui]\nt = 1\n";
         assert_eq!(

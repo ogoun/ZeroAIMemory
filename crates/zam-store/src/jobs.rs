@@ -16,14 +16,15 @@
 //! Backoff: после `n`-й неудачи `not_before = now + min(2^n с, 1 ч)`;
 //! после [`MAX_ATTEMPTS`]-й — `failed` (узел — `index_state = 'failed'`).
 //!
-//! **Два потребителя очереди (M5).** Задание `upsert` документа вложения в состоянии
+//! **Потребители очереди (M5, OCR).** Задание `upsert` документа вложения в состоянии
 //! `extract_state = 'pending'` — задание *извлечения*: его выдаёт [`claim_extract_jobs`]
-//! конвейеру документов сервера (работает и без модели: FTS вложений). Остальные задания,
-//! в том числе `upsert` извлечённого документа (точки Qdrant) и `delete`, выдаёт
-//! [`claim_jobs`] воркеру векторного индекса. После извлечения документ — `done`, новая
-//! нарезка ставит `upsert` (задание извлечения ещё `running` → `dirty`), и закрытие задания
-//! извлечения возвращает его в очередь — уже воркеру точек. Сброс заданий после аварии —
-//! у каждого потребителя свой ([`requeue_running`], [`requeue_running_extract`]).
+//! конвейеру документов сервера (работает и без модели: FTS вложений). Задания `target_kind =
+//! 'ocr'` выдаёт [`crate::claim_ocr_jobs`] тому же конвейеру. Остальные задания, в том числе
+//! `upsert` извлечённого документа (точки Qdrant) и `delete`, выдаёт [`claim_jobs`] воркеру
+//! векторного индекса. После извлечения документ — `done`, новая нарезка ставит `upsert`
+//! (задание извлечения ещё `running` → `dirty`), и закрытие задания извлечения возвращает его
+//! в очередь — уже воркеру точек. Сброс заданий после аварии — у каждого потребителя свой
+//! ([`requeue_running`], [`requeue_running_extract`], [`crate::requeue_running_ocr`]).
 
 use jiff::{SignedDuration, Timestamp};
 use rusqlite::types::{FromSql, FromSqlResult, ToSql, ToSqlOutput, ValueRef};
@@ -346,6 +347,7 @@ pub async fn claim_jobs(db: &Db, limit: usize, now: Timestamp) -> Result<Vec<Job
             let mut st = tx.prepare_cached(&format!(
                 "SELECT id, target_id, rev, op, attempts, target_kind FROM index_jobs j
                  WHERE state = 'queued' AND not_before <= ?1 AND NOT ({EXTRACT_JOB})
+                   AND target_kind <> 'ocr'
                  ORDER BY priority DESC, id
                  LIMIT ?2"
             ))?;
@@ -687,8 +689,9 @@ pub async fn indexed_count(db: &Db) -> Result<i64, StoreError> {
 
 /// При старте воркера векторного индекса: его задания, оставшиеся `running` после
 /// аварийного завершения, — снова `queued` (с `dirty = 0`: следующая выдача и так возьмёт
-/// актуальную ревизию). Задания извлечения не трогаются — их сбрасывает конвейер документов
-/// ([`requeue_running_extract`]): он может уже работать с ними. Возвращает их число.
+/// актуальную ревизию). Задания извлечения и OCR не трогаются — их сбрасывает конвейер
+/// документов ([`requeue_running_extract`], [`crate::requeue_running_ocr`]): он может уже
+/// работать с ними. Возвращает число векторных заданий.
 pub async fn requeue_running(db: &Db) -> Result<u64, StoreError> {
     requeue_running_where(db, false).await
 }
@@ -701,10 +704,15 @@ pub async fn requeue_running_extract(db: &Db) -> Result<u64, StoreError> {
 async fn requeue_running_where(db: &Db, extract: bool) -> Result<u64, StoreError> {
     db.write(move |tx| {
         let not = if extract { "" } else { "NOT" };
+        let ocr = if extract {
+            ""
+        } else {
+            "AND j.target_kind <> 'ocr'"
+        };
         let n = tx.execute(
             &format!(
                 "UPDATE index_jobs AS j SET state = 'queued', dirty = 0, updated_at = ?1
-                 WHERE state = 'running' AND {not} ({EXTRACT_JOB})"
+                 WHERE state = 'running' AND {not} ({EXTRACT_JOB}) {ocr}"
             ),
             [fmt_ts(crate::time::now())],
         )?;

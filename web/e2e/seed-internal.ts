@@ -97,7 +97,7 @@ export async function addModel(
 }
 
 /** Задачи внутренних работ — все виды с моделью (модель исполнителя). */
-export const WORK_TASKS = ['explain', 'probes', 'rules', 'tidy'];
+export const WORK_TASKS = ['explain', 'probes', 'rules', 'tidy', 'team'];
 
 /** «Объяснить» (M7.7 §13.4) подставной моделью: подключение к записи Vault «модель в LAN» — модель
  * задачи `explain` — и режим «модель» только у вида `explain` (ночь и прочие виды — выкл). Вернуть

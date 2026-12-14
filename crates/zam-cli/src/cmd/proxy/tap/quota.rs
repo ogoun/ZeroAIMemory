@@ -24,8 +24,8 @@
 //!
 //! Известные поля:
 //! - Codex (проверено по исходнику Codex): окно — `primary` или `secondary`;
-//!   `x-codex-<окно>-used-percent` — уже проценты; `x-codex-<окно>-reset-at` — секунды Unix;
-//!   `x-codex-<окно>-window-minutes`.
+//!   `x-codex-<окно>-used-percent` — уже проценты; `x-codex-<окно>-reset-at` — секунды Unix
+//!   (момент RFC 3339 тоже принимается); `x-codex-<окно>-window-minutes`.
 //! - Claude Code: окно — любой сегмент имени без `-` (`5h`, `7d`, …);
 //!   `anthropic-ratelimit-unified-<окно>-utilization` — доля 0..1, ×100;
 //!   `anthropic-ratelimit-unified-<окно>-reset` — секунды Unix (момент RFC 3339 тоже

@@ -1600,6 +1600,9 @@ fn flags_round3_cases() {
         mask_flags("Authorization:\"--password \"\"--password y"),
         format!("Authorization:\"{m} \"\"--password {m}")
     );
+    let cmdlet = "ConvertTo-SecureString X-Api-Key: ConvertTo-SecureString  -AsPlainText";
+    assert_eq!(mask_flags(cmdlet), cmdlet);
+    assert_eq!(mask_flags(&mask_flags(cmdlet)), cmdlet);
 }
 
 proptest! {
@@ -1720,6 +1723,28 @@ fn bench_scan_paren_flags() {
     for (name, len, per) in rows {
         let budget = std::time::Duration::from_micros((len as u64 * 2000) / (100 * 1024));
         assert!(per <= budget, "{name} {len} байт: {per:?} > {budget:?}");
+    }
+}
+
+/// Много `ConvertTo-SecureString` — один линейный проход: не больше 2 мс на 100 КБ (release).
+/// `cargo test -p zam-secrets --release --test secrets -- --ignored
+/// bench_scan_secure_string_flags --nocapture`.
+#[test]
+#[ignore]
+fn bench_scan_secure_string_flags() {
+    for size in [100 * 1024, 1024 * 1024] {
+        let unit = "ConvertTo-SecureString abc -AsPlainText\n";
+        let body = unit.repeat(size / unit.len() + 1);
+        let text = format!("```powershell\n{body}\n```");
+        let n = if size > 200 * 1024 { 3 } else { 10 };
+        let started = std::time::Instant::now();
+        for _ in 0..n {
+            std::hint::black_box(scan_secrets(&text));
+        }
+        let per = started.elapsed() / n;
+        let budget = std::time::Duration::from_micros((text.len() as u64 * 2000) / (100 * 1024));
+        println!("scan_secrets (SecureString, {} байт): {per:?}", text.len());
+        assert!(per <= budget, "{} байт: {per:?} > {budget:?}", text.len());
     }
 }
 

@@ -107,36 +107,120 @@ pub fn set_claude(j: &mut J, tokens: u64) -> Result<(), String> {
     Ok(())
 }
 
+const CODEX_PROMPT_RU_V1: &str = "Ты сжимаешь разговор агента в сводку для модели, которая продолжит работу. Сводка короткая: цель пользователя, принятые решения и ограничения, что сделано и что осталось, открытые вопросы, следующий шаг. Ход работы подробно не пересказывай: состояние работы (задачи с next_step, решения, ловушки, итог прошлой работы) хранит память ZeroAIMemory и после сжатия передаст его сама. Ссылки на записи памяти (k:…, i:…, c:…, n:…), пути файлов и точные команды сохрани дословно.";
+const CODEX_PROMPT_EN_V1: &str = "You are compacting an agent conversation into a handoff summary for the model that continues the work. Keep it short: the user's goal, decisions and constraints, what is done and what remains, open questions, the next step. Do not retell the work in detail: the ZeroAIMemory memory keeps the work state (tasks with next_step, decisions, gotchas, recent work) and hands it over after compaction by itself. Keep memory references (k:…, i:…, c:…, n:…), file paths and exact commands verbatim.";
+const CODEX_PROMPT_RU: &str = "Ты сжимаешь разговор агента в сводку для модели, которая продолжит работу. Сводка для продолжения работы — короткая (до 2500 знаков), по убыванию важности: 1) цель пользователя и ограничения; 2) «Задача на момент ЧЧ:ММ UTC»: что сделано, что идёт, следующий шаг — это состояние на момент сжатия, а не новое поручение; 3) решения — каждое с причиной («потому что …»); 4) дословно: пути файлов со строкой, команды, точный текст ошибок, числа вместе с тем, что они значат; 5) открытые вопросы человеку. Слова человека в кавычках — только дословно и с указанием сообщения, иначе пометь «(пересказ)». Ход рассуждений, вывод инструментов и отвергнутые гипотезы отбрось, но одной строкой «Отброшено: …» назови, что именно. Ссылки на записи памяти (k:…, i:…, c:…, n:…) сохрани дословно: подробности работы память ZeroAIMemory передаст после сжатия сама. Не подражай стилю прежних сводок.";
+const CODEX_PROMPT_EN: &str = "You are compacting an agent conversation into a handoff summary for the model that continues the work. Keep the summary short (up to 2500 characters), in decreasing order of importance: 1) the user's goal and constraints; 2) \"Task as of HH:MM UTC\": what is done, what is in progress, the next step — this is the state at compaction time, not a new instruction; 3) decisions — each with its reason (\"because …\"); 4) verbatim: file paths with line numbers, commands, exact error text, numbers together with what they mean; 5) open questions for the user. Quoted user words must be verbatim and attributed to their message; otherwise mark them \"(paraphrase)\". Drop reasoning, tool output and rejected hypotheses, but name what was dropped in one line \"Dropped: …\". Keep memory references (k:…, i:…, c:…, n:…) verbatim: ZeroAIMemory will provide the work details after compaction itself. Do not imitate the style of previous summaries.";
+
+/// Все выпущенные инструкции Codex, старые первыми: список только пополняется. Последняя пара —
+/// текущие RU/EN; прежние нужны, чтобы отличить обновляемый текст zam от пользовательского.
+pub const CODEX_PROMPTS_PREV: &[(&str, &str)] = &[
+    (CODEX_PROMPT_RU_V1, CODEX_PROMPT_EN_V1),
+    (CODEX_PROMPT_RU, CODEX_PROMPT_EN),
+];
+
 /// Инструкция сводки Codex (`compact_prompt` заменяет его собственную): `lang` — язык блока.
 pub fn codex_prompt(lang: &str) -> &'static str {
-    if lang == "en" {
-        "You are compacting an agent conversation into a handoff summary for the model that \
-         continues the work. Keep it short: the user's goal, decisions and constraints, what is \
-         done and what remains, open questions, the next step. Do not retell the work in detail: \
-         the ZeroAIMemory memory keeps the work state (tasks with next_step, decisions, gotchas, \
-         recent work) and hands it over after compaction by itself. Keep memory references (k:…, \
-         i:…, c:…, n:…), file paths and exact commands verbatim."
-    } else {
-        "Ты сжимаешь разговор агента в сводку для модели, которая продолжит работу. Сводка \
-         короткая: цель пользователя, принятые решения и ограничения, что сделано и что осталось, \
-         открытые вопросы, следующий шаг. Ход работы подробно не пересказывай: состояние работы \
-         (задачи с next_step, решения, ловушки, итог прошлой работы) хранит память ZeroAIMemory и \
-         после сжатия передаст его сама. Ссылки на записи памяти (k:…, i:…, c:…, n:…), пути \
-         файлов и точные команды сохрани дословно."
-    }
+    let (ru, en) = CODEX_PROMPTS_PREV[CODEX_PROMPTS_PREV.len() - 1];
+    if lang == "en" { en } else { ru }
 }
 
-/// Проектный `.codex/config.toml` с порогом `tokens` и инструкцией сводки `prompt` (см. модуль);
-/// ключи уже такие — прежний текст.
+fn prompt_norm(s: &str) -> String {
+    s.replace("\r\n", "\n").trim().to_string()
+}
+
+/// Выпущенный текст и его язык; сравнение — после нормализации CRLF и trim самим TOML-парсером.
+fn released_prompt(s: &str) -> Option<(usize, bool)> {
+    let s = prompt_norm(s);
+    CODEX_PROMPTS_PREV
+        .iter()
+        .enumerate()
+        .find_map(|(i, (ru, en))| {
+            if s == prompt_norm(ru) {
+                Some((i, true))
+            } else if s == prompt_norm(en) {
+                Some((i, false))
+            } else {
+                None
+            }
+        })
+}
+
+/// У `compact_prompt` свой текст, который `zam init --compact` не должен заменять.
+pub fn codex_prompt_custom(existing: Option<&str>) -> bool {
+    let Some(old) = existing else { return false };
+    let (_, body, _) = split(old);
+    let Ok(doc) = parse_doc(body) else {
+        return false;
+    };
+    doc.get(CODEX_PROMPT_KEY)
+        .and_then(Item::as_str)
+        .is_some_and(|s| released_prompt(s).is_none())
+}
+
+/// Автообновление только ранее выпущенного текста, на текущий того же языка. Текущий,
+/// пользовательский и отсутствующий `compact_prompt` не дают записи; прочий файл не меняется.
+pub fn codex_prompt_migrate(existing: &str) -> Result<Option<String>, String> {
+    let (bom, body, crlf) = split(existing);
+    let mut doc = parse_doc(body)?;
+    let Some(old) = doc.get(CODEX_PROMPT_KEY).and_then(Item::as_str) else {
+        return Ok(None);
+    };
+    let Some((version, russian)) = released_prompt(old) else {
+        return Ok(None);
+    };
+    if version + 1 == CODEX_PROMPTS_PREV.len() {
+        return Ok(None);
+    }
+    let (ru, en) = CODEX_PROMPTS_PREV[CODEX_PROMPTS_PREV.len() - 1];
+    let key = doc
+        .as_table()
+        .get_key_value(CODEX_PROMPT_KEY)
+        .map(|(key, _)| key.clone());
+    let decor = doc
+        .get(CODEX_PROMPT_KEY)
+        .and_then(Item::as_value)
+        .map(|v| v.decor().clone());
+    let mut value = Value::from(if russian { ru } else { en });
+    if let Some(decor) = decor {
+        *value.decor_mut() = decor;
+    }
+    if let Some(key) = key {
+        doc.as_table_mut()
+            .insert_formatted(&key, Item::Value(value));
+    } else {
+        doc.insert(CODEX_PROMPT_KEY, Item::Value(value));
+    }
+    Ok(Some(join(bom, &doc, crlf)))
+}
+
+/// Проектный `.codex/config.toml` с порогом `tokens` и инструкцией сводки `prompt` (см. модуль).
+/// Отсутствующая инструкция добавляется, выпущенная zam обновляется на том же языке,
+/// пользовательская сохраняется; пороги обновляются независимо от неё.
 pub fn codex_merge(existing: Option<&str>, tokens: u64, prompt: &str) -> Result<String, String> {
     let old = existing.unwrap_or("");
     let (bom, body, crlf) = split(old);
     let mut doc = parse_doc(body)?;
-    let want: [(&str, Value); 3] = [
+    let mut want: Vec<(&str, Value)> = vec![
         (CODEX_LIMIT_KEY, Value::from(tokens as i64)),
         (CODEX_PERCENT_KEY, Value::from(codex_percent(tokens) as i64)),
-        (CODEX_PROMPT_KEY, Value::from(prompt)),
     ];
+    match doc.get(CODEX_PROMPT_KEY) {
+        None => want.push((CODEX_PROMPT_KEY, Value::from(prompt))),
+        Some(item) => {
+            let value = item
+                .as_value()
+                .ok_or_else(|| format!("{CODEX_PROMPT_KEY} — таблица, а не значение"))?;
+            if let Some(s) = value.as_str()
+                && let Some((_, russian)) = released_prompt(s)
+            {
+                want.push((
+                    CODEX_PROMPT_KEY,
+                    Value::from(codex_prompt(if russian { "ru" } else { "en" })),
+                ));
+            }
+        }
+    }
     let same = want.iter().all(|(k, v)| {
         doc.get(k)
             .and_then(Item::as_value)
@@ -263,6 +347,62 @@ mod tests {
             "{crlf:?}"
         );
         assert!(codex_merge(Some("x = ["), 150_000, "s").is_err());
+    }
+
+    #[test]
+    fn codex_released_prompts_migrate_but_custom_stays() {
+        use sha2::{Digest, Sha256};
+
+        assert_eq!(
+            CODEX_PROMPTS_PREV.last(),
+            Some(&(CODEX_PROMPT_RU, CODEX_PROMPT_EN))
+        );
+        assert_eq!(codex_prompt("ru"), CODEX_PROMPT_RU);
+        assert_eq!(codex_prompt("en"), CODEX_PROMPT_EN);
+        for (ru, en) in CODEX_PROMPTS_PREV {
+            assert!(ru.chars().count() <= 2500 && en.chars().count() <= 2500);
+        }
+        assert_eq!(
+            format!("{:x}", Sha256::digest(CODEX_PROMPT_RU_V1)),
+            "e4aac86169d27ab1910b0a45a3305b650c4f813b9a07f4d155952c8d86c1c379"
+        );
+        assert_eq!(
+            format!("{:x}", Sha256::digest(CODEX_PROMPT_EN_V1)),
+            "803e1abedbc61fda5ce146aea61f6d31b19e823fbc53d7057b3ddc727bf72235"
+        );
+
+        for (old, current) in [
+            (CODEX_PROMPT_RU_V1, CODEX_PROMPT_RU),
+            (CODEX_PROMPT_EN_V1, CODEX_PROMPT_EN),
+        ] {
+            let old = format!(
+                "# оставить\ncompact_prompt = {} # тоже оставить\nmodel = \"gpt\"\n",
+                Value::from(old)
+            );
+            let new = codex_prompt_migrate(&old).unwrap().unwrap();
+            let doc: toml::Table = toml::from_str(&new).unwrap();
+            assert_eq!(doc[CODEX_PROMPT_KEY].as_str(), Some(current));
+            assert_eq!(doc["model"].as_str(), Some("gpt"));
+            assert!(new.starts_with("# оставить\n"), "{new:?}");
+            assert!(new.contains("# тоже оставить\n"), "{new:?}");
+            assert_eq!(codex_prompt_migrate(&new).unwrap(), None);
+            assert!(!codex_prompt_custom(Some(&old)));
+        }
+        let custom = format!(
+            "compact_prompt = \"{}\"\nmodel = \"gpt\"\n",
+            CODEX_PROMPT_RU_V1.replace("Сводка короткая", "Сводка особая")
+        );
+        assert!(codex_prompt_custom(Some(&custom)));
+        assert_eq!(codex_prompt_migrate(&custom).unwrap(), None);
+        let merged = codex_merge(Some(&custom), 150_000, CODEX_PROMPT_RU).unwrap();
+        let doc: toml::Table = toml::from_str(&merged).unwrap();
+        assert_eq!(
+            doc[CODEX_PROMPT_KEY].as_str().unwrap(),
+            CODEX_PROMPT_RU_V1.replace("Сводка короткая", "Сводка особая")
+        );
+        assert_eq!(doc[CODEX_LIMIT_KEY].as_integer(), Some(150_000));
+        assert_eq!(codex_prompt_migrate("model = \"gpt\"\n").unwrap(), None);
+        assert!(!codex_prompt_custom(Some("model = \"gpt\"\n")));
     }
 
     /// Kimi: порог — в `overrides` модели `default_model` (таблица создаётся), прочее на месте;

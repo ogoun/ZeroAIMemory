@@ -37,6 +37,8 @@ pub struct Term<'a> {
     pub body_file: Option<&'a Path>,
     pub area: Option<&'a str>,
     pub solution: Option<&'a str>,
+    pub scope: Option<&'a str>,
+    pub share_reason: Option<&'a str>,
     pub key: Option<&'a str>,
 }
 
@@ -336,9 +338,44 @@ fn explain_term_conflict(e: CliError) -> CliError {
 
 /// `zam log term`.
 pub fn term(ctx: &Ctx, o: &Term) -> Result<(), CliError> {
-    let guid = solution_guid(ctx, o.solution)?;
+    let team = o.scope == Some("team");
+    let share_reason = if team {
+        Some(
+            o.share_reason
+                .filter(|r| !r.trim().is_empty())
+                .ok_or_else(|| {
+                    CliError::input("--scope team требует --share-reason (20–2000 символов)")
+                })?,
+        )
+    } else {
+        None
+    };
+    let guid = if matches!(o.scope, Some("global" | "team")) {
+        "knowledge".to_string()
+    } else {
+        solution_guid(ctx, o.solution)?
+    };
     let body = read_body(o.body_file, "--body-file")?;
     let req = term_body(o, &body);
+    if let Some(reason) = share_reason {
+        let mut headers = Vec::new();
+        if let Some(key) = o.key {
+            headers.push(("Idempotency-Key", key));
+        }
+        if let Some(area) = o.area {
+            headers.push(("X-Zam-Area", area));
+        }
+        let response = ctx
+            .client
+            .post_json_with("/spaces/knowledge/entries", &req, &headers)
+            .map_err(explain_term_conflict)?;
+        let created = response.status().as_u16() == 201;
+        let entry = crate::client::read_json(response)?;
+        if created {
+            ctx.note_write("term");
+        }
+        return super::team::share_created(ctx, &entry, created, reason);
+    }
     post_entry(ctx, &guid, &req, o.key, o.area).map_err(explain_term_conflict)
 }
 
@@ -418,6 +455,8 @@ mod tests {
             body_file: None,
             area: None,
             solution: None,
+            scope: None,
+            share_reason: None,
             key: None,
         };
         let b = term_body(&o, "подробности");

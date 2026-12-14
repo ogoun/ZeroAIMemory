@@ -89,19 +89,24 @@ pub fn toml_key(parts: &[&str]) -> String {
         .join(".")
 }
 
+/// Текущее значение ключа TOML без изменения документа.
+pub fn toml_get(doc: &DocumentMut, key: &str) -> Option<String> {
+    let path = key_path(key)?;
+    let (last, parents) = path.split_last()?;
+    let mut t: &dyn TableLike = doc.as_table();
+    for p in parents {
+        t = t.get(p)?.as_table_like()?;
+    }
+    let item = t.get(last)?;
+    match item.as_str() {
+        Some(s) => Some(s.to_string()),
+        None => Some(table_sha(item)),
+    }
+}
+
 impl Keys for TomlKeys<'_> {
     fn get(&self, key: &str) -> Option<String> {
-        let path = key_path(key)?;
-        let (last, parents) = path.split_last()?;
-        let mut t: &dyn TableLike = self.0.as_table();
-        for p in parents {
-            t = t.get(p)?.as_table_like()?;
-        }
-        let item = t.get(last)?;
-        match item.as_str() {
-            Some(s) => Some(s.to_string()),
-            None => Some(table_sha(item)),
-        }
+        toml_get(self.0, key)
     }
 
     fn restore(&mut self, key: &str, saved: Option<&str>) -> bool {

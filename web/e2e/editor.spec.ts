@@ -267,7 +267,7 @@ test('CRLF: сохранение не меняет переводы строк',
   expect(problems, problems.join('\n')).toEqual([]);
 });
 
-test('вложение: «Прикрепить файл», уход с несохранёнными правками', async ({ page }) => {
+test('вложение: окно «Прикрепить файлы», уход с несохранёнными правками', async ({ page }) => {
   const problems = watch(page);
   const uid = await login(page);
   const a = await api();
@@ -283,7 +283,11 @@ test('вложение: «Прикрепить файл», уход с несо�
   );
   const input = page.locator('.editor input[type="file"]');
   await input.setInputFiles({ name: 'точка e2e.png', mimeType: 'image/png', buffer: png });
-  await expect(page.locator('.editor .state')).toHaveText('Файл «точка e2e.png» прикреплён');
+  let attachDialog = page.getByRole('dialog', { name: 'Прикрепить файлы' });
+  await attachDialog.getByLabel('Распознать текст').uncheck();
+  await attachDialog.getByRole('button', { name: 'Прикрепить', exact: true }).click();
+  await expect(attachDialog.getByText('Готово', { exact: true })).toBeVisible();
+  await attachDialog.getByRole('button', { name: 'Закрыть' }).click();
   await expect(editorContent(page)).toContainText('![точка e2e.png](_attachments/');
   const img = page.locator('.editor .preview img[alt="точка e2e.png"]');
   await expect
@@ -292,7 +296,10 @@ test('вложение: «Прикрепить файл», уход с несо�
   // не медиа — обычная ссылка
   await page.keyboard.press('Enter');
   await input.setInputFiles({ name: 'заметки.txt', mimeType: 'text/plain', buffer: Buffer.from('текст') });
-  await expect(page.locator('.editor .state')).toHaveText('Файл «заметки.txt» прикреплён');
+  await attachDialog.getByLabel('Распознать текст').uncheck();
+  await attachDialog.getByRole('button', { name: 'Прикрепить', exact: true }).click();
+  await expect(attachDialog.getByText('Готово', { exact: true })).toBeVisible();
+  await attachDialog.getByRole('button', { name: 'Закрыть' }).click();
   await expect(editorContent(page)).toContainText('[заметки.txt](_attachments/');
   await expect(editorContent(page)).not.toContainText('![заметки.txt]');
 
@@ -322,7 +329,10 @@ test('вложение: «Прикрепить файл», уход с несо�
     clientX: box.x + 4,
     clientY: box.y + box.height / 2,
   });
-  await expect(page.locator('.editor .state')).toHaveText('Файл «сброс.txt» прикреплён');
+  for (const box of await attachDialog.getByLabel('Распознать текст').all()) await box.uncheck();
+  await attachDialog.getByRole('button', { name: 'Начать все' }).click();
+  await expect(attachDialog.getByText('Готово', { exact: true })).toHaveCount(2);
+  await attachDialog.getByRole('button', { name: 'Закрыть' }).click();
   const lines = page.locator('.editor .cm-line');
   await expect(lines.filter({ hasText: /^!\[сброс\.png\]\(_attachments\/[0-9a-f]{16}\/сброс\.png\)$/ })).toHaveCount(1);
   await expect(lines.filter({ hasText: /^\[сброс\.txt\]\(_attachments\/[0-9a-f]{16}\/сброс\.txt\)$/ })).toHaveCount(1);
@@ -338,7 +348,10 @@ test('вложение: «Прикрепить файл», уход с несо�
   await editorContent(page).evaluate((el, dt) => {
     el.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
   }, pasted);
-  await expect(page.locator('.editor .state')).toHaveText('Файл «вставка.png» прикреплён');
+  await attachDialog.getByLabel('Распознать текст').uncheck();
+  await attachDialog.getByRole('button', { name: 'Прикрепить', exact: true }).click();
+  await expect(attachDialog.getByText('Готово', { exact: true })).toBeVisible();
+  await attachDialog.getByRole('button', { name: 'Закрыть' }).click();
   await expect(lines.last()).toHaveText(/^!\[вставка\.png\]\(_attachments\/[0-9a-f]{16}\/вставка\.png\)$/);
 
   // уход по дереву с несохранёнными правками: «остаться», затем «уйти»
@@ -367,6 +380,71 @@ test('вложение: «Прикрепить файл», уход с несо�
   // правки не сохранены: ревизия прежняя
   expect(await rawText(a, n.id)).toBe('# Вложения\n\n');
 
+  await a.dispose();
+  expect(problems, problems.join('\n')).toEqual([]);
+});
+
+test('распознавание: маркер заменяется без потери правок и ложного конфликта', async ({ page }) => {
+  const problems = watch(page);
+  const uid = await login(page);
+  const a = await api();
+  const n = await createNote(a, `E2E/Распознавание ${Date.now()}`, '# Распознавание\n\n');
+  const id = '01M9TESTRECOGNIZE0000000001';
+  const marker = `⟪zam-recognize:${id}⟫`;
+  const job = {
+    id,
+    node: n.id,
+    space: 'knowledge',
+    filename: 'скан.png',
+    kind: 'image',
+    sha256: 'abc',
+    size: 3,
+    keep_original: false,
+    append: true,
+    pages_total: 1,
+    pages_done: 1,
+    pages_failed: 0,
+    state: 'inserted',
+    reason: null,
+    rev_inserted: 3,
+    marker,
+  };
+  await page.route(`**/api/v1/nodes/${n.id}/recognize?*`, async (route) => {
+    expect(route.request().url()).toContain('keep_original=false');
+    expect(route.request().url()).toContain('insert=false');
+    await putNote(a, n.id, 1, `# Распознавание\n\n${marker}`);
+    await route.fulfill({ status: 202, contentType: 'application/json', body: JSON.stringify({ ...job, state: 'running' }) });
+  });
+  let inserted = false;
+  await page.route(`**/api/v1/spaces/knowledge/recognize/${id}`, async (route) => {
+    if (!inserted) {
+      await putNote(a, n.id, 2, '# Распознавание\n\nРаспознанная строка');
+      inserted = true;
+    }
+    await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(job) });
+  });
+  await page.route(`**/api/v1/spaces/knowledge/recognize/${id}/markdown`, async (route) => {
+    await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ markdown: 'Распознанная строка' }) });
+  });
+  await page.goto(`${base()}#/u/${uid}/s/knowledge/n/${n.id}`);
+  await openEditor(page, 1);
+  await typeAtEnd(page, '');
+  await page.locator('.editor input[type="file"]').setInputFiles({
+    name: 'скан.png',
+    mimeType: 'image/png',
+    buffer: Buffer.from('png'),
+  });
+  const dlg = page.getByRole('dialog', { name: 'Прикрепить файлы' });
+  await dlg.getByRole('button', { name: 'Распознать', exact: true }).click();
+  await expect(editorContent(page)).toContainText(marker);
+  await dlg.getByRole('button', { name: 'Закрыть' }).click();
+  await typeAtEnd(page, '\n', 'моя правка');
+  await expect(editorContent(page)).toContainText('Распознанная строка');
+  await expect(editorContent(page)).not.toContainText(marker);
+  await expect(editorContent(page)).toContainText('моя правка');
+  await page.keyboard.press('Control+s');
+  await expect(page.locator('.editor .state')).toHaveText('Сохранено: ревизия 4');
+  expect(await rawText(a, n.id)).toContain('Распознанная строка\nмоя правка');
   await a.dispose();
   expect(problems, problems.join('\n')).toEqual([]);
 });

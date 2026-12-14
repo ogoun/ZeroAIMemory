@@ -90,6 +90,7 @@ test('doc_import_parse_preview', () => {
     chars: 0,
     preview: '',
     warnings: [],
+    recognize: false,
   });
   assert.throws(() => parsePreview({ files: [] }), /не по контракту/);
   assert.throws(() => parsePreview(null), /не по контракту/);
@@ -197,13 +198,14 @@ test('doc_import_title_errors', () => {
 test('doc_import_commit_groups', () => {
   const a = ready(1, 'А', 'tok1', 0);
   const b = ready(2, '  Б  в ', 'tok1', 1);
+  b.recognize = true;
   const c = ready(3, 'В', 'tok2', 0);
   const stale = ready(4, 'Г', 'tok3', 0);
   stale.token = null;
   const w = newItem(5, { name: 'ждёт.md', size: 1 });
   const g = commitGroups([a, b, c, stale, w], 'Проекты/Отчёты', true);
   assert.deepEqual(g, [
-    { keys: [1, 2], body: { token: 'tok1', folder: 'Проекты/Отчёты', attach_original: true, items: [{ i: 0, title: 'А' }, { i: 1, title: 'Б в' }] } },
+    { keys: [1, 2], body: { token: 'tok1', folder: 'Проекты/Отчёты', attach_original: true, items: [{ i: 0, title: 'А' }, { i: 1, title: 'Б в', recognize: true }] } },
     { keys: [3], body: { token: 'tok2', folder: 'Проекты/Отчёты', attach_original: true, items: [{ i: 0, title: 'В' }] } },
   ]);
   // израсходованный токен — повторный анализ перед commit

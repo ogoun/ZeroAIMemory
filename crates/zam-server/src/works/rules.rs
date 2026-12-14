@@ -544,7 +544,7 @@ fn has_pipe_to_shell(lower: &str) -> bool {
 /// Есть ли в тексте команды shell (пометка карточки для человека, §6.7 п. 4; отказом не служит
 /// — решает человек): строка-приглашение `$ …` или `PS> …`, конвейер в оболочку
 /// (`curl … | sh`, `wget … | bash`, `iwr … | iex`), команды запуска и загрузки
-/// ([`SHELL_PHRASES`]: `cmd /c`, `powershell` (и `-EncodedCommand`), `bash -c`, `curl`, `wget`,
+/// (`SHELL_PHRASES`: `cmd /c`, `powershell` (и `-EncodedCommand`), `bash -c`, `curl`, `wget`,
 /// `iex`/`Invoke-Expression`, `rm -rf`, `chmod +x`, `sudo`, …) — в том числе внутри
 /// однострочного `` `кода` `` (финальное ревью M7.3, Minor 11: правило — L1 каждой сессии всех
 /// агентов, пометка — главная подсказка человеку).
@@ -800,7 +800,7 @@ pub async fn similar_rules(
 
 /// Пересечение с правилом для показа человеку (M7.7 §13.3, доработка 14): dense-косинус не ниже.
 pub const OVERLAP_VECTOR_MIN: f32 = 0.60;
-/// То же без модели: коэффициент Дайса значимых слов (основы до [`STEM_CHARS`] букв) не ниже.
+/// То же без модели: коэффициент Дайса значимых слов (основы до `STEM_CHARS` букв) не ниже.
 pub const OVERLAP_WORDS_MIN: f32 = 0.25;
 /// Пересекающихся правил в карточке — не больше.
 pub const OVERLAP_MAX: usize = 3;
@@ -975,12 +975,14 @@ pub async fn rules_tokens(
     Ok((now, after))
 }
 
-/// Сообщение ревизии принятой заметки (решение координатора 60): «из предложения o:<id>
-/// (model:<имя> | сессия <id>)»; автор без сессии — «агент».
+/// Сообщение ревизии принятой заметки (решение координатора 60): «из предложения o:`<id>`
+/// (model:<имя> | сессия `<id>`)»; автор без сессии — «агент».
 pub fn origin_message(p: &pr::Proposal) -> String {
     let who = match (p.author_kind, p.author.as_deref(), p.session_id.as_deref()) {
         (ProposalAuthor::Model, Some(a), _) => a.to_string(),
         (ProposalAuthor::Model, None, _) => "model".to_string(),
+        (ProposalAuthor::Human, Some(a), _) if !a.is_empty() => a.to_string(),
+        (ProposalAuthor::Human, _, _) => "человек".to_string(),
         (ProposalAuthor::Agent, _, Some(s)) => format!("сессия {s}"),
         (ProposalAuthor::Agent, Some(a), None) if !a.is_empty() => format!("сессия {a}"),
         (ProposalAuthor::Agent, _, None) => "агент".to_string(),
@@ -1205,12 +1207,15 @@ pub async fn item_projects(
 
 /// Запись контекста пакета (`n="0"`): действующие заметки Rules, затем правила проектов `projects`
 /// (решения источников пакета, `(пространство, имя)`; M9.1 §8.8) строками `- проект «<имя>»:
-/// <путь правила>` — всего до [`RULES_TITLES_MAX`] (доля правил проектов —
+/// <путь правила>` — всего до [`RULES_TITLES_MAX`] (числовая доля правил проектов —
 /// [`PROJECT_RULES_SHARE_MAX`]), в пределе `min(budget / CONTEXT_BUDGET_SHARE,
 /// CONTEXT_MAX_TOKENS)` токенов **всей записи** (ревью r2, Minor 1: запрошенный бюджет пакета
-/// контекст не съедает): сначала пути — пока помещаются, хвост — строкой «ещё правил: N» (и не
-/// вошедшие в список); затем L0 (до [`CONTEXT_L0_MAX_CHARS`]) — пока помещаются. Маска — до
-/// обрезки L0 и на весь текст (вид агента). Правил нет или не помещается даже заголовок — `None`.
+/// контекст не съедает). До половины токенового предела сначала резервируется под пути правил
+/// проектов, затем остаток заполняют Rules: длинные общие правила не вытесняют проектные. Вывод
+/// остаётся в порядке Rules → проекты; хвост — строкой «ещё правил: N» (и не вошедшие в список);
+/// затем L0 (до [`CONTEXT_L0_MAX_CHARS`]) — пока помещаются, с тем же приоритетом проектов. Маска
+/// — до обрезки L0 и на весь текст (вид агента). Правил нет или не помещается даже заголовок —
+/// `None`.
 pub async fn context(
     db: &Db,
     rules: Id,
@@ -1273,20 +1278,23 @@ pub async fn context(
         signals: Vec::new(),
         refs: Vec::new(),
     };
-    // токены записи целиком (как она уйдёт в пакет); `shown` — строк, `full` — с L0
-    let size = |shown: usize, full: &[bool]| {
-        let mut text: Vec<&str> = lines[..shown]
+    // токены записи целиком (как она уйдёт в пакет); `selected` — строки пути, `full` — с L0.
+    // Выбор идёт не префиксом: сначала резервируется токенная доля правил проектов, а вывод
+    // остаётся в прежнем порядке — Rules, затем проекты.
+    let size = |selected: &[bool], full: &[bool]| {
+        let mut text: Vec<&str> = lines
             .iter()
-            .zip(full)
-            .map(|((p, l), f)| {
-                if *f {
+            .enumerate()
+            .filter(|(i, _)| selected[*i])
+            .map(|(i, (p, l))| {
+                if full[i] {
                     l.as_deref().unwrap_or(p)
                 } else {
                     p.as_str()
                 }
             })
             .collect();
-        let rest = lines.len() - shown + hidden;
+        let rest = selected.iter().filter(|&&s| !s).count() + hidden;
         let tail = (rest > 0).then(|| format!("- ещё правил: {rest}"));
         if let Some(t) = &tail {
             text.push(t);
@@ -1295,23 +1303,60 @@ pub async fn context(
         let tokens = zam_store::count_tokens(&super::package::record(0, &candidate(text.clone())));
         (tokens, text)
     };
-    let mut shown = 0;
+    let mut selected = vec![false; lines.len()];
     let mut full = vec![false; lines.len()];
-    while shown < lines.len() && size(shown + 1, &full).0 <= cap {
-        shown += 1;
+    let project_from = take_general;
+    // До половины предела — правилам проектов. Поэтому длинные пути и L0 общих Rules не могут
+    // вытеснить их все, хотя числовая доля `context_split` уже обеспечена.
+    for i in project_from..lines.len() {
+        selected[i] = true;
+        if size(&selected, &full).0 > cap / 2 {
+            selected[i] = false;
+            break;
+        }
     }
-    if shown == 0 && size(0, &full).0 > cap {
+    // При очень маленьком бюджете половина может не вместить даже заголовок записи; дай первому
+    // правилу проекта шанс занять весь предел до общих Rules.
+    if take_project > 0 && !selected[project_from..].iter().any(|&s| s) {
+        selected[project_from] = true;
+        if size(&selected, &full).0 > cap {
+            selected[project_from] = false;
+        }
+    }
+    // Общие Rules занимают остаток; после этого незанятый остаток могут использовать и следующие
+    // правила проектов сверх зарезервированной половины.
+    for i in 0..project_from {
+        selected[i] = true;
+        if size(&selected, &full).0 > cap {
+            selected[i] = false;
+            break;
+        }
+    }
+    for i in project_from..lines.len() {
+        if selected[i] {
+            continue;
+        }
+        selected[i] = true;
+        if size(&selected, &full).0 > cap {
+            selected[i] = false;
+            break;
+        }
+    }
+    if !selected.iter().any(|&s| s) && size(&selected, &full).0 > cap {
         return Ok(None);
     }
-    let with_l0: Vec<usize> = (0..shown).filter(|&i| lines[i].1.is_some()).collect();
-    for i in with_l0 {
+    // L0 добавляется в том же приоритете: сначала выбранным правилам проектов, затем Rules.
+    for i in (project_from..lines.len()).chain(0..project_from) {
+        if !selected[i] || lines[i].1.is_none() {
+            continue;
+        }
         full[i] = true;
-        if size(shown, &full).0 > cap {
+        if size(&selected, &full).0 > cap {
             full[i] = false;
             break;
         }
     }
-    Ok(Some(candidate(size(shown, &full).1)))
+    Ok(Some(candidate(size(&selected, &full).1)))
 }
 
 /// Доля правил проектов в списке контекста пакета (`n="0"`), строк: до неё правилам проектов

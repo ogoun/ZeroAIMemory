@@ -15,8 +15,10 @@
 //! 3. **Экстрактивные выдержки** ([`rank`]): первые фрагменты режутся на предложения и строки,
 //!    счёт — уникальные ключи, MUST, близость; выдержка — 1–3 лучших предложения дословно; квота
 //!    листов на заметку, дедуп; порог выдачи и «уверенный первый».
-//! 4. **Вердикт модели** ([`engine`], [`prompts`], [`plan`]): до 5 выдержек с подсвеченными
-//!    ключами → номера нужных (≈10 токенов ответа); уверенного первого модель не снимает; не
+//! 4. **Вердикт модели** ([`engine`], [`prompts`], [`plan`]): до 4 выдержек профиля v2 с
+//!    реранкером и до 18 без него (до 5 у профиля M8.4) с подсвеченными ключами → номера нужных
+//!    (≈10 токенов ответа); уверенного
+//!    первого модель не снимает; не
 //!    ответила или не уложилась — детерминированный выбор, итог [`Outcome::Fallback`].
 //!
 //! - [`settings`] — настройки пользователя `preprocess.*` и действующий режим;
@@ -47,9 +49,86 @@ use zam_core::TargetRef;
 
 /// Промпт `deep`, байт (§3: до 16 КиБ; длиннее — начало по границе символа).
 pub const PROMPT_MAX_BYTES: usize = 16 * 1024;
-/// Обращений к модели за запрос — не больше: один вердикт по выдержкам (контекст ≈ 500–800
-/// токенов — на локальной модели владельца 1–3 с; спецификация §5 — не больше 24 000).
-pub const CALLS_MAX: usize = 1;
+/// Обращений к модели за запрос — не больше с учётом одного разрешённого повтора после 502/503/504.
+pub const CALLS_MAX: usize = 2;
+
+/// Профиль справки локальной модели. `M84` нужен для сопоставимых замеров, `V2` — действующий.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Profile {
+    M84,
+    #[default]
+    V2,
+}
+
+impl Profile {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "m8.4" => Some(Self::M84),
+            "v2" => Some(Self::V2),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::M84 => "m8.4",
+            Self::V2 => "v2",
+        }
+    }
+
+    pub fn params(self) -> ProfileParams {
+        match self {
+            Self::M84 => ProfileParams {
+                seed_top_k: 20,
+                search_budget: 16_000,
+                w_prompt: 1.0,
+                extract_top: 10,
+                shown_max: 5,
+                shown_no_rerank_max: 5,
+                strong_max: rank::STRONG_MAX,
+                attn_max: 0,
+                more_max: 0,
+                whole_max: 0,
+                score_weights: (0.4, 0.4, 0.2, 0.0),
+                structural: false,
+                correction_round: false,
+            },
+            Self::V2 => ProfileParams {
+                seed_top_k: 40,
+                search_budget: 32_000,
+                w_prompt: 2.0,
+                extract_top: 40,
+                shown_max: 4,
+                shown_no_rerank_max: 18,
+                strong_max: 1,
+                attn_max: 1,
+                more_max: 2,
+                whole_max: 0,
+                score_weights: (0.35, 0.35, 0.15, 0.15),
+                structural: true,
+                correction_round: true,
+            },
+        }
+    }
+}
+
+/// Числа профиля собраны в одном месте, чтобы реплей менял их без правки алгоритма.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ProfileParams {
+    pub seed_top_k: usize,
+    pub search_budget: usize,
+    pub w_prompt: f64,
+    pub extract_top: usize,
+    pub shown_max: usize,
+    pub shown_no_rerank_max: usize,
+    pub strong_max: usize,
+    pub attn_max: usize,
+    pub more_max: usize,
+    pub whole_max: usize,
+    pub score_weights: (f64, f64, f64, f64),
+    pub structural: bool,
+    pub correction_round: bool,
+}
 /// Вид строки журнала работ (`work_calls.kind`).
 pub const JOURNAL_KIND: &str = "preprocess";
 /// Префикс столбца `run` строки журнала: за ним — JSON сводки ([`client::RunSummary`]).
@@ -127,8 +206,16 @@ pub struct Evidence {
     pub cert: Option<String>,
     /// Фрагмент поиска (без маркеров подсветки).
     pub snippet: String,
-    /// Размер текста, токенов (0 — неизвестен).
+    /// Размер текста фрагмента, токенов (0 — неизвестен).
     pub tokens: usize,
+    /// Размер полной записи или текущей ревизии заметки, токенов (0 — неизвестен).
+    pub full_tokens: usize,
+    /// Поисковые каналы, которые вернули фрагмент: `fts`, `vector`, `trigram`.
+    pub sources: Vec<String>,
+    /// Дата обновления источника в формате поискового API.
+    pub updated_at: Option<String>,
+    /// Заметка из пространства Rules.
+    pub is_rules: bool,
     /// Текст фрагмента (маска секретов; у символа — строка карты).
     pub text: Option<String>,
     /// Листы фрагмента (`chunk_id`); у прочитанного целиком — пусто.
@@ -150,6 +237,10 @@ impl Evidence {
             cert: None,
             snippet: String::new(),
             tokens: 0,
+            full_tokens: 0,
+            sources: Vec::new(),
+            updated_at: None,
+            is_rules: false,
             text: None,
             chunk_ids: Vec::new(),
             seen: false,

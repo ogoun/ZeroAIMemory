@@ -631,6 +631,158 @@ fn claude_project_base_url_logged() {
     assert_eq!(count(), 4, "{}", s.hooks_log());
 }
 
+/// Текст `SessionStart` Kimi: до включения `additionalContext` хук оставляет stdout пустым и
+/// сохраняет дайджест в очереди сессии для первого `UserPromptSubmit`.
+fn kimi_start_text(s: &Sandbox, session: &str, o: &Output) -> String {
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(
+        o.stdout.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&o.stdout)
+    );
+    let start = format!("defer-{session}-");
+    let path = std::fs::read_dir(s.repo.join(".zeroaimemory/cache"))
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .find_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            name.strip_prefix(&start)
+                .filter(|rest| rest.len() == 13 && rest.ends_with(".json"))
+                .map(|_| e.path())
+        });
+    let Some(path) = path else {
+        return String::new();
+    };
+    let queue: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    queue
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|item| item["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Kimi Code сообщает фактическую модель в `SessionStart`: прямой алиас — одна видимая заметка и
+/// строка журнала после первой регистрации; повторный старт её не повторяет. Алиас `zam/…`,
+/// отсутствующая модель, `profile` без модели и выключенный агент предупреждения не дают.
+#[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release: нет тестовых подмен — настоящий надзиратель, HKCU или ZAM_TEST_* (см. шапку файла)"
+)]
+fn kimi_direct_model_warns_once() {
+    let _g = serial();
+    let s = Sandbox::new("kimi-direct-model");
+    write_agents(
+        &s.home,
+        &json!({"v":1,"agents":{"kimi-code":{"enabled":true}}}),
+    );
+    let (url, _) = common::stub(200, START_BODY, Duration::ZERO);
+    let start = |sess: &str, source: &str, extra: Value| {
+        let ev = s.ev(
+            "SessionStart",
+            sess,
+            json!({"source":source, "model":extra["model"], "profile":extra["profile"]}),
+        );
+        let (o, _) = s.hook_as("kimi", &url, "session-start", &ev);
+        kimi_start_text(&s, sess, &o)
+    };
+    let marker = "Kimi Code использует модель";
+    let count = || s.hooks_log().matches(marker).count();
+
+    let out = start(
+        "sess-kimi-direct",
+        "startup",
+        json!({"model":"kimi-code/k3.1-pro"}),
+    );
+    assert!(out.contains("мимо посредника"), "{out}");
+    assert!(out.contains("kimi-code/k3.1-pro"), "{out}");
+    assert!(out.contains("Чистая память"), "{out}");
+    assert!(
+        out.contains("kimi --session sess-kimi-direct -m zam/k3.1-pro"),
+        "{out}"
+    );
+    assert!(s.reg_of("kimi-code", "sess-kimi-direct").is_some());
+    assert_eq!(count(), 1, "{}", s.hooks_log());
+    let ev = s.ev(
+        "UserPromptSubmit",
+        "sess-kimi-direct",
+        json!({"prompt":[{"type":"text","text":"продолжай"}]}),
+    );
+    let (o, _) = s.hook_as("kimi", &url, "prompt", &ev);
+    let delivered = String::from_utf8(o.stdout).unwrap();
+    assert_eq!(delivered.matches(marker).count(), 1, "{delivered}");
+    let out = start(
+        "sess-kimi-direct",
+        "compact",
+        json!({"model":"kimi-code/k3.1-pro"}),
+    );
+    assert!(!out.contains(marker), "{out}");
+    assert_eq!(count(), 1, "{}", s.hooks_log());
+
+    for (sess, extra) in [
+        ("sess-kimi-zam", json!({"model":"zam/k3.1-pro"})),
+        ("sess-kimi-no-model", json!({})),
+        (
+            "sess-kimi-profile-only",
+            json!({"profile":"kimi-code/k3.1-pro"}),
+        ),
+    ] {
+        let out = start(sess, "startup", extra);
+        assert!(!out.contains(marker), "{sess}: {out}");
+        assert!(s.reg_of("kimi-code", sess).is_some(), "{sess}");
+    }
+    assert_eq!(count(), 1, "{}", s.hooks_log());
+
+    write_agents(
+        &s.home,
+        &json!({"v":1,"agents":{"kimi-code":{"enabled":false}}}),
+    );
+    let out = start(
+        "sess-kimi-disabled",
+        "startup",
+        json!({"model":"kimi-code/k3.1-pro"}),
+    );
+    assert!(!out.contains(marker), "{out}");
+    assert!(s.reg_of("kimi-code", "sess-kimi-disabled").is_none());
+    assert_eq!(count(), 1, "{}", s.hooks_log());
+}
+
+/// Контрольная группа: обход посредника остаётся в журнале, но не попадает в контекст агента.
+#[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release: нет тестовых подмен — настоящий надзиратель, HKCU или ZAM_TEST_* (см. шапку файла)"
+)]
+fn kimi_direct_model_holdout_is_quiet() {
+    const HELD: &str = r#"{"text":"","items":[],"warnings":[],"holdout":true,
+        "hooks":{"proxy":{"modes":{"default":"normal"},"available":["normal"]}}}"#;
+    let _g = serial();
+    let s = Sandbox::new("kimi-direct-holdout");
+    write_agents(
+        &s.home,
+        &json!({"v":1,"agents":{"kimi-code":{"enabled":true}}}),
+    );
+    let (url, _) = common::stub(200, HELD, Duration::ZERO);
+    let ev = s.ev(
+        "SessionStart",
+        "sess-kimi-held",
+        json!({"source":"startup", "model":"kimi-code/k3.1-pro"}),
+    );
+    let (o, _) = s.hook_as("kimi", &url, "session-start", &ev);
+    let out = kimi_start_text(&s, "sess-kimi-held", &o);
+    assert!(!out.contains("мимо посредника"), "{out}");
+    assert_eq!(
+        s.hooks_log().matches("Kimi Code использует модель").count(),
+        1,
+        "{}",
+        s.hooks_log()
+    );
+}
+
 /// Пар «без `agents.json`» и «с регистрацией» в попытке замера холодного старта ([`cold_start`];
 /// чётное: порядок ABBA идёт четвёрками).
 const COLD_PAIRS: usize = 20;

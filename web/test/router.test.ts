@@ -28,6 +28,13 @@ test('models_route', () => {
   assert.deepEqual(parse(href({ name: 'models', user: 'a b&c' })), { name: 'models', user: 'a b&c' });
 });
 
+test('team_routes', () => {
+  assert.deepEqual(parse('#/team'), { name: 'team' });
+  assert.equal(href({ name: 'team' }), '#/team');
+  assert.deepEqual(parse('#/admin/team'), { name: 'adminteam' });
+  assert.equal(href({ name: 'adminteam' }), '#/admin/team');
+});
+
 test('works_route_unchanged', () => {
   assert.deepEqual(parse('#/works'), { name: 'works', user: null });
   assert.deepEqual(parse('#/works?user=u1'), { name: 'works', user: 'u1' });

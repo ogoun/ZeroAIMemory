@@ -34,10 +34,14 @@
 
   /** Повтор разбора имеет смысл: неудача (кроме `too_large`) или частичный по сроку итог. */
   const retryable = (a: Attachment) =>
-    (a.extract_state === 'failed' && !tooLarge(a)) || (a.extract_state === 'done' && !!a.extract_partial);
+    (a.extract_state === 'failed' && !tooLarge(a)) ||
+    (a.extract_state === 'done' && !!a.extract_partial) ||
+    a.ocr_state === 'partial' ||
+    a.ocr_state === 'failed';
 
   /** Состояние строкой: частичный по сроку — своя метка; `too_large` — «повтор не поможет». */
   function stateLine(a: Attachment): string {
+    if (a.ocr_state) return stateText(a);
     if (a.extract_state === 'done' && a.extract_partial) {
       return `разобран не полностью: не уложился в срок${a.ocr_needed ? ' · нужно распознавание' : ''}`;
     }
@@ -49,7 +53,8 @@
     retrying = a.id;
     retryError = '';
     try {
-      const r = await retryAttachments(user, space, [a.id]);
+      const onlyOcr = a.ocr_state === 'partial' || a.ocr_state === 'failed';
+      const r = await retryAttachments(user, space, [a.id], onlyOcr);
       const skip = r.skipped.find((x) => x.id === a.id);
       retried[a.id] = !skip || skip.reason === 'pending' ? 'В очереди на разбор' : skipText(skip.reason);
     } catch (e) {
@@ -109,8 +114,8 @@
             {sizeText(a.size)} ·
             <span
               class="state"
-              class:failed={a.extract_state === 'failed'}
-              class:partial={a.extract_state === 'done' && !!a.extract_partial}
+              class:failed={a.extract_state === 'failed' || a.ocr_state === 'failed' || a.ocr_state === 'unavailable'}
+              class:partial={(a.extract_state === 'done' && !!a.extract_partial) || a.ocr_state === 'partial'}
               title={a.extract_error ? `Код причины: ${errorCode(a.extract_error)}` : undefined}>{stateLine(a)}</span
             >
           </span>

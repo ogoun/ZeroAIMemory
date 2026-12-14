@@ -9,11 +9,18 @@
 //!
 //! - **Ключи Codex и Kimi Code** — `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, `NO_PROXY` в любом
 //!   регистре; другие ключи файла не берутся и не хранятся. Каждый ключ — из `.env` агента, нет
-//!   его там — из окружения посредника. Ключ в `.env` с пустым значением — «без прокси»,
-//!   окружение не смотрится: `.env` ставит переменную поверх окружения.
+//!   его там — из окружения посредника. Ключ в `.env` с пустым значением не задаёт прокси и
+//!   закрывает только одноимённую переменную окружения: выбор продолжается со следующего ключа,
+//!   поэтому пустой `HTTPS_PROXY` не отключает `ALL_PROXY`.
 //! - **Регистр у Codex и Kimi Code [решение исполнителя M9.1]:** оба вида ключа в одном источнике —
-//!   сильнее верхний (`HTTPS_PROXY` над `https_proxy`), как у reqwest (Codex) и ureq; повтор ключа
-//!   в `.env` — сильнее последний (так ставит переменные Codex).
+//!   сильнее верхний (`HTTPS_PROXY` над `https_proxy`), повтор ключа в `.env` — сильнее последний.
+//!   Для Codex это подтверждено по reqwest (`NoProxy::from_env` сначала читает `NO_PROXY`,
+//!   <https://github.com/seanmonstar/reqwest/blob/master/src/proxy.rs>). Kimi Code использует httpx
+//!   и `urllib.request.getproxies`, где одновременное присутствие регистров зависит от порядка
+//!   окружения; детерминированный порядок здесь — явное правило посредника, а не заявленная
+//!   совместимость httpx. Пустое значение в `.env` закрывает ключ и не даёт взять окружение;
+//!   пустое значение из окружения после разбора — как отсутствующее (у reqwest пустой `NO_PROXY`
+//!   тоже не даёт исключений).
 //! - **Claude Code [решение контроллера M9.1]** — по документации Claude Code «Network
 //!   configuration» (<https://code.claude.com/docs/en/network-config>, проверена 2026-12-07):
 //!   - берутся только `https_proxy`, `HTTPS_PROXY`, `http_proxy`, `HTTP_PROXY`, `no_proxy`,
@@ -34,12 +41,20 @@
 //!   [`kimi_home`] и `init::codex_mcp::codex_home`, но без чтения окружения процесса — источник
 //!   проверяется тестами в песочнице. Окружение посредника снимает [`process_env`].
 //! - **[`proxy_for`]:** `https://` — `HTTPS_PROXY`, иначе `ALL_PROXY`; `http://` — `HTTP_PROXY`,
-//!   иначе `ALL_PROXY` (как curl, reqwest у Codex, httpx у Kimi Code; у Claude Code [`AgentNet`]
-//!   несёт один прокси в обоих ключах и без `ALL_PROXY`). Хост из `NO_PROXY` — напрямую: `*` —
-//!   всё; `example.com`, `.example.com` и `*.example.com` — сам домен и его поддомены (как
-//!   reqwest и curl ≥ 7.86); `хост:порт` — только этот порт (без порта в адресе — 80 или 443);
-//!   IP — точно; подсеть `10.0.0.0/8` — адреса IP из неё **[решение исполнителя M9.1]**; элементы
-//!   — через запятую или пробел. Регистр не важен.
+//!   иначе `ALL_PROXY` (у Claude Code [`AgentNet`] несёт один прокси в обоих ключах и без
+//!   `ALL_PROXY`). Хост из `NO_PROXY` — напрямую: `*` — всё; `example.com`, `.example.com` и
+//!   `*.example.com` — сам домен и его поддомены; `хост:порт` — только этот порт (без порта в
+//!   адресе — 80 или 443); IP — точно; подсеть `10.0.0.0/8` — адреса IP из неё; элементы — через
+//!   запятую или пробел. Регистр не важен.
+//!   **Это явно обозначенное расширение, а не общий стандарт трёх клиентов** (сверено 2026-12-13):
+//!   reqwest принимает CIDR и только одиночный `*` как wildcard; undici не принимает CIDR, а
+//!   `*.example.com` у него исключает только поддомены, не сам домен; httpx 0.28.1 отличает
+//!   `.example.com` от `example.com`, а обработка CIDR зависит от версии. Источники:
+//!   <https://docs.rs/reqwest/latest/reqwest/struct.NoProxy.html>,
+//!   <https://github.com/encode/httpx/blob/0.28.1/httpx/_utils.py>,
+//!   <https://undici.nodejs.org/api/EnvHttpProxyAgent>. Единый список посредника не сужен, чтобы не
+//!   ломать существующие настройки; несовпадение форм здесь зафиксировано вместо неверной ссылки
+//!   «как у всех агентов».
 //! - **`NO_PROXY` Claude Code — без добавки `zam proxy enable`** (§4.3, решение контроллера M9.1,
 //!   перенос из задачи 3): `enable` пишет `127.0.0.1,localhost` в `env.no_proxy` и `env.NO_PROXY`
 //!   настроек ([`ClaudeUndo`]; схема — `agents::claude`), прежние значения файла — в `saved`
@@ -172,17 +187,22 @@ fn http_proxy(p: &str) -> Result<ureq::Proxy, Unfit> {
     }
 }
 
-/// Окружение посредника для [`NetCache`]: ключи прокси (любой регистр) и каталоги агентов;
-/// переменные не в UTF-8 пропускаются.
+/// Окружение посредника для [`NetCache`]: ключи прокси (любой регистр) и каталоги агентов.
+/// Не-UTF-8 значение сохраняется с заменой повреждённых последовательностей: оно не должно молча
+/// исчезать и включать прямой путь вместо заданного прокси.
 pub fn process_env() -> Vec<(String, String)> {
     std::env::vars_os()
-        .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+        .filter_map(|(k, v)| env_pair(k, v))
         .filter(|(k, _)| {
             KEYS.iter()
                 .chain(DIR_VARS.iter())
                 .any(|n| k.eq_ignore_ascii_case(n))
         })
         .collect()
+}
+
+fn env_pair(k: std::ffi::OsString, v: std::ffi::OsString) -> Option<(String, String)> {
+    Some((k.into_string().ok()?, v.to_string_lossy().into_owned()))
 }
 
 /// Переменная `name` среди пар `vars` (окружение или `env` настроек Claude Code — модуль): имя —
@@ -754,7 +774,8 @@ pub struct NetCache {
     env: Vec<(String, String)>,
     /// Каталог посредника (журнал).
     paths: ProxyPaths,
-    state: Mutex<NetState>,
+    /// Состояния по агентам: чтение и разбор файла одного агента не блокируют остальных.
+    state: [Mutex<NetState>; 3],
 }
 
 /// Состояние [`NetCache`].
@@ -798,6 +819,14 @@ fn settled(stamp: &Stamp, read_at: SystemTime) -> bool {
     }
 }
 
+fn net_slot(agent: Agent) -> usize {
+    match agent {
+        Agent::Claude => 0,
+        Agent::Codex => 1,
+        Agent::Kimi => 2,
+    }
+}
+
 impl NetCache {
     /// Кэш для домашнего каталога `home` и окружения посредника `env`; журнал — в `paths`.
     pub fn new(home: &Path, env: Vec<(String, String)>, paths: &ProxyPaths) -> NetCache {
@@ -805,7 +834,7 @@ impl NetCache {
             home: home.to_path_buf(),
             env,
             paths: paths.clone(),
-            state: Mutex::new(NetState::default()),
+            state: std::array::from_fn(|_| Mutex::new(NetState::default())),
         }
     }
 
@@ -829,7 +858,9 @@ impl NetCache {
         // время и отметка — до чтения: файл, изменённый во время чтения, перечитается
         let now = SystemTime::now();
         let stamp = file_stamp(&source);
-        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut st = self.state[net_slot(agent)]
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let net = self.refresh(&mut st, agent, &source, now, stamp, undo);
         let key = (agent.name(), proxy_for(&net, url));
         if let Some(made) = st.agents.get(&key) {
@@ -880,7 +911,14 @@ impl NetCache {
                     .map(|s| (s, now));
                 if src.failed.take().is_some() {
                     let name = agent.name();
-                    let msg = format!("прокси {name}: {} снова читается", source.display());
+                    let msg = if found.is_some() {
+                        format!("прокси {name}: {} снова читается", source.display())
+                    } else {
+                        format!(
+                            "прокси {name}: {} удалён; прокси — из окружения посредника",
+                            source.display()
+                        )
+                    };
                     log(&self.paths, &msg);
                 }
                 src.good.clone_from(&found);
@@ -1355,6 +1393,33 @@ mod tests {
         );
     }
 
+    #[test]
+    fn net_cache_lock_is_per_agent() {
+        let home = tmp("proxy-net-cache-independent-agents");
+        let c = cache(&home, Vec::new());
+        let _claude = c.state[net_slot(Agent::Claude)].lock().unwrap();
+        c.agent_for(
+            Agent::Codex,
+            "https://chatgpt.com/backend-api/codex",
+            &AgentsFile::default(),
+        )
+        .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn process_env_keeps_non_utf8_value() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let (key, value) = env_pair(
+            std::ffi::OsString::from("HTTPS_PROXY"),
+            std::ffi::OsString::from_vec(vec![b'h', b':', 0xff]),
+        )
+        .unwrap();
+        assert_eq!(key, "HTTPS_PROXY");
+        assert_eq!(value, "h:\u{fffd}");
+    }
+
     /// §4.3: агент ureq на пару (агент, прокси): прокси агента, `NO_PROXY` — напрямую, другой агент
     /// без прокси — напрямую; файл изменён — новый прокси, прежние агенты ureq этого агента
     /// отброшены; в журнале — признаки без значений.
@@ -1381,19 +1446,27 @@ mod tests {
             )
             .unwrap();
         assert_eq!(proxy_port(&claude), None);
-        assert_eq!(c.state.lock().unwrap().agents.len(), 3);
+        assert_eq!(
+            c.state
+                .iter()
+                .map(|s| s.lock().unwrap().agents.len())
+                .sum::<usize>(),
+            3
+        );
         put(&dotenv, "HTTPS_PROXY=http://127.0.0.1:22222\n", past(10));
         assert_eq!(
             codex_port(&c, "https://chatgpt.com/backend-api/codex"),
             Some(22222)
         );
-        let st = c.state.lock().unwrap();
+        let st = c.state[net_slot(Agent::Codex)].lock().unwrap();
         assert!(
             !st.agents
                 .keys()
                 .any(|(a, p)| *a == "codex" && p.as_deref() == Some("http://127.0.0.1:1111")),
             "прежний прокси Codex отброшен"
         );
+        drop(st);
+        let st = c.state[net_slot(Agent::Claude)].lock().unwrap();
         assert!(st.agents.keys().any(|(a, _)| *a == "claude-code"));
         drop(st);
         let log = log_of(&home);
@@ -1496,6 +1569,9 @@ mod tests {
             .unwrap();
         assert_eq!(proxy_port(&a), Some(3333));
         assert_eq!(log_of(&home).matches("не читается").count(), 1);
+        let log = log_of(&home);
+        assert!(log.contains("settings.json удалён"), "{log}");
+        assert!(!log.contains("settings.json снова читается"), "{log}");
     }
 
     /// Модуль: SOCKS и неразбираемый адрес прокси — отказ без значения, а не прямой путь; в

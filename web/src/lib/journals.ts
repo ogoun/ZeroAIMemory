@@ -33,6 +33,7 @@ export function journalsOf(kind: string): Journal[] {
   if (kind === 'solution')
     return ['changelog', 'releases', 'reports', 'code', 'insights', 'glossary', 'tasks', 'ideas', 'questions', 'vault'];
   if (kind === 'knowledge') return ['insights', 'glossary', 'tasks', 'ideas', 'questions', 'vault'];
+  if (kind === 'team') return ['insights', 'glossary'];
   return [];
 }
 

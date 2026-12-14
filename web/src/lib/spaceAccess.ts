@@ -14,6 +14,7 @@ export type SpaceRight = 'owner' | 'admin' | 'rw' | 'ro';
 export interface SpaceAccessSource {
   role?: string | null;
   access?: string | null;
+  team_role?: string | null;
 }
 
 /**
@@ -26,6 +27,7 @@ export function spaceRight(space: SpaceAccessSource | null | undefined, session:
   if (session === 'admin') return 'admin';
   if (session === 'ro') return 'ro';
   if (space.role === 'member') return space.access === 'rw' ? 'rw' : 'ro';
+  if (space.role === 'team') return space.team_role === 'moderate' ? 'rw' : 'ro';
   return 'owner';
 }
 

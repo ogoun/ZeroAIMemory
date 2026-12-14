@@ -66,6 +66,7 @@ test('update_console_mode_shows_reason', async ({ page }) => {
   await expect(subnav(page).getByRole('link')).toHaveText([
     'Пользователи',
     'Решения',
+    'Команда',
     'Настройки',
     'Внутренние работы',
     'Копии',

@@ -401,9 +401,9 @@ async fn deep_select_verbatim() {
         text.contains(&format!("- n:{note} сборка/квазарус")),
         "{text}"
     );
-    // у insight без явной достоверности — hypothesis
+    // у insight без явной достоверности — hypothesis; v2 также выносит его во «Внимание»
     assert!(
-        text.contains(&format!("- i:{insight} «Пульсарус порт» [gotcha·hyp]")),
+        text.contains(&format!("- Пульсарус порт — i:{insight} [gotcha·hyp]")),
         "{text}"
     );
     let items: Vec<(&str, &str)> = j["items"]
@@ -416,8 +416,8 @@ async fn deep_select_verbatim() {
     assert_eq!(
         items,
         vec![
-            (n_ref.as_str(), "preprocess"),
-            (i_ref.as_str(), "preprocess")
+            (i_ref.as_str(), "preprocess"),
+            (n_ref.as_str(), "preprocess")
         ]
     );
     // показ отмечен в сессии
@@ -520,6 +520,13 @@ async fn deep_trace() {
     );
     assert_eq!(t["gate"], true);
     assert_eq!(t["verdict"], "selected");
+    assert_eq!(t["variant"], "v2");
+    assert_eq!(t["label"], t["label_round"]);
+    assert!(t["features"]["cov1"].is_number(), "{t}");
+    assert!(t["stages"]["rank_ms"].is_number(), "{t}");
+    assert!(t["round"]["ran"].is_boolean(), "{t}");
+    assert!(t["model"]["shown"].as_u64().unwrap() >= 1, "{t}");
+    assert!(t["brief"]["tokens"].as_u64().unwrap() > 0, "{t}");
     assert!(
         t["ranked"][0]["excerpt"]
             .as_str()
@@ -536,6 +543,42 @@ async fn deep_trace() {
         )
         .await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text());
+    let r = a.adm(Method::GET, "/api/v1/works/calls", None, None).await;
+    ok(&r, StatusCode::OK);
+    let c = r.json()["calls"][0].clone();
+    assert_eq!(c["preprocess"]["variant"], "v2", "{c}");
+    assert_eq!(c["preprocess"]["label"], c["preprocess"]["label_round"]);
+    assert_eq!(c["preprocess"]["brief"], t["brief"], "{c}");
+}
+
+#[tokio::test]
+async fn deep_variant_validation_and_m84() {
+    let a = server("variant").await;
+    for body in [
+        json!({"event": "prompt", "deep": true, "prompt": PROMPT, "variant": "v2"}),
+        json!({"event": "prompt", "deep": true, "trace": true, "prompt": PROMPT,
+               "variant": "other"}),
+    ] {
+        let r = a.tok(&a.token, Method::POST, RECALL, Some(body)).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text());
+    }
+
+    let m = MockModel::start();
+    connect(&a, &m, json!({})).await;
+    memory(&a).await;
+    verdict_reply(&m);
+    let j = recall(
+        &a,
+        "s-m84",
+        json!({"event": "prompt", "deep": true, "trace": true, "prompt": PROMPT,
+               "variant": "m8.4"}),
+    )
+    .await;
+    let pre = &j["preprocess"];
+    assert_eq!(pre["trace"]["variant"], "m8.4", "{j}");
+    assert_eq!(pre["trace"]["round"]["ran"], false, "{j}");
+    assert_eq!((&pre["attention"], &pre["more"]), (&json!(0), &json!(0)));
+    assert!(!j["text"].as_str().unwrap().contains("Внимание:"), "{j}");
 }
 
 /// Слияние вердикта: модель ответила не по схеме — детерминированный выбор, итог `fallback`
@@ -572,10 +615,10 @@ async fn deep_fallback_and_protected() {
     assert!(j["text"].as_str().unwrap().contains(UNIT_NOTE), "{j}");
 }
 
-/// M8.4: справка укладывается в место канала агента — `output_limit` запроса хука (канал минус
-/// отложенный вывод): на байт меньше полной — второй фрагмент уходит в «ещё найдено», справка —
-/// целыми строками; места нет и на один фрагмент — итог `empty`, а обычные подсказки — в том же
-/// пределе.
+/// Справка укладывается в место канала агента — `output_limit` запроса хука (канал минус
+/// отложенный вывод): на байт меньше полной — первая находка модели остаётся вместе со строкой
+/// «Внимание», защищённый лист следом вытесняется; справка — целыми строками. Места нет и на один
+/// фрагмент — итог `empty`, обычные подсказки — в том же пределе.
 #[tokio::test]
 async fn deep_brief_fits_output_limit() {
     let a = server("room").await;
@@ -597,11 +640,11 @@ async fn deep_brief_fits_output_limit() {
     let text = j["text"].as_str().unwrap();
     assert!(text.len() < full.len(), "{text}");
     assert!(
-        text.contains(UNIT_NOTE) && !text.contains(UNIT_INSIGHT),
+        text.contains(UNIT_INSIGHT) && !text.contains(UNIT_NOTE),
         "{text}"
     );
     assert!(
-        text.ends_with(&format!("ещё найдено: i:{insight}.\n")),
+        text.contains(&format!("- Пульсарус порт — i:{insight} [gotcha·hyp]")),
         "{text}"
     );
     // символы (Claude Code): на символ меньше полной — так же без второго фрагмента
@@ -620,6 +663,23 @@ async fn deep_brief_fits_output_limit() {
     let j = recall(&a, "s-tiny", body).await;
     assert_eq!(j["preprocess"]["outcome"], "empty", "{j}");
     assert!(j["text"].as_str().unwrap().len() <= 100, "{j}");
+}
+
+#[tokio::test]
+async fn deep_v2_miss_has_no_attention_or_more() {
+    let a = server("v2-miss").await;
+    let m = MockModel::start();
+    connect(&a, &m, json!({})).await;
+    memory(&a).await;
+    let mut body = deep("Как настроить zzunseenprotocol в совсем чужом компоненте?");
+    body["trace"] = json!(true);
+    body["variant"] = json!("v2");
+    let j = recall(&a, "s-v2-miss", body).await;
+    assert_eq!(j["preprocess"]["outcome"], "empty", "{j}");
+    assert_eq!(j["preprocess"]["trace"]["label_round"], "miss", "{j}");
+    assert!(j["text"].as_str().unwrap().is_empty(), "{j}");
+    assert_eq!(j["items"], json!([]), "{j}");
+    assert_eq!(m.count(), 0, "при miss модель не вызывается");
 }
 
 /// Контрольная группа A/B (M6 §12): отбор и вердикт идут, выдача пустая.

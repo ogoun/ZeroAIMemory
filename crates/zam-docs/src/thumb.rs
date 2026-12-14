@@ -144,7 +144,7 @@ const PNG_DROP: [&[u8; 4]; 3] = [b"iCCP", b"zTXt", b"iTXt"];
 /// Копия PNG без чанков [`PNG_DROP`]: простой проход по чанкам (длина, тип, данные, CRC; CRC не
 /// проверяется — это делает декодер). Неполный или неверный по длине чанк — остаток копируется
 /// как есть: ошибку покажет декодер.
-fn strip_png_chunks(png: &[u8]) -> Vec<u8> {
+pub(crate) fn strip_png_chunks(png: &[u8]) -> Vec<u8> {
     const SIG: usize = 8;
     let mut out = Vec::with_capacity(png.len());
     out.extend_from_slice(&png[..SIG.min(png.len())]);

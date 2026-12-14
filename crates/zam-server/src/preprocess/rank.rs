@@ -41,9 +41,9 @@ use std::ops::Range;
 
 use zam_search::recall::norm_word;
 
-use super::Evidence;
 use super::keys::{Key, KeyKind};
-use super::units::{UnitKind, split};
+use super::units::{UnitKind, UnitRole, split};
+use super::{Evidence, Profile, ProfileParams};
 
 /// Постоянная RRF.
 pub const RRF_K: f64 = 10.0;
@@ -61,12 +61,14 @@ pub const PROX: f64 = 0.5;
 pub const TAU: f64 = 0.16;
 /// Доля счёта первого, с которой выдержка — сильная.
 pub const STRONG_SHARE: f64 = 0.5;
-/// Сильных выдержек — не больше.
-pub const STRONG_MAX: usize = 6;
+/// Сильных выдержек профиля M8.4 — не больше; у v2 предел в `ProfileParams`.
+pub const STRONG_MAX: usize = 4;
 /// Отрыв уверенного первого от второго.
 pub const MARGIN: f64 = 1.3;
 /// Порог почти одинаковых выдержек (Jaccard 3-шинглов слов).
 pub const JACCARD_MAX: f64 = 0.8;
+/// Порог почти одинаковых полных текстов разных записей.
+pub const RECORD_JACCARD_MAX: f64 = 0.7;
 
 /// Взвешенный RRF: `lists` — `(вес, номера кандидатов по рангу)`; итог — `(номер, балл)` по
 /// убыванию (при равенстве — меньший номер).
@@ -85,12 +87,22 @@ pub fn weighted_rrf(lists: &[(f64, Vec<usize>)]) -> Vec<(usize, f64)> {
     score
 }
 
-/// Предложения текста: единицы ([`split`]), блок кода — построчно (непустые строки).
-pub fn spans(text: &str) -> Vec<Range<usize>> {
+#[derive(Debug, Clone)]
+struct Span {
+    range: Range<usize>,
+    role: UnitRole,
+    label: String,
+}
+
+fn text_spans(text: &str) -> Vec<Span> {
     let mut out = Vec::new();
     for u in split(text) {
         if u.kind != UnitKind::Code {
-            out.push(u.range);
+            out.push(Span {
+                range: u.range,
+                role: u.role,
+                label: u.label,
+            });
             continue;
         }
         let mut start = u.range.start;
@@ -99,12 +111,21 @@ pub fn spans(text: &str) -> Vec<Range<usize>> {
             let t = line.trim();
             if !t.is_empty() && !t.starts_with("```") && !t.starts_with("~~~") {
                 let lead = line.len() - line.trim_start().len();
-                out.push(start + lead..start + lead + t.len());
+                out.push(Span {
+                    range: start + lead..start + lead + t.len(),
+                    role: u.role,
+                    label: u.label.clone(),
+                });
             }
             start = end;
         }
     }
     out
+}
+
+/// Предложения текста: единицы ([`split`]), блок кода — построчно (непустые строки).
+pub fn spans(text: &str) -> Vec<Range<usize>> {
+    text_spans(text).into_iter().map(|s| s.range).collect()
 }
 
 /// Слова текста с байтовыми диапазонами (нижний регистр, `ё` → `е`).
@@ -198,6 +219,8 @@ pub struct Ranked {
     /// Ключи MUST, совпавшие во фрагменте.
     pub musts: Vec<usize>,
     pub score: f64,
+    /// Первая единица-ответ исходного текста — источник дословной строки «Внимание».
+    pub answer: Option<Range<usize>>,
 }
 
 impl Ranked {
@@ -211,47 +234,107 @@ impl Ranked {
     }
 }
 
-/// Выдержка фрагмента `text` (см. модуль): диапазоны, лучшее предложение, совпавшие ключи.
-fn extract(keys: &[Key], text: &str) -> (Vec<Range<usize>>, f64, HashSet<usize>) {
-    let ss = spans(text);
+struct Extracted {
+    ranges: Vec<Range<usize>>,
+    best: f64,
+    hit: HashSet<usize>,
+    answer: Option<Range<usize>>,
+}
+
+/// Выдержка фрагмента `text`: наследование метки, множитель и отдельный слот ответа.
+fn extract_units(
+    keys: &[Key],
+    text: &str,
+    structural: bool,
+    answer_slot: bool,
+    fallback_label: &str,
+) -> Extracted {
+    let mut ss = text_spans(text);
+    for span in &mut ss {
+        if span.label.is_empty() {
+            span.label = fallback_label.to_string();
+        }
+    }
     let mut scored: Vec<(usize, f64)> = Vec::new();
     let mut hit: HashSet<usize> = HashSet::new();
-    for (i, r) in ss.iter().enumerate() {
-        let m = matches(keys, &text[r.clone()]);
+    for (i, span) in ss.iter().enumerate() {
+        let m = matches(keys, &text[span.range.clone()]);
         hit.extend(m.iter().map(|(k, _)| *k));
-        let s = sentence_score(keys, &m);
+        let inherited = if structural {
+            matches(keys, &span.label)
+        } else {
+            Default::default()
+        };
+        hit.extend(inherited.iter().map(|(k, _)| *k));
+        let inherited_weight: f64 = inherited.iter().map(|(k, _)| keys[*k].weight).sum();
+        let mut s = sentence_score(keys, &m) + 0.5 * inherited_weight;
+        if answer_slot && span.role == UnitRole::Answer {
+            s *= 1.3;
+        }
         if s > 0.0 {
             scored.push((i, s));
         }
     }
     let best = scored.iter().map(|(_, s)| *s).fold(0.0, f64::max);
-    // лучшие по счёту, при равенстве — более раннее; затем — в порядке текста
     scored.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
     let mut pick: Vec<usize> = scored.iter().take(SENTENCES).map(|(i, _)| *i).collect();
+    let first_answer = if answer_slot {
+        match ss.iter().position(|s| s.role == UnitRole::Answer) {
+            Some(i) if super::units::label_only(&text[ss[i].range.clone()], &ss[i].label) => ss
+                .iter()
+                .enumerate()
+                .skip(i + 1)
+                .find(|(_, s)| !super::units::label_only(&text[s.range.clone()], &s.label))
+                .map(|(j, _)| j)
+                .or(Some(i)),
+            other => other,
+        }
+    } else {
+        None
+    };
+    if let Some(answer) = first_answer
+        && !pick.contains(&answer)
+    {
+        if pick.len() >= SENTENCES {
+            pick[SENTENCES - 1] = answer;
+        } else {
+            pick.push(answer);
+        }
+    }
     if pick.is_empty() {
         pick = (0..ss.len().min(2)).collect();
     }
     let short: Vec<usize> = pick
         .iter()
         .copied()
-        .filter(|i| words(&text[ss[*i].clone()]).len() < SHORT_WORDS && i + 1 < ss.len())
+        .filter(|i| words(&text[ss[*i].range.clone()]).len() < SHORT_WORDS && i + 1 < ss.len())
         .map(|i| i + 1)
         .collect();
     pick.extend(short);
     pick.sort_unstable();
     pick.dedup();
-    // соседние единицы — одним куском (дословно, с разделителем между ними)
     let mut out: Vec<Range<usize>> = Vec::new();
     let mut prev: Option<usize> = None;
     for i in pick {
-        let r = ss[i].clone();
+        let r = ss[i].range.clone();
         match out.last_mut() {
             Some(last) if prev == Some(i.wrapping_sub(1)) => last.end = r.end,
             _ => out.push(r),
         }
         prev = Some(i);
     }
-    (out, best, hit)
+    Extracted {
+        ranges: out,
+        best,
+        hit,
+        answer: first_answer.map(|i| ss[i].range.clone()),
+    }
+}
+
+#[cfg(test)]
+fn extract(keys: &[Key], text: &str) -> (Vec<Range<usize>>, f64, HashSet<usize>) {
+    let extracted = extract_units(keys, text, false, false, "");
+    (extracted.ranges, extracted.best, extracted.hit)
 }
 
 /// 3-шинглы слов текста.
@@ -273,14 +356,24 @@ pub fn jaccard(a: &str, b: &str) -> f64 {
     inter / ((x.len() + y.len()) as f64 - inter)
 }
 
-/// Отбор (см. модуль): `cands` — кандидаты (текст — их `text`), `rrf` — итог
-/// [`weighted_rrf`] по номерам кандидатов; итог — по убыванию счёта, без почти одинаковых.
+/// Прежний профиль M8.4 — отдельная обёртка для старых вызовов и контрольных замеров.
 pub fn rank(cands: &[Evidence], rrf: &[(usize, f64)], keys: &[Key]) -> Vec<Ranked> {
+    rank_with_profile(cands, rrf, keys, Profile::M84.params(), &[])
+}
+
+/// Отбор профиля: `hybrid` — номера кандидатов списка «промпт» по рангу.
+pub fn rank_with_profile(
+    cands: &[Evidence],
+    rrf: &[(usize, f64)],
+    keys: &[Key],
+    profile: ProfileParams,
+    hybrid: &[usize],
+) -> Vec<Ranked> {
     let cover_total: f64 = keys.iter().map(|k| k.weight).sum();
     let mut per_note: Vec<(String, usize)> = Vec::new();
     let mut out: Vec<Ranked> = Vec::new();
     for (c, score) in rrf {
-        if out.len() >= EXTRACT_TOP {
+        if out.len() >= profile.extract_top {
             break;
         }
         let e = &cands[*c];
@@ -294,14 +387,34 @@ pub fn rank(cands: &[Evidence], rrf: &[(usize, f64)], keys: &[Key]) -> Vec<Ranke
                 None => per_note.push((e.id.clone(), 1)),
             }
         }
-        let (excerpt, best, hit) = extract(keys, text);
-        let covered: f64 = hit.iter().map(|k| keys[*k].weight).sum();
-        let musts: Vec<usize> = hit.iter().copied().filter(|k| keys[*k].must).collect();
+        let answer_slot = e.kind.starts_with("insight/")
+            && ["gotcha", "failure", "decision"]
+                .iter()
+                .any(|kind| e.kind.ends_with(kind));
+        let fallback_label = if profile.structural && e.kind == "note" {
+            e.title.rsplit(" › ").next().unwrap_or_default()
+        } else {
+            ""
+        };
+        let extracted = extract_units(
+            keys,
+            text,
+            profile.structural,
+            profile.structural && answer_slot,
+            fallback_label,
+        );
+        let covered: f64 = extracted.hit.iter().map(|k| keys[*k].weight).sum();
+        let musts: Vec<usize> = extracted
+            .hit
+            .iter()
+            .copied()
+            .filter(|k| keys[*k].must)
+            .collect();
         out.push(Ranked {
             cand: *c,
             rrf: *score,
-            excerpt,
-            best,
+            excerpt: extracted.ranges,
+            best: extracted.best,
             coverage: if cover_total > 0.0 {
                 covered / cover_total
             } else {
@@ -309,29 +422,70 @@ pub fn rank(cands: &[Evidence], rrf: &[(usize, f64)], keys: &[Key]) -> Vec<Ranke
             },
             musts,
             score: 0.0,
+            answer: extracted.answer,
         });
     }
     let rrf1 = out.iter().map(|r| r.rrf).fold(0.0, f64::max);
     let best1 = out.iter().map(|r| r.best).fold(0.0, f64::max);
+    let (a, b, c, d) = profile.score_weights;
     for r in &mut out {
-        let a = if rrf1 > 0.0 { r.rrf / rrf1 } else { 0.0 };
-        let b = if best1 > 0.0 { r.best / best1 } else { 0.0 };
-        r.score = 0.4 * a + 0.4 * b + 0.2 * r.coverage;
+        let rrf_part = if rrf1 > 0.0 { r.rrf / rrf1 } else { 0.0 };
+        let best_part = if best1 > 0.0 { r.best / best1 } else { 0.0 };
+        let hybrid_part = hybrid
+            .iter()
+            .position(|candidate| *candidate == r.cand)
+            .map_or(0.0, |place| {
+                1.0 - place as f64 / profile.seed_top_k.max(1) as f64
+            });
+        r.score = a * rrf_part + b * best_part + c * r.coverage + d * hybrid_part;
     }
     out.sort_by(|a, b| b.score.total_cmp(&a.score).then(a.cand.cmp(&b.cand)));
-    // дедуп почти одинаковых выдержек: остаётся лучшая
+    if profile.whole_max > 0
+        && let Some(first) = out.first_mut()
+    {
+        let evidence = &cands[first.cand];
+        if evidence.tokens <= profile.whole_max
+            && let Some(text) = evidence.text.as_deref()
+        {
+            first.excerpt.clear();
+            first.excerpt.push(0..text.len());
+        }
+    }
     let mut kept: Vec<Ranked> = Vec::new();
     for r in out {
-        let t = r.text(cands[r.cand].text.as_deref().unwrap_or_default());
-        let dup = kept.iter().any(|k| {
-            let kt = k.text(cands[k.cand].text.as_deref().unwrap_or_default());
-            jaccard(&t, &kt) > JACCARD_MAX
+        let evidence = &cands[r.cand];
+        let full = evidence.text.as_deref().unwrap_or_default();
+        let record_dup = profile.structural
+            && kept.iter().any(|k| {
+                let other = &cands[k.cand];
+                evidence.id != other.id
+                    && jaccard(full, other.text.as_deref().unwrap_or_default()) > RECORD_JACCARD_MAX
+            });
+        if record_dup {
+            continue;
+        }
+        let excerpt = r.text(full);
+        let excerpt_dup = kept.iter().any(|k| {
+            let other = &cands[k.cand];
+            if profile.structural && evidence.id == other.id {
+                false
+            } else {
+                jaccard(&excerpt, &k.text(other.text.as_deref().unwrap_or_default())) > JACCARD_MAX
+            }
         });
-        if !dup {
+        if !excerpt_dup {
             kept.push(r);
         }
     }
     kept
+}
+
+/// Сумма весов уникальных ключей, найденных в тексте (для выбора весомых фраз круга).
+pub fn text_weight(keys: &[Key], text: &str) -> f64 {
+    matches(keys, text)
+        .iter()
+        .map(|(k, _)| keys[*k].weight)
+        .sum()
 }
 
 /// Покрытие ключей `keys` текстом `text`: доля их веса, совпавшая где-либо в тексте (как
@@ -358,6 +512,10 @@ pub fn passes(ranked: &[Ranked]) -> bool {
 /// Сильные выдержки (номера, с 0): первая и те, чей счёт не меньше [`STRONG_SHARE`] счёта
 /// первой, — до [`STRONG_MAX`] (см. модуль).
 pub fn strong(ranked: &[Ranked]) -> Vec<usize> {
+    strong_with_max(ranked, STRONG_MAX)
+}
+
+pub fn strong_with_max(ranked: &[Ranked], max: usize) -> Vec<usize> {
     let Some(top) = ranked.first().map(|r| r.score) else {
         return Vec::new();
     };
@@ -366,7 +524,7 @@ pub fn strong(ranked: &[Ranked]) -> Vec<usize> {
         .enumerate()
         .filter(|(i, r)| *i == 0 || r.score >= STRONG_SHARE * top)
         .map(|(i, _)| i)
-        .take(STRONG_MAX)
+        .take(max)
         .collect()
 }
 
@@ -499,11 +657,74 @@ mod tests {
         assert!(passes(&r));
         assert!(!confident(&r, &keys) || r.len() == 1 || r[0].score >= MARGIN * r[1].score);
         assert_eq!(strong(&r)[0], 0);
+        assert_eq!(
+            strong_with_max(&r, 2),
+            strong(&r).into_iter().take(2).collect::<Vec<_>>()
+        );
         let none = vec![cand("n:C", "Совсем другое.")];
         let r = rank(&none, &weighted_rrf(&[(1.0, vec![0])]), &keys);
         assert!(!passes(&r));
         assert!(jaccard("а б в г д", "а б в г д") > 0.99);
         assert!(jaccard("а б в г д", "е ж з и к") < 0.01);
+    }
+
+    #[test]
+    fn v2_roles_hybrid_and_forty_candidates() {
+        let keys = vec![key("заголовок", KeyKind::Word, 2.0, false)];
+        let answer = "Симптом\n\nСовсем посторонние слова без совпадений.\n\n**Решение.** Выполни короткую команду.";
+        let mut evidence = cand("i:A", answer);
+        evidence.kind = "insight/gotcha".into();
+        let ranked = rank_with_profile(&[evidence], &[(0, 1.0)], &keys, Profile::V2.params(), &[0]);
+        assert!(ranked[0].text(answer).contains("Выполни короткую команду"));
+        assert!(ranked[0].answer.is_some());
+        let standalone_text = "**Что делать:**\n\n- откат — `git checkout -- <файл>`;";
+        let mut standalone = cand("i:B", standalone_text);
+        standalone.kind = "insight/gotcha".into();
+        let ranked = rank_with_profile(
+            &[standalone],
+            &[(0, 1.0)],
+            &keys,
+            Profile::V2.params(),
+            &[0],
+        );
+        let answer_range = ranked[0].answer.clone().unwrap();
+        assert!(standalone_text[answer_range].contains("git checkout"));
+
+        let mut inherited = cand("n:A", "Строка без общих слов.");
+        inherited.title = "a.md › Заголовок".into();
+        let ranked =
+            rank_with_profile(&[inherited], &[(0, 1.0)], &keys, Profile::V2.params(), &[0]);
+        assert!(ranked[0].best >= 1.0, "{ranked:#?}");
+
+        let cands: Vec<Evidence> = (0..45)
+            .map(|i| {
+                let unique = char::from_u32(0x400 + i).unwrap();
+                cand(
+                    &format!("n:{i}"),
+                    &format!("{unique}token {unique}marker {unique}payload {unique}value"),
+                )
+            })
+            .collect();
+        let rrf = weighted_rrf(&[(1.0, (0..45).collect())]);
+        let ranked = rank_with_profile(&cands, &rrf, &keys, Profile::V2.params(), &[]);
+        assert!(ranked.len() >= 39, "{}", ranked.len());
+        assert!(ranked.iter().any(|r| r.cand == 34));
+
+        // Последний из 40 допущенных к выдержкам: вклад гибридного места не обрезается.
+        let last = ranked.last().unwrap().cand;
+        let hybrid = rank_with_profile(&cands, &rrf, &keys, Profile::V2.params(), &[last]);
+        assert!(hybrid.iter().find(|r| r.cand == last).unwrap().score > 0.14);
+    }
+
+    #[test]
+    fn v2_deduplicates_records_not_two_leaves() {
+        let keys = vec![key("порт", KeyKind::Word, 1.0, false)];
+        let text = "Порт сервера — 7700. Его не менять без перезапуска.";
+        let cands = vec![cand("n:A", text), cand("n:A", text), cand("n:B", text)];
+        let rrf = weighted_rrf(&[(1.0, vec![0, 1, 2])]);
+        let ranked = rank_with_profile(&cands, &rrf, &keys, Profile::V2.params(), &[0, 1, 2]);
+        assert_eq!(ranked.len(), 2, "{ranked:#?}");
+        assert!(ranked.iter().all(|r| cands[r.cand].id == "n:A"));
     }
 
     #[test]

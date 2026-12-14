@@ -54,6 +54,8 @@ const TAIL_BLOCK: usize = 8192;
 const COPY_CHECK: u64 = 4096;
 /// Повторов [`Spool::trim`], когда начало файла между чтением и срезом убрал другой `serve`.
 const TRIM_RACES: u32 = 3;
+/// Недописанный хвост файла старше минуты никто не дописывает: его можно отрезать под блокировкой.
+const PARTIAL_TTL: Duration = Duration::from_secs(60);
 /// Ожидание блокировки спула (модуль).
 pub const LOCK_WAIT: Duration = Duration::from_millis(100);
 /// Шаг ожидания блокировки спула.
@@ -103,6 +105,11 @@ pub fn disk_bytes(dir: &Path) -> u64 {
         .fold(0u64, u64::saturating_add)
 }
 
+/// Время строки спула; не разбирается — 0 (старше всех).
+pub fn line_t(line: &[u8]) -> u64 {
+    serde_json::from_slice::<LineT>(trim_eol(line)).map_or(0, |l| l.t)
+}
+
 /// Время первой строки файла спула; нет или не разбирается — 0 (удаляется первой).
 fn first_line_t(path: &Path) -> u64 {
     let Ok(f) = File::open(path) else {
@@ -112,7 +119,7 @@ fn first_line_t(path: &Path) -> u64 {
     if BufReader::new(f).read_until(b'\n', &mut line).is_err() {
         return 0;
     }
-    serde_json::from_slice::<LineT>(trim_eol(&line)).map_or(0, |l| l.t)
+    line_t(&line)
 }
 
 /// Длина начала файла `path` (длина `len`) из целых строк — до последнего `\n` включительно;
@@ -174,6 +181,8 @@ struct SpoolFile {
     bytes: u64,
     /// Время первой строки (порядок удаления при переполнении).
     first_t: u64,
+    /// Время изменения: дописывание после среза может вернуть прежний размер файла.
+    modified: Option<SystemTime>,
 }
 
 /// Спул `spool/`: оглавление файлов и их объём (модуль).
@@ -325,8 +334,16 @@ impl Spool {
     fn set(&mut self, stem: &str, bytes: u64, first_t: u64) {
         self.forget(stem);
         self.total += bytes;
-        self.files
-            .insert(stem.to_string(), SpoolFile { bytes, first_t });
+        self.files.insert(
+            stem.to_string(),
+            SpoolFile {
+                bytes,
+                first_t,
+                modified: std::fs::metadata(self.path(stem))
+                    .ok()
+                    .and_then(|m| m.modified().ok()),
+            },
+        );
     }
 
     /// Забыть файл `stem` (его на диске нет).
@@ -336,13 +353,53 @@ impl Spool {
         }
     }
 
+    fn cut_stale_tail(&self, stem: &str) -> Option<u64> {
+        let path = self.path(stem);
+        let m = std::fs::metadata(&path).ok().filter(|m| m.is_file())?;
+        let len = m.len();
+        let stale = m
+            .modified()
+            .ok()
+            .and_then(|t| SystemTime::now().duration_since(t).ok())
+            .is_some_and(|age| age > PARTIAL_TTL);
+        if !stale || !whole_lines(&path, len).is_ok_and(|keep| keep < len) {
+            return Some(len);
+        }
+        let guard = match self.lock() {
+            Ok(Some(g)) => g,
+            _ => return Some(len),
+        };
+        let len = std::fs::metadata(&path).ok()?.len();
+        let keep = whole_lines(&path, len).unwrap_or(len);
+        if keep == 0 {
+            std::fs::remove_file(&path).ok()?;
+            drop(guard);
+            return None;
+        }
+        if keep < len
+            && std::fs::OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .and_then(|f| f.set_len(keep))
+                .is_err()
+        {
+            return Some(len);
+        }
+        drop(guard);
+        Some(keep)
+    }
+
     /// Файл `stem` с диска — в оглавление (размер и время первой строки); нет его или он пуст —
     /// `false`, оглавление прежнее.
     pub fn adopt(&mut self, stem: &str) -> bool {
         let path = self.path(stem);
         match std::fs::metadata(&path) {
             Ok(m) if m.is_file() && m.len() > 0 => {
-                self.set(stem, m.len(), first_line_t(&path));
+                let Some(len) = self.cut_stale_tail(stem) else {
+                    self.forget(stem);
+                    return false;
+                };
+                self.set(stem, len, first_line_t(&path));
                 true
             }
             _ => false,
@@ -351,7 +408,8 @@ impl Spool {
 
     /// Пересмотр каталога (модуль): незнакомые `*.jsonl` — в оглавление, размер известных — с
     /// диска, исчезнувшие и опустевшие — забыты. Итог — появился новый файл или известный вырос
-    /// (их дописал другой процесс).
+    /// (их дописал другой процесс); изменение времени при том же размере тоже считается новым:
+    /// после среза прежний `serve` может вернуть файлу прежний размер одной дописанной строкой.
     pub fn rescan(&mut self) -> bool {
         let rd = match std::fs::read_dir(&self.dir) {
             Ok(rd) => rd,
@@ -372,16 +430,21 @@ impl Spool {
             else {
                 continue;
             };
-            let Some(len) = e.metadata().ok().filter(|m| m.is_file()).map(|m| m.len()) else {
+            let Some(mut len) = e.metadata().ok().filter(|m| m.is_file()).map(|m| m.len()) else {
                 continue;
             };
             if len == 0 {
                 continue;
             }
+            let Some(whole) = self.cut_stale_tail(stem) else {
+                continue;
+            };
+            len = whole;
             seen.insert(stem.to_string());
-            let known = self.files.get(stem).map(|f| f.bytes);
-            if known != Some(len) {
-                fresh |= known.is_none_or(|b| len > b);
+            let modified = e.metadata().ok().and_then(|m| m.modified().ok());
+            let known = self.files.get(stem).map(|f| (f.bytes, f.modified));
+            if known != Some((len, modified)) {
+                fresh |= known.is_none_or(|(b, was)| len > b || (len == b && modified != was));
                 self.set(stem, len, first_line_t(&e.path()));
             }
         }
@@ -476,11 +539,16 @@ impl Spool {
                 failed: Some((e, records())),
             };
         }
+        let modified = std::fs::metadata(self.path(stem))
+            .ok()
+            .and_then(|m| m.modified().ok());
         let f = self.files.entry(stem.to_string()).or_insert(SpoolFile {
             bytes: 0,
             first_t: t,
+            modified,
         });
         f.bytes += need;
+        f.modified = modified;
         self.total += need;
         Appended {
             dropped,
@@ -834,6 +902,25 @@ mod tests {
         assert_eq!(s.files["bbbb"].first_t, 3);
         assert_eq!(s.by_age()[0], "bbbb");
         assert!(!s.rescan(), "второй раз — ничего нового");
+        // дописывание после среза может вернуть прежний размер: заметить по времени изменения
+        let path = dir.join("aaaa.jsonl");
+        let changed = format!("{}\n", line(5, 9));
+        assert_eq!(
+            changed.len() as u64,
+            std::fs::metadata(&path).unwrap().len()
+        );
+        std::fs::write(&path, changed).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(SystemTime::now() + Duration::from_secs(60))
+            .unwrap();
+        assert!(
+            s.rescan(),
+            "тот же размер, новое время изменения — новая досылка"
+        );
+        assert!(!s.rescan());
         // известный файл дописали со стороны
         let mut f = append_options().open(dir.join("aaaa.jsonl")).unwrap();
         writeln!(f, "{}", line(6, 2)).unwrap();
@@ -914,6 +1001,43 @@ mod tests {
         assert_eq!(text.lines().count(), 3);
         assert!(text.lines().next().unwrap().contains(r#""i":22"#), "{text}");
         assert!(s.total <= max);
+    }
+
+    /// Принятый из каталога старый файл с оборванным хвостом режется под блокировкой; свежий хвост
+    /// может дописывать прежний `serve`, поэтому остаётся до следующего пересмотра.
+    #[test]
+    fn spool_adopt_cuts_only_stale_partial_tail() {
+        let home = tmp("proxy-spool-adopt-partial");
+        let dir = home.join("spool");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = Spool::open(dir.clone());
+        let whole = format!("{}\n", line(10, 0));
+        let old = dir.join("aaaa.jsonl");
+        std::fs::write(&old, format!("{whole}{{\"t\":10")).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&old)
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(120))
+            .unwrap();
+        let fresh = dir.join("bbbb.jsonl");
+        std::fs::write(&fresh, format!("{whole}{{\"t\":10")).unwrap();
+        assert!(s.adopt("aaaa"));
+        assert!(s.adopt("bbbb"));
+        assert_eq!(std::fs::read_to_string(old).unwrap(), whole);
+        assert!(
+            std::fs::read_to_string(fresh)
+                .unwrap()
+                .ends_with("{\"t\":10")
+        );
+        s.append("aaaa", &[line(11, 1)], 11, u64::MAX).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(s.path("aaaa"))
+                .unwrap()
+                .lines()
+                .count(),
+            2
+        );
     }
 
     /// Открытие: недописанная последняя строка отрезается до последнего `\n`; файл без целых

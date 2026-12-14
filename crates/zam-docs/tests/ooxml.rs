@@ -437,7 +437,11 @@ fn sniff_by_signature_not_extension() {
         Some(DocKind::Text)
     );
     assert_eq!(sniff(b"\n  %PDF-1.7\n", "n.txt"), Some(DocKind::Pdf));
-    assert_eq!(sniff(b"\x89PNG\r\n\x1a\n....", "a.docx"), None);
+    // изображение определяется по сигнатуре независимо от расширения — дальше его ждёт OCR
+    assert_eq!(
+        sniff(b"\x89PNG\r\n\x1a\n....", "a.docx"),
+        Some(DocKind::Image)
+    );
     // сигнатура zip и испорченный архив: OOXML по расширению (разбор — `parse_error`, задача 10)
     assert_eq!(sniff(b"PK\x03\x04garbage", "a.docx"), Some(DocKind::Docx));
     assert_eq!(sniff(b"PK\x03\x04garbage", "a.zip"), None);

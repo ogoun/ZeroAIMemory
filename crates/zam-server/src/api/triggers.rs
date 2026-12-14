@@ -32,7 +32,8 @@ use zam_store::{
 
 use super::query;
 use super::scope::{
-    scope_allows_knowledge, scope_allows_solution, skip_foreign, solution_space, user_db,
+    Mode, scope_allows_knowledge, scope_allows_solution, scope_allows_team, skip_foreign,
+    solution_space, space_scope, user_db,
 };
 use super::search::SOLUTION_HEADER;
 use super::search::targets::{WARN_SOLUTION_UNAVAILABLE, WARN_TOKEN_SCOPE};
@@ -96,7 +97,7 @@ async fn solution_group(
     p: &Principal,
     user: &User,
     guid: &SolutionGuid,
-) -> Result<Result<(Db, Space), &'static str>, ApiError> {
+) -> Result<Result<(Id, Db, Space), &'static str>, ApiError> {
     // решение вне области токена (M8.2 §1.2) — исключается с предупреждением, как в поиске
     if !scope_allows_solution(p, guid.as_str()) {
         return Ok(Err(WARN_TOKEN_SCOPE));
@@ -114,7 +115,7 @@ async fn solution_group(
         }
     }
     match solution_space(st, &info).await {
-        Ok(v) => Ok(Ok(v)),
+        Ok((db, space)) => Ok(Ok((info.owner_id, db, space))),
         // пространство решения пропало у владельца — решения для клиента нет
         Err(ApiError::NotFound) => Ok(Err(WARN_UNKNOWN)),
         Err(e) => {
@@ -135,6 +136,51 @@ fn not_modified(headers: &HeaderMap, etag: &str) -> bool {
         .any(|t| t == "*" || t == etag)
 }
 
+async fn shadow_team(
+    st: &AppState,
+    groups: &mut [(Vec<TriggerRow>, String, Id)],
+) -> Result<(), ApiError> {
+    let Some(team_index) = groups.iter().position(|(_, space, _)| space == "team") else {
+        return Ok(());
+    };
+    let keys = groups[team_index]
+        .0
+        .iter()
+        .map(|row| ("entry".to_string(), row.entry_id))
+        .collect();
+    let team = st.system.team_user().await?.ok_or(ApiError::NotFound)?;
+    let db = st.users.get(team.id).await?;
+    let origins = super::team::source_origins(&db, keys).await?;
+    if origins.is_empty() {
+        return Ok(());
+    }
+    let by_copy: std::collections::HashMap<Id, (Id, Id)> = origins
+        .into_iter()
+        .map(|((_, copy), (owner, _, source))| (copy, (owner, source)))
+        .collect();
+    let project_owners: std::collections::HashSet<Id> = groups
+        .iter()
+        .filter(|(_, space, _)| space != "knowledge" && space != "team")
+        .map(|(_, _, owner)| *owner)
+        .collect();
+    for (index, (rows, _, owner)) in groups.iter_mut().enumerate() {
+        if index == team_index {
+            rows.retain(|row| {
+                by_copy
+                    .get(&row.entry_id)
+                    .is_none_or(|(source_owner, _)| !project_owners.contains(source_owner))
+            });
+        } else {
+            rows.retain(|row| {
+                !by_copy
+                    .values()
+                    .any(|origin| *origin == (*owner, row.entry_id))
+            });
+        }
+    }
+    Ok(())
+}
+
 /// `GET /triggers` → 200 `{etag, triggers}` с `ETag` / 304.
 pub async fn list(
     State(st): State<AppState>,
@@ -145,15 +191,16 @@ pub async fn list(
     let q = query(q)?;
     let guid = solution_of(&q, &headers)?;
     let (user, db) = user_db(&st, &p, &headers).await?;
-    // (строки, пространство в ответе)
-    let mut groups: Vec<(Vec<TriggerRow>, String)> = Vec::new();
+    // (строки, пространство в ответе, владелец базы)
+    let mut groups: Vec<(Vec<TriggerRow>, String, Id)> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
     if let Some(g) = &guid {
         match solution_group(&st, &p, &user, g).await? {
-            Ok((odb, space)) => {
+            Ok((owner, odb, space)) => {
                 groups.push((
                     active_triggers(&odb, &[space.id]).await?,
                     g.as_str().to_string(),
+                    owner,
                 ));
             }
             Err(w) => warnings.push(w.into()),
@@ -162,16 +209,30 @@ pub async fn list(
     // Knowledge — по признаку области токена (M8.2 §1.2): без него триггеров Knowledge нет
     if scope_allows_knowledge(&p) {
         let k = space_of_kind(&db, SpaceKind::Knowledge).await?;
-        groups.push((active_triggers(&db, &[k.id]).await?, "knowledge".into()));
+        groups.push((
+            active_triggers(&db, &[k.id]).await?,
+            "knowledge".into(),
+            user.id,
+        ));
     }
+    if scope_allows_team(&p)
+        && let Ok(team) = space_scope(&st, &p, &headers, "team", Mode::Read).await
+    {
+        groups.push((
+            active_triggers(&team.db, &[team.space.id]).await?,
+            "team".into(),
+            team.owner,
+        ));
+    }
+    shadow_team(&st, &mut groups).await?;
     // заголовок insight хук показывает агенту подсказкой: по токену — с маской секретов (задача 5
     // M7.1); шаблон — как есть (это сопоставитель). ETag — по выданному
-    for t in groups.iter_mut().flat_map(|(rows, _)| rows.iter_mut()) {
+    for t in groups.iter_mut().flat_map(|(rows, _, _)| rows.iter_mut()) {
         super::agent_view::view_in_place(&p, &mut t.title);
     }
     let items: Vec<Item> = groups
         .iter()
-        .flat_map(|(rows, space)| {
+        .flat_map(|(rows, space, _)| {
             rows.iter().map(move |t| Item {
                 id: t.id,
                 entry_id: t.entry_id,

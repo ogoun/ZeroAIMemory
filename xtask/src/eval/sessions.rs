@@ -2822,7 +2822,27 @@ pub fn recount(r: &mut SessionsResult, count: Count<'_>) {
     r.info.count_rule = COUNT_RULE.into();
 }
 
-fn compare_files(repo: &Path, arm_path: &Path, bases: &[PathBuf]) -> Result<()> {
+fn team_acceptance(c: &SessionsComparison) -> Result<()> {
+    let all = c.parts.first().context("Team ТС-2: нет общего сравнения")?;
+    let summary = &all.arm_summary;
+    let required = summary.required.total > 0
+        && summary.required.found == summary.required.total
+        && summary
+            .required_by_rep
+            .values()
+            .all(|t| t.total > 0 && t.found == t.total);
+    let ratio = all.total.arm / all.total.base.max(1.0);
+    println!(
+        "Team ТС-2: обязательные строки {}/{}, R={ratio:.4} (норма ≤ 1,0200)",
+        summary.required.found, summary.required.total
+    );
+    if !required || ratio > 1.02 {
+        bail!("Team ТС-2 не прошёл §13.2: обязательные строки 1,0 и R ≤ 1,02");
+    }
+    Ok(())
+}
+
+fn compare_files(repo: &Path, arm_path: &Path, bases: &[PathBuf], team: bool) -> Result<()> {
     if bases.is_empty() {
         bail!("--arm без --compare: сравнивать не с чем");
     }
@@ -2840,8 +2860,36 @@ fn compare_files(repo: &Path, arm_path: &Path, bases: &[PathBuf]) -> Result<()> 
         let (j, m) = write_pair(&prefix, &c, &md)?;
         print!("{md}");
         println!("  {}\n  {}", j.display(), m.display());
+        if team {
+            team_acceptance(&c)?;
+        }
     }
     Ok(())
+}
+
+fn load_team(s: &mut Session, w: &World) -> Result<usize> {
+    let clones: Vec<super::corpus::Insight> = w
+        .insights
+        .iter()
+        .map(|source| {
+            let mut item = source.clone();
+            item.key = format!("team-{}", source.key);
+            item.scope = "global".into();
+            item.area = None;
+            item.supersedes = None;
+            item.retract_reason = None;
+            item.contradicts.clear();
+            item
+        })
+        .collect();
+    let targets = clones
+        .iter()
+        .map(|item| format!("insight:{}", item.key))
+        .collect();
+    s.begin_load();
+    s.load_insights(&clones)?;
+    s.split_team(&targets)?;
+    Ok(clones.len())
 }
 
 /// Одна сессия на свежем сервере: загрузка мира, перезапуск (во всех плечах одинаково: после
@@ -2861,12 +2909,19 @@ fn run_session(
     label: &str,
     count: Count<'_>,
     agent: Option<HookAgent>,
+    team: bool,
 ) -> Result<SessionRun> {
     let w = world(sp, corpus)?;
     let name = session_dir_name(label, &sp.id, rep);
     let mut s = Session::start(p, &spec(name.clone(), sets.to_vec()), server, true)?;
     s.check_model()?;
-    let (refs, due, wnotes) = load_world(&mut s, &w, f)?;
+    let (refs, due, mut wnotes) = load_world(&mut s, &w, f)?;
+    if team {
+        let count = load_team(&mut s, &w)?;
+        wnotes.push(format!(
+            "знания команды: {count} записей через предложения и подтверждение человека"
+        ));
+    }
     let data = s.data.clone();
     s.stop()?;
     if !due.is_empty() {
@@ -3071,7 +3126,7 @@ pub fn main(a: &EvalArgs, p: &Paths) -> Result<()> {
     refuse_grid_with_arm(a)?;
     match a.arm.as_slice() {
         [] => {}
-        [arm] => return compare_files(&p.repo, arm, &a.compare),
+        [arm] => return compare_files(&p.repo, arm, &a.compare, a.team),
         _ => bail!("--sessions: --arm — одно плечо (повторы ТС-2 — --repeat внутри прогона)"),
     }
     let Some(part) = a.split else {
@@ -3253,6 +3308,7 @@ pub fn main(a: &EvalArgs, p: &Paths) -> Result<()> {
                     &run_label,
                     &count,
                     a.hook_agent,
+                    a.team,
                 )
                 .with_context(|| {
                     format!(
@@ -3301,6 +3357,12 @@ pub fn main(a: &EvalArgs, p: &Paths) -> Result<()> {
             "агент хуков — {} (`zam hook --agent`, вывод с пределом канала)",
             a.hook_agent.map_or("claude", HookAgent::as_str)
         ));
+        if a.team {
+            notes.push(
+                "ТС-2 с командой: копии insight проекта перенесены из личной Knowledge через предложения; приёмка — обязательные строки 1,0 и R ≤ 1,02 к плечу без --team"
+                    .into(),
+            );
+        }
         if f.mcp_explicit {
             notes.push("MCP — zam mcp с ZAM_SESSION_ID (явная сессия)".to_string());
         } else {
@@ -3384,7 +3446,7 @@ pub fn main(a: &EvalArgs, p: &Paths) -> Result<()> {
                 recount(&mut base, &count);
                 base
             });
-            try_compare(&mut failed, base, &r, (&file_name(b), &stem), &cp);
+            try_compare(&mut failed, base, &r, (&file_name(b), &stem), &cp, a.team);
         }
         results.push((stem, prefix, r));
     }
@@ -3392,12 +3454,19 @@ pub fn main(a: &EvalArgs, p: &Paths) -> Result<()> {
     if let Some((first_stem, _, first)) = results.first() {
         for (stem, prefix, r) in &results[1..] {
             let cp = PathBuf::from(format!("{}-vs-{first_stem}", prefix.display()));
-            try_compare(&mut failed, Ok(first.clone()), r, (first_stem, stem), &cp);
+            try_compare(
+                &mut failed,
+                Ok(first.clone()),
+                r,
+                (first_stem, stem),
+                &cp,
+                false,
+            );
         }
     }
     if !failed.is_empty() {
         bail!(
-            "прогон записан, но сравнений не записано: {} — сравнить --arm/--compare:\n  {}",
+            "прогон записан, но есть неудачные сравнения: {} — повторить --arm/--compare:\n  {}",
             failed.len(),
             failed.join("\n  ")
         );
@@ -3413,6 +3482,7 @@ fn try_compare(
     arm: &SessionsResult,
     names: (&str, &str),
     cp: &Path,
+    team: bool,
 ) {
     let one = base.and_then(|base| {
         let c = compare(&base, arm, names)?;
@@ -3420,11 +3490,14 @@ fn try_compare(
         let (j, m) = write_pair(cp, &c, &cmd)?;
         print!("{cmd}");
         println!("  {}\n  {}", j.display(), m.display());
+        if team {
+            team_acceptance(&c)?;
+        }
         Ok(())
     });
     if let Err(e) = one {
         let msg = format!("{} против {}: {e:#}", names.1, names.0);
-        println!("  сравнение не записано: {msg}");
+        println!("  сравнение не принято: {msg}");
         failed.push(msg);
     }
 }
@@ -4366,6 +4439,7 @@ queries = ["c"]
             &other_day,
             ("b", "a"),
             &d.join("bad"),
+            false,
         );
         assert_eq!(failed.len(), 1);
         assert!(
@@ -4379,6 +4453,7 @@ queries = ["c"]
             &base,
             ("x", "a"),
             &d.join("x"),
+            false,
         );
         assert_eq!(failed.len(), 2);
         try_compare(
@@ -4387,6 +4462,7 @@ queries = ["c"]
             &base,
             ("b", "a"),
             &d.join("ok"),
+            false,
         );
         assert_eq!(failed.len(), 2);
         assert!(d.join("ok.json").exists() && d.join("ok.md").exists());

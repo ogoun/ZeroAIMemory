@@ -355,7 +355,7 @@ pub(crate) fn idempotency_key(headers: &HeaderMap) -> Result<Option<String>, Api
 /// `POST /spaces/{space}/entries` → 201 `Entry`; повтор с тем же `Idempotency-Key` — 200.
 /// `kind: insight` и `kind: term` — [`super::insights::create`]; отчёт (`multipart/form-data`
 /// или JSON с `kind: report`) — [`super::reports::create`]. JSON читается с пределом
-/// [`super::entries_json_max`]; запись не-отчёта больше [`super::note_body_max`] — 413 до
+/// `super::entries_json_max`; запись не-отчёта больше `super::note_body_max` — 413 до
 /// построения `Value`; тело больше `note_body_max` ждёт разрешения [`super::big_body`] (503).
 pub async fn create(
     State(st): State<AppState>,
@@ -726,7 +726,7 @@ fn parse_time(raw: &str, what: &str) -> Result<Timestamp, ApiError> {
 /// (без вида — 400; новые удаления первыми): у отчётов — [`trash_allowed`], у прочих — право
 /// записи пространства, как у `DELETE` и `restore` ([`trash_feed_allowed`]); иначе 403 (M7 §5.9
 /// п. 3, решение 30). `top_level` и `parent` с корзиной — 422. `noisy=1` — «шумные» insight (M7.3
-/// §6.6 п. 3, решение 68; [`noisy_filter`]): только с `kind=insight` и без корзины (иначе 422), в
+/// §6.6 п. 3, решение 68; `noisy_filter`): только с `kind=insight` и без корзины (иначе 422), в
 /// ответе — `opened_since`.
 pub async fn list(
     State(st): State<AppState>,

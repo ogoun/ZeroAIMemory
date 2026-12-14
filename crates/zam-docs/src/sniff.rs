@@ -29,6 +29,18 @@ const EOCD_TAIL: u64 = crate::ooxml::EOCD_WINDOW;
 /// Каталог сверх лимитов (`max_entries`, `max_central_dir`) — по-прежнему `None`.
 pub fn sniff(bytes: &[u8], name: &str) -> Option<DocKind> {
     let ext = ext_of(name);
+    match sniff_image(bytes) {
+        Some(ImageKind::Png | ImageKind::Jpeg | ImageKind::Webp) => return Some(DocKind::Image),
+        Some(ImageKind::Gif) => return None,
+        None => {}
+    }
+    if bytes.starts_with(&[0x49, 0x49, 0x2A, 0x00])
+        || bytes.starts_with(&[0x4D, 0x4D, 0x00, 0x2A])
+        || bytes.starts_with(&[0x49, 0x49, 0x2B, 0x00])
+        || bytes.starts_with(&[0x4D, 0x4D, 0x00, 0x2B])
+    {
+        return Some(DocKind::Tiff);
+    }
     if bytes.starts_with(b"PK\x03\x04") {
         return sniff_zip(bytes, &ext);
     }
@@ -127,7 +139,7 @@ fn looks_csv_text(bytes: &[u8]) -> bool {
         .all(|&c| c >= 0x20 || matches!(c, b'\t' | b'\n' | b'\r' | 0x0B | 0x0C | 0x1A))
 }
 
-/// [`sniff`] по файлу без чтения его в память: не zip — по началу файла ([`FILE_HEAD`]); zip —
+/// [`sniff`] по файлу без чтения его в память: не zip — по началу файла (`FILE_HEAD`); zip —
 /// по строго проверенному концу центрального каталога (`ooxml::zip_directory`: число записей —
 /// `limits.max_entries`, размер каталога — `limits.max_central_dir`, до разбора каталога), самому
 /// каталогу и не больше 256 КиБ `[Content_Types].xml` или `mimetype`. Ошибка ввода-вывода —

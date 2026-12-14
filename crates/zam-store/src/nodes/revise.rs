@@ -89,7 +89,7 @@ pub async fn update_note(
         .map(|(n, _)| n)
 }
 
-/// [`update_note`] с `Idempotency-Key` (`key`, [`super::idempotency`]): повтор того же запроса —
+/// [`update_note`] с `Idempotency-Key` (`key`, `super::idempotency`): повтор того же запроса —
 /// узел в текущем виде и `false` (без новой ревизии и без проверки `base_rev`); другой запрос с
 /// тем же ключом — `IdempotencyMismatch`. Иначе — правка и `true`.
 pub async fn update_note_keyed(

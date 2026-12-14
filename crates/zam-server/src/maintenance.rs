@@ -20,7 +20,7 @@
 //!
 //! Сборщик мусора блобов (M7.4 §7.4): раз в [`PERIOD`], первый проход — через
 //! [`BLOB_GC_FIRST_RUN`] после старта, при `limits.blob_gc_days > 0` — [`gc_blobs`] по всем
-//! пользователям ([`zam_store::blob_gc::sweep`]). Проход пропускается целиком, пока активен
+//! базам, включая служебную базу Team ([`zam_store::blob_gc::sweep`]). Проход пропускается целиком, пока активен
 //! признак копии или занят замок копий [`BackupRunner`]; пользователь, чьи блобы сейчас пишутся
 //! (замок блобов занят), — до следующего прохода. Итог — строка INFO `blob gc: user=… rows=…
 //! files=… bytes=…` на пользователя и аудит `blobs.gc {users, rows, files, bytes}` при ненулевом
@@ -156,7 +156,7 @@ pub async fn gc_sessions(st: &AppState, now: Timestamp) -> u64 {
 }
 
 async fn gc_sessions_in(system: &SystemStore, users: &UserDbs, now: Timestamp) -> u64 {
-    let list = match system.list_users().await {
+    let list = match system.list_bases().await {
         Ok(v) => v,
         Err(e) => {
             tracing::warn!(error = %e, "обслуживание: список пользователей недоступен");
@@ -189,7 +189,7 @@ pub async fn gc_work_calls(st: &AppState, now: Timestamp) -> u64 {
 }
 
 async fn gc_work_calls_in(system: &SystemStore, users: &UserDbs, now: Timestamp) -> u64 {
-    let list = match system.list_users().await {
+    let list = match system.list_bases().await {
         Ok(v) => v,
         Err(e) => {
             tracing::warn!(error = %e, "обслуживание: список пользователей недоступен");
@@ -225,7 +225,7 @@ pub async fn gc_check_runs(st: &AppState, now: Timestamp) -> u64 {
 }
 
 async fn gc_check_runs_in(system: &SystemStore, users: &UserDbs, now: Timestamp) -> u64 {
-    let list = match system.list_users().await {
+    let list = match system.list_bases().await {
         Ok(v) => v,
         Err(e) => {
             tracing::warn!(error = %e, "обслуживание: список пользователей недоступен");
@@ -260,7 +260,7 @@ pub async fn gc_works(st: &AppState, now: Timestamp) -> u64 {
 }
 
 async fn gc_works_in(system: &SystemStore, users: &UserDbs, now: Timestamp) -> u64 {
-    let list = match system.list_users().await {
+    let list = match system.list_bases().await {
         Ok(v) => v,
         Err(e) => {
             tracing::warn!(error = %e, "обслуживание: список пользователей недоступен");
@@ -300,7 +300,7 @@ async fn gc_snapshots_in(
     keep_days: u32,
     now: Timestamp,
 ) -> u64 {
-    let list = match system.list_users().await {
+    let list = match system.list_bases().await {
         Ok(v) => v,
         Err(e) => {
             tracing::warn!(error = %e, "обслуживание: список пользователей недоступен");
@@ -339,7 +339,7 @@ async fn gc_cache_in(
     cfg: &CacheSection,
     now: Timestamp,
 ) -> u64 {
-    let list = match system.list_users().await {
+    let list = match system.list_bases().await {
         Ok(v) => v,
         Err(e) => {
             tracing::warn!(error = %e, "обслуживание: список пользователей недоступен");
@@ -415,7 +415,7 @@ async fn gc_blobs_in(
         pass.skipped = Some("backup");
         return pass;
     }
-    let list = match system.list_users().await {
+    let list = match system.list_bases().await {
         Ok(v) => v,
         Err(e) => {
             tracing::warn!(error = %e, "обслуживание: список пользователей недоступен");

@@ -7,7 +7,9 @@
 //!   хранилище входа, не секрет) и `base_url` посредника:
 //!   `http://127.0.0.1:<порт>/k/<ключ>/kimi/<хост><путь прежнего base_url>`. Хост и схема прежнего
 //!   адреса — в `kimi_hosts` `agents.json` (посредник шлёт только на эти хосты). Провайдер
-//!   строится заново при каждом включении: в нём порт и ключ.
+//!   строится заново при каждом включении: в нём порт и ключ. Если пользователь изменил провайдер
+//!   после прошлого включения, его таблица остаётся с предупреждением, а не перезаписывается.
+//!   Удалённый пользователем алиас `zam/…` повторное включение не восстанавливает.
 //! - `[models."zam/<имя>"]` — копии алиасов этого провайдера (`kimi-code/<имя>` → `zam/<имя>`) с
 //!   `provider = "zam-kimi"` и « (zam)» в `display_name` (нет — имя алиаса) ([`alias_table`]).
 //! - Новые таблицы — свежие (без позиций файла: встают за исходными) с пустой строкой перед
@@ -16,6 +18,9 @@
 //!   — `None` (таблицы не было; провайдер `zam-kimi` с адресом посредника — тоже, как сбой между
 //!   записью файла и `agents.json`) или её отпечаток (была — вернуть нельзя, `disable` её не
 //!   трогает).
+//! - Унаследованный `overrides.max_input_size` в копию не переносится: порог прямого алиаса не
+//!   должен вызывать сжатие управляемого контекста раньше окна модели. Прочие `overrides`
+//!   сохраняются; порог, заданный у `zam/…` после включения (`zam init --compact`), не затирается.
 //! - **Правки алиаса [решение контроллера M9.1]** (рецензия задачи 9, I2): порог `zam init
 //!   --compact` (`[models."zam/<имя>".overrides]`) и прочие правки пользователя после включения
 //!   переживают повтор `enable`. Сверка трёх отпечатков: таблица в файле = новой копии — не
@@ -34,7 +39,8 @@
 //!     подписки (отдельная строка отчёта).
 //!   - Алиас без правок убирается. Изменённый — `overrides` переходят в
 //!     `[models."kimi-code/X".overrides]`, если прочие ключи не правили, а алиас подписки не
-//!     менялся после включения (его копия = `ours`: прежние `overrides` уже были в копии)
+//!     менялся после включения (его копия = `ours`: прежние `overrides`, кроме унаследованного
+//!     `max_input_size`, уже были в копии)
 //!     **[решение контроллера M9.1]**; иначе алиас остаётся (предупреждение).
 //!   - Оставленный алиас (`provider = "zam-kimi"`) следующее включение не затирает: правки на
 //!     месте, недостающие ключи копии добавляются, прежнее значение — `None` (предупреждение)
@@ -49,7 +55,7 @@ use std::path::Path;
 use toml_edit::{DocumentMut, Item, Table};
 
 use super::super::agents_file::AgentEntry;
-use super::keys::{Keys, TomlKeys, revert_keys, set_str, table_sha, toml_doc, toml_key};
+use super::keys::{Keys, TomlKeys, revert_keys, set_str, table_sha, toml_doc, toml_get, toml_key};
 use super::{Change, Ctx, WARN, is_loop_url, prior};
 use crate::client::CliError;
 use crate::cmd::hook::Agent;
@@ -206,6 +212,12 @@ fn sources(doc: &DocumentMut) -> Vec<(String, String)> {
 /// Копия `zam/…` алиаса подписки `src` (таблица `orig`, см. модуль).
 fn alias_table(orig: &Table, src: &str) -> Table {
     let mut copy = fresh_copy(orig);
+    if let Some(overrides) = copy.get_mut(OVERRIDES).and_then(Item::as_table_mut) {
+        overrides.remove("max_input_size");
+        if overrides.is_empty() {
+            copy.remove(OVERRIDES);
+        }
+    }
     copy.set_implicit(false);
     copy.set_dotted(false);
     let shown = orig
@@ -302,28 +314,25 @@ pub fn plan(
     // прежние значения — до правки
     let mut saved = BTreeMap::new();
     let mut before = BTreeMap::new();
+    for key in
+        std::iter::once(provider_key.clone()).chain(aliases.iter().map(|(_, z)| alias_key(z)))
     {
-        let k = TomlKeys(&mut doc);
-        for key in
-            std::iter::once(provider_key.clone()).chain(aliases.iter().map(|(_, z)| alias_key(z)))
-        {
-            let cur = k.get(&key);
-            // алиас с provider = zam-kimi — тоже наш: оставлен прошлым выключением с правками
-            // **[решение контроллера M9.1]**
-            let ours_like = if key == provider_key {
-                looped
-            } else {
-                alias_of(&key)
-                    .is_some_and(|z| alias_provider(k.0.get("models").and_then(|m| m.get(&z))))
-            };
-            let was = match on {
-                Some(e) if e.ours.contains_key(&key) => e.saved.get(&key).cloned().flatten(),
-                _ if ours_like => None,
-                _ => cur.clone(),
-            };
-            saved.insert(key.clone(), was);
-            before.insert(key, cur);
-        }
+        let cur = toml_get(&doc, &key);
+        // алиас с provider = zam-kimi — тоже наш: оставлен прошлым выключением с правками
+        // **[решение контроллера M9.1]**
+        let ours_like = if key == provider_key {
+            looped
+        } else {
+            alias_of(&key)
+                .is_some_and(|z| alias_provider(doc.get("models").and_then(|m| m.get(&z))))
+        };
+        let was = match on {
+            Some(e) if e.ours.contains_key(&key) => e.saved.get(&key).cloned().flatten(),
+            _ if ours_like => None,
+            _ => cur.clone(),
+        };
+        saved.insert(key.clone(), was);
+        before.insert(key, cur);
     }
     let cur_model = default_model(&doc);
     // алиас посредника в default_model — выбор пользователя: прежнее значение — его алиас
@@ -350,7 +359,20 @@ pub fn plan(
         .get_mut("providers")
         .and_then(Item::as_table_mut)
         .ok_or_else(|| no_managed(path, "providers — не таблица"))?;
-    if providers.get(ZAM_PROVIDER).map(table_sha) != Some(provider_sha.clone()) {
+    let current_provider = providers.get(ZAM_PROVIDER).map(table_sha);
+    let provider_last = on.and_then(|e| e.ours.get(&provider_key));
+    let replace_provider = match (&current_provider, provider_last) {
+        (Some(cur), _) if *cur == provider_sha => false,
+        (Some(cur), Some(last)) if cur != last => {
+            notes.push(format!(
+                "{WARN}Kimi Code: провайдер {ZAM_PROVIDER} изменён после включения — правки \
+                 оставлены; проверьте его base_url, запросы могут идти мимо посредника"
+            ));
+            false
+        }
+        _ => true,
+    };
+    if replace_provider {
         providers.insert(ZAM_PROVIDER, Item::Table(provider));
     }
     ours.insert(provider_key.clone(), provider_sha);
@@ -392,6 +414,13 @@ pub fn plan(
                     }
                     None => None,
                 },
+                // пользователь удалил наш алиас после включения — не создавать его снова
+                None if last.is_some() => {
+                    notes.push(format!(
+                        "{WARN}Kimi Code: алиас {z} удалён после включения — не восстанавливаю"
+                    ));
+                    None
+                }
                 _ => Some(fresh),
             };
             if let Some(t) = table {
@@ -805,6 +834,197 @@ mod tests {
         assert!(pb < q, "{text}");
         assert!(text.contains("[p.b.o]"), "{text}");
         assert_eq!(plain(doc["p"]["b"]["x"].as_value().unwrap()), "1");
+    }
+
+    /// Порог сжатия прямого алиаса не наследуется; прочие пределы и оформление модели сохраняются.
+    #[test]
+    fn alias_drops_inherited_compaction_threshold() {
+        for source in [
+            "[models.\"kimi-code/a\"]\nprovider = \"managed:kimi-code\"\nmodel = \"a\"\n\
+             max_context_size = 1048576\n[models.\"kimi-code/a\".overrides]\nmax_input_size = 150000\n",
+            "[models.\"kimi-code/a\"]\nprovider = \"managed:kimi-code\"\nmodel = \"a\"\n\
+             [models.\"kimi-code/a\".overrides]\nmax_input_size = 150000\nreserved_context_size = 20000\n",
+        ] {
+            let doc: DocumentMut = source.parse().unwrap();
+            let copy = alias_table(
+                doc["models"]["kimi-code/a"].as_table().unwrap(),
+                "kimi-code/a",
+            );
+            assert_eq!(copy["provider"].as_str(), Some("zam-kimi"));
+            assert_eq!(copy["model"].as_str(), Some("a"));
+            assert!(
+                copy.get(OVERRIDES)
+                    .and_then(|o| o.get("max_input_size"))
+                    .is_none(),
+                "{copy:?}"
+            );
+            if source.contains("reserved_context_size") {
+                assert_eq!(
+                    copy[OVERRIDES]["reserved_context_size"].as_integer(),
+                    Some(20000)
+                );
+            } else {
+                assert_eq!(copy["max_context_size"].as_integer(), Some(1048576));
+                assert!(copy.get(OVERRIDES).is_none(), "{copy:?}");
+            }
+        }
+    }
+
+    fn plan_ctx() -> Ctx<'static> {
+        Ctx {
+            home: Path::new("h"),
+            env: Vec::new(),
+            port: 7811,
+            key: "0123456789abcdef0123456789abcdef",
+        }
+    }
+
+    fn legacy_enabled() -> (DocumentMut, AgentEntry) {
+        let source = "default_model = \"zam/a\"\n\
+                      [providers.\"managed:kimi-code\"]\ntype = \"kimi\"\n\
+                      base_url = \"https://api.example.test/coding/v1\"\n\
+                      [models.\"kimi-code/a\"]\nprovider = \"managed:kimi-code\"\nmodel = \"a\"\n\
+                      [models.\"kimi-code/a\".overrides]\nmax_input_size = 150000\n";
+        let mut doc: DocumentMut = source.parse().unwrap();
+        let orig = doc["models"]["kimi-code/a"].as_table().unwrap();
+        let mut legacy = alias_table(orig, "kimi-code/a");
+        legacy[OVERRIDES]["max_input_size"] = toml_edit::value(150000);
+        let legacy_sha = sha_of(&legacy);
+        doc["models"]
+            .as_table_mut()
+            .unwrap()
+            .insert("zam/a", Item::Table(legacy));
+        let entry = AgentEntry {
+            enabled: true,
+            saved: BTreeMap::from([
+                (alias_key("zam/a"), None),
+                (DEFAULT_MODEL.to_string(), Some("kimi-code/a".to_string())),
+            ]),
+            ours: BTreeMap::from([
+                (alias_key("zam/a"), legacy_sha),
+                (DEFAULT_MODEL.to_string(), "zam/a".to_string()),
+            ]),
+            ..AgentEntry::default()
+        };
+        (doc, entry)
+    }
+
+    #[test]
+    fn plan_migrates_unchanged_legacy_alias_and_reverts() {
+        let (doc, entry) = legacy_enabled();
+        let change = plan(
+            &plan_ctx(),
+            Some(&entry),
+            Path::new("config.toml"),
+            Some(&doc.to_string()),
+        )
+        .unwrap();
+        let mut migrated: DocumentMut = change.text.parse().unwrap();
+        assert_eq!(
+            migrated["models"]["kimi-code/a"][OVERRIDES]["max_input_size"].as_integer(),
+            Some(150000)
+        );
+        assert!(
+            migrated["models"]["zam/a"]
+                .get(OVERRIDES)
+                .and_then(|o| o.get("max_input_size"))
+                .is_none(),
+            "{migrated}"
+        );
+        assert_eq!(migrated[DEFAULT_MODEL].as_str(), Some("zam/a"));
+
+        let mut notes = Vec::new();
+        assert!(revert(
+            &mut migrated,
+            &change.ours,
+            &change.saved,
+            &mut notes
+        ));
+        assert!(doc_has_alias(&migrated, "kimi-code/a"));
+        assert!(!doc_has_alias(&migrated, "zam/a"));
+        assert_eq!(migrated[DEFAULT_MODEL].as_str(), Some("kimi-code/a"));
+    }
+
+    #[test]
+    fn plan_keeps_user_compaction_threshold() {
+        let (mut doc, entry) = legacy_enabled();
+        doc["models"]["zam/a"][OVERRIDES]["max_input_size"] = toml_edit::value(120000);
+        let change = plan(
+            &plan_ctx(),
+            Some(&entry),
+            Path::new("config.toml"),
+            Some(&doc.to_string()),
+        )
+        .unwrap();
+        let migrated: DocumentMut = change.text.parse().unwrap();
+        assert_eq!(
+            migrated["models"]["zam/a"][OVERRIDES]["max_input_size"].as_integer(),
+            Some(120000)
+        );
+        assert!(
+            change.notes.iter().any(|n| n.contains("правки оставлены")),
+            "{:?}",
+            change.notes
+        );
+    }
+
+    fn first_enable(doc: &DocumentMut) -> (AgentEntry, String) {
+        let change = plan(
+            &plan_ctx(),
+            None,
+            Path::new("config.toml"),
+            Some(&doc.to_string()),
+        )
+        .unwrap();
+        let entry = AgentEntry {
+            enabled: true,
+            saved: change.saved,
+            ours: change.ours,
+            ..AgentEntry::default()
+        };
+        (entry, change.text)
+    }
+
+    #[test]
+    fn plan_keeps_user_provider_and_deleted_alias() {
+        let (doc, _) = legacy_enabled();
+        let (entry, enabled) = first_enable(&doc);
+        let mut edited: DocumentMut = enabled.parse().unwrap();
+        edited["providers"]["zam-kimi"]["base_url"] = toml_edit::value("https://user.example/v1");
+        let change = plan(
+            &plan_ctx(),
+            Some(&entry),
+            Path::new("config.toml"),
+            Some(&edited.to_string()),
+        )
+        .unwrap();
+        let kept: DocumentMut = change.text.parse().unwrap();
+        assert_eq!(
+            kept["providers"]["zam-kimi"]["base_url"].as_str(),
+            Some("https://user.example/v1")
+        );
+        assert!(
+            change.notes.iter().any(|n| n.contains("мимо посредника")),
+            "{:?}",
+            change.notes
+        );
+
+        let mut deleted: DocumentMut = enabled.parse().unwrap();
+        deleted["models"].as_table_mut().unwrap().remove("zam/a");
+        let change = plan(
+            &plan_ctx(),
+            Some(&entry),
+            Path::new("config.toml"),
+            Some(&deleted.to_string()),
+        )
+        .unwrap();
+        let kept: DocumentMut = change.text.parse().unwrap();
+        assert!(!doc_has_alias(&kept, "zam/a"));
+        assert!(
+            change.notes.iter().any(|n| n.contains("не восстанавливаю")),
+            "{:?}",
+            change.notes
+        );
     }
 
     /// Документ с алиасом подписки `kimi-code/a` и его копией `zam/a` (`extra` — строки в конце

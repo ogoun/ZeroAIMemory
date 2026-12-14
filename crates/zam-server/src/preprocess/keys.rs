@@ -191,6 +191,31 @@ pub fn candidates(prompt: &str, idents: &Idents) -> Vec<Key> {
     out
 }
 
+const QUERY_SYNONYMS: &[&[&str]] = &[&["испо", "подм", "мутац"], &["верн", "откат"]];
+
+/// Небольшой общий словарь v2 для описания правок кода; расширяются только группы, уже
+/// представленные в запросе. Веса и дальнейший отбор остаются обычными, по IDF синонима.
+pub fn expand_synonyms(mut keys: Vec<Key>) -> Vec<Key> {
+    for group in QUERY_SYNONYMS {
+        if !keys
+            .iter()
+            .any(|k| k.kind == KeyKind::Word && group.contains(&k.stems[0].as_str()))
+        {
+            continue;
+        }
+        for synonym in *group {
+            if keys.len() < CANDIDATES_MAX
+                && !keys
+                    .iter()
+                    .any(|k| k.kind == KeyKind::Word && k.stems[0] == *synonym)
+            {
+                keys.push(Key::new(synonym, vec![(*synonym).into()], KeyKind::Word));
+            }
+        }
+    }
+    keys
+}
+
 /// IDF по числу листов `n` и числу листов с термином `df`.
 pub fn idf(n: u64, df: u64) -> f64 {
     let (n, df) = (n as f64, df as f64);
@@ -262,6 +287,19 @@ mod tests {
         );
         assert!(!x.iter().any(|k| k.kind == KeyKind::Word && k.text == "при"));
         assert!(x.iter().any(|k| k.kind == KeyKind::Pair), "{x:#?}");
+    }
+
+    #[test]
+    fn synonyms_expand_only_present_group() {
+        let p = "Испорти функцию, затем верни прежний текст";
+        let x = expand_synonyms(candidates(p, &super::super::idents::extract(p)));
+        assert!(x.iter().any(|k| k.text == "мутац"), "{x:#?}");
+        assert!(x.iter().any(|k| k.text == "откат"), "{x:#?}");
+        let other = expand_synonyms(candidates(
+            "Настрой порт сервера",
+            &super::super::idents::extract("Настрой порт сервера"),
+        ));
+        assert!(!other.iter().any(|k| k.text == "мутац"));
     }
 
     /// Веса: нет в индексе и частое — 0 (отброшены); идентификатор ×2 и MUST; редкое тяжелее.

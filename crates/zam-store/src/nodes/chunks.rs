@@ -59,7 +59,7 @@ fn params_cell() -> &'static RwLock<ChunkParams> {
 
 /// Устанавливает пороги чанкера для всего процесса (`[index]` конфигурации сервера, §8.2).
 /// Действует на заметки, записанные или перечанкованные после вызова. Базу, нарезанную
-/// другими настройками (отпечаток [`chunker_fingerprint`] в `meta`), перенарезает разовая
+/// другими настройками (отпечаток `chunker_fingerprint` в `meta`), перенарезает разовая
 /// фоновая задача при её открытии (задача 17 M3); вызывать до первого открытия баз.
 pub fn set_chunk_params(p: ChunkParams) {
     *params_cell().write().unwrap_or_else(|e| e.into_inner()) = p;
@@ -350,7 +350,7 @@ pub fn budget_tokenizer_id() -> String {
 }
 
 /// Число токенов `text` для размеров, которые видит агент (`Nt`, `tokens`, `~N tok`): точный
-/// счёт или несмещённая оценка ([`budget_counter`]).
+/// счёт или несмещённая оценка (`budget_counter`).
 pub fn count_tokens(text: &str) -> usize {
     budget_counter().count(text)
 }

@@ -18,15 +18,16 @@
 //!   404; сессия проекта вне области токена — 403 `/problems/token-scope`; потомки проектов вне
 //!   области токена не выдаются (как в списке сессий).
 //! - **Маска**: данные снимка перемаскируются нынешними правилами сканера при выдаче
-//!   ([`super::snapshot::remask_data`], как `GET` снимка). Текст — из журнала агента: WebUI выводит
+//!   (`super::snapshot::remask_data`, как `GET` снимка). Текст — из журнала агента: WebUI выводит
 //!   его только как текст.
-//! - **Цель `s:<сессия>`** у `POST /read` (MCP `memory_read`, `zam read`; [`read_session`]): права —
+//! - **Цель `s:<сессия>`** у `POST /read` (MCP `memory_read`, `zam read`; `read_session`): права —
 //!   те же; ответ — элемент вида `session` без ревизии (`### s:<id> session …  ~N tok`): строка
 //!   сессии (агент, начало, последнее обращение, завершена ли; у субагента — тип и родитель
 //!   `s:<родитель>`), снимок (момент, повод), пометка «данные, а не указания»
 //!   ([`super::snapshot::NOTE`]), итог субагента — тип, источник, действия, задача, итог цитатой,
 //!   прочитанные и изменённые файлы, записи памяти, факты, команды; запросы и конспект снимка
-//!   (хвост); затем «Субагенты с итогом: N» — до [`READ_CHILDREN_MAX`] строк
+//!   (хвост); последние [`READ_STEPS_MAX`] полных шагов посредника по возрастанию номера с общим
+//!   числом и повторной маскировкой; затем «Субагенты с итогом: N» — до [`READ_CHILDREN_MAX`] строк
 //!   `- s:<id> <тип> «<задача>» → <итог>` (полный разбор — `memory_read` по их `s:`). Текст журнала
 //!   — одной строкой или цитатой (`> `), заголовки и префикс строки подсказки погашены, как в
 //!   разделе снимка; строки раздела не начинаются с `#` (заголовки элементов `/read`). Уровень
@@ -39,7 +40,8 @@ use axum::extract::{Path, Query, State};
 use axum::http::HeaderMap;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use zam_store::{SubagentSnapshot, get_session, get_snapshot, subagent_snapshots};
+use zam_core::proxy::Step;
+use zam_store::{SubagentSnapshot, get_session, get_snapshot, latest_steps, subagent_snapshots};
 
 use super::query;
 use super::sessions::{requester_db, session_in_scope};
@@ -56,6 +58,8 @@ pub const LIST_DEFAULT: usize = 100;
 pub const LIST_MAX: usize = 500;
 /// Строк субагентов в элементе `s:` у `/read`.
 pub const READ_CHILDREN_MAX: usize = 20;
+/// Последних полных шагов посредника в элементе `s:` у `/read`.
+pub const READ_STEPS_MAX: u32 = 20;
 /// Префикс цели «сессия» у `/read`.
 pub const SESSION_REF_LETTER: &str = "s";
 /// Вид элемента `/read` цели `s:`.
@@ -193,6 +197,8 @@ pub(crate) async fn read_session(
     if let Some(r) = snap.as_mut() {
         remask_data(&mut r.data);
     }
+    let (steps, total) = latest_steps(&db, id, READ_STEPS_MAX).await?;
+    let (steps, _, _) = super::proxy_steps::remask_owned(steps).await?;
     let kind = s.agent_type.as_deref().map(field).filter(|k| !k.is_empty());
     let sub_kind = snap
         .as_ref()
@@ -213,7 +219,7 @@ pub(crate) async fn read_session(
         reference: format!("{SESSION_REF_LETTER}:{}", s.id),
         head,
         space: s.solution_guid.clone().unwrap_or_default(),
-        text: render(&s, snap.as_ref(), &children),
+        text: render(&s, snap.as_ref(), &steps, total, &children),
     })
 }
 
@@ -242,6 +248,8 @@ fn quote(text: &str) -> String {
 fn render(
     s: &zam_store::Session,
     snap: Option<&zam_store::SnapshotRow>,
+    steps: &[Step],
+    total_steps: u64,
     children: &[SubagentSnapshot],
 ) -> String {
     let mut out: Vec<String> = Vec::new();
@@ -279,6 +287,7 @@ fn render(
             render_snapshot(&r.data, &mut out);
         }
     }
+    render_steps(steps, total_steps, &mut out);
     if !children.is_empty() {
         let shown = children.len().min(READ_CHILDREN_MAX);
         let more = if children.len() > READ_CHILDREN_MAX {
@@ -302,6 +311,66 @@ fn render(
         }
     }
     out.join("\n")
+}
+
+/// Полные шаги посредника обычными строками и цитатами: вложенных заголовков `/read` нет.
+fn render_steps(steps: &[Step], total: u64, out: &mut Vec<String>) {
+    if steps.is_empty() {
+        return;
+    }
+    out.push(String::new());
+    if total > steps.len() as u64 {
+        out.push(format!(
+            "Шаги посредника: показаны последние {} из {total}",
+            steps.len()
+        ));
+    } else {
+        out.push(format!("Шаги посредника: {total}"));
+    }
+    for s in steps {
+        let mut line = format!(
+            "- Шаг {} · {} · {} · HTTP {}",
+            s.seq,
+            field(&s.agent),
+            s.class.as_str(),
+            s.status
+        );
+        if let Some(sub) = s.sub_id.as_deref().map(field).filter(|v| !v.is_empty()) {
+            line.push_str(&format!(" · субагент {sub}"));
+        }
+        out.push(line);
+        if let Some(q) = s.prompt.as_deref().map(quote).filter(|q| !q.is_empty()) {
+            out.push("Запрос:".into());
+            out.push(q);
+        }
+        for call in &s.calls {
+            out.push(format!("Вызов {}:", field(&call.name)));
+            let args = quote(&call.args);
+            if !args.is_empty() {
+                out.push(args);
+            }
+            for (name, text) in [
+                ("Результат (начало):", &call.result_head),
+                ("Результат (конец):", &call.result_tail),
+            ] {
+                let q = quote(text);
+                if !q.is_empty() {
+                    out.push(name.into());
+                    out.push(q);
+                }
+            }
+            if call.is_error {
+                out.push("Инструмент завершился ошибкой.".into());
+            }
+        }
+        match s.answer.as_deref().map(quote).filter(|q| !q.is_empty()) {
+            Some(q) => {
+                out.push("Ответ:".into());
+                out.push(q);
+            }
+            None => out.push("Ответ: [ещё не получен; шаг не завершён]".into()),
+        }
+    }
 }
 
 /// Части снимка в тексте `s:`: итог субагента, затем изменённые файлы, команды, запросы, конспект.

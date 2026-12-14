@@ -86,7 +86,7 @@ pub const RANK_PENDING: &str = "rank pending";
 /// Правила ранжирования карты сервера — ранги, фокус и рёбра обзора по одним правилам: M7.5 —
 /// [`RankWeights::M75`] (M6 и связывание В2 «экспорт»; выбор `cargo xtask code-bench` по правилу
 /// спецификации M7 §8.6 п. 3, журнал этапа «M7.5 · Задача 4»). Ранги, посчитанные другими
-/// правилами (база до M7.5), пересчитываются при первом запросе карты ([`check_rank_rules`]).
+/// правилами (база до M7.5), пересчитываются при первом запросе карты (`check_rank_rules`).
 pub const RANK_WEIGHTS: RankWeights = RankWeights::M75;
 /// Рёбер в `format=json` не больше (обзор WebUI, §11).
 const EDGES_MAX: usize = 120;
@@ -1051,7 +1051,7 @@ pub async fn sync(
             let same = match body_sc {
                 SpaceRef::Solution(g) => sc.space.solution_guid.as_deref() == Some(g.as_str()),
                 SpaceRef::Id(id) => sc.space.id == id,
-                SpaceRef::Fixed(_) => false,
+                SpaceRef::Fixed(_) | SpaceRef::Team => false,
             };
             if !same {
                 return Err(unprocessable("solution: не совпадает с X-Zam-Solution"));

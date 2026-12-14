@@ -248,6 +248,26 @@ async fn project_rules_digest_section() {
     assert!(j["project_rules_tokens"].as_u64().unwrap() > 0, "{j}");
 }
 
+/// Текст правила проекта проходит маскировку агентского ответа: секрет не попадает ни в раздел
+/// дайджеста, ни в JSON карточки. Исходная заметка в базе остаётся доступна человеку в WebUI.
+#[tokio::test]
+async fn project_rules_secret_masked_in_recall() {
+    let a = server("secret-mask").await;
+    let key = format!("{}{}", "AKIA", "QWERTYUIOPASDFGH");
+    let content = format!("# Секрет\n\nКлюч развёртывания: {key}\n");
+    let rule = note(&a, G, "rules/секрет", &content).await;
+    let j = ok(
+        &a,
+        Some("pr-secret"),
+        json!({"event": "session_start", "solution": G}),
+    )
+    .await;
+    let raw = serde_json::to_string(&j).unwrap();
+    assert!(!raw.contains(&key), "{raw}");
+    assert!(raw.contains("‹secret›"), "{raw}");
+    assert!(ids(&j).contains(&rule), "{j}");
+}
+
 /// §6.1: без правил проекта раздела нет, `project_rules_tokens: 0`, события `project_rules` в
 /// учёте сессии нет; `### Правила` — как прежде.
 #[tokio::test]
@@ -833,6 +853,21 @@ async fn project_rules_member_digest() {
     assert!(!j["text"].as_str().unwrap().contains(TITLE), "{j}");
     assert!(!ids(&j).contains(&rule), "{j}");
     assert_eq!(j["project_rules_tokens"], 0, "{j}");
+
+    // Пользователь вообще без запроса доступа — тоже без правил чужого решения.
+    let (_, outsider) = w.a.new_user("Без запроса").await;
+    let r = recall(
+        &w.a,
+        &outsider,
+        Some("pm-outsider"),
+        json!({"event": "session_start", "solution": reports::G}),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let j = r.json();
+    assert!(!j["text"].as_str().unwrap().contains(TITLE), "{j}");
+    assert!(!ids(&j).contains(&rule), "{j}");
+    assert_eq!(j["project_rules_tokens"], 0, "{j}");
 }
 
 /// §7.1: `event=prompt` с запросом о правиле проекта — строка «правило проекта <путь без rules/>
@@ -871,6 +906,32 @@ async fn project_rules_prompt_hint() {
     assert_eq!(
         reason_of(&j, &rule).as_deref(),
         Some("project_rules"),
+        "{j}"
+    );
+}
+
+/// Заметка с путём ровно `rules` — не правило проекта: guard использует этот путь для каталога,
+/// а подсказка, как дайджест и хранилище, принимает только заметки строго под `rules/`.
+#[tokio::test]
+async fn project_rules_root_note_not_prompt_hint() {
+    let a = server("prompt-root-note").await;
+    let root = note(
+        &a,
+        G,
+        "rules",
+        "# Корень\n\nТелескоп калибруем по корневой заметке.\n",
+    )
+    .await;
+    let j = ok(
+        &a,
+        Some("pp-root"),
+        json!({"event": "prompt", "solution": G, "prompt": "калибровка телескоп"}),
+    )
+    .await;
+    assert!(!ids(&j).contains(&root), "{j}");
+    assert_ne!(reason_of(&j, &root).as_deref(), Some("project_rules"));
+    assert!(
+        !j["text"].as_str().unwrap().contains("корневой заметке"),
         "{j}"
     );
 }

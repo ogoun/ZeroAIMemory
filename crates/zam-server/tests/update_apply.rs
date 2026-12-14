@@ -1034,10 +1034,9 @@ fn apply_signal_after_replace_rolls_back() {
         .work()
         .join(format!("rollback-{OLD}"))
         .join(zam_server::update::install::MANIFEST_FILE);
-    assert!(
-        log.contains(&format!("опись отката — {}", manifest.display())),
-        "{log}"
-    );
+    let log = log.replace('\\', "/");
+    let manifest = manifest.to_string_lossy().replace('\\', "/");
+    assert!(log.contains(&format!("опись отката — {manifest}")), "{log}");
     ctl.kill();
 }
 

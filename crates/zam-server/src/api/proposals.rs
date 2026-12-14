@@ -20,7 +20,7 @@
 //!   умолчанию; иное — 400), `status` — один из статусов (без него — все, кроме `skipped`: отказ
 //!   исполнителя человеку не показывается), `author` — `me` (агенты пользователя запроса, то же,
 //!   что `agent`) | `agent` | `model`; новые первыми, `limit` 1..=200 (50).
-//! - `GET /proposals/counts` → `{rules}` — открытых кандидатов (метка дерева «кандидаты: N»).
+//! - `GET /proposals/counts` → `{rules, tidy, team, review}` — открытые кандидаты по видам.
 //! - `GET /proposals/{id}` (`o:<id>` или id) → карточка и `rules_tokens {now, after}` (оценка
 //!   Rules в дайджесте сейчас и с кандидатом, §6.7 п. 4), `sources` (ссылки основания с
 //!   заголовками; токену заметки Human и отчёты — как несуществующие).
@@ -28,7 +28,7 @@
 //!   путь и текст можно поправить (человек вправе дописать адрес или пример — решение 58; маска
 //!   секрета — 422); заметка Rules создаётся **тем же кодом, что заметка WebUI**
 //!   (`nodes::write::create_note_in`), автор — человек, сообщение ревизии — «из предложения
-//!   o:<id> (model:<имя> | сессия <id>)» (решение 60); путь занят — 409 `code: path_taken`;
+//!   o:`<id>` (model:<имя> | сессия `<id>`)» (решение 60); путь занят — 409 `code: path_taken`;
 //!   предложение `accepted` с `result_ref: n:<id>`; не `proposed` — 409 `code: not_open`.
 //!   Ответ `{proposal, note}`. Аудит `proposal.accept {id, type, result}` — без текста.
 //! - `POST /proposals/{id}/decline {note?}` — только сессия WebUI: `declined` (источник работы
@@ -46,14 +46,14 @@
 //! или `append`): ревизии всех записей сверяются до первой операции — не та — предложение
 //! `stale`, 409 `code: stale`; операция — **тем же кодом, что у человека в WebUI** (замещение,
 //! отзыв, `PATCH` записи, создание термина), от имени человека, сообщение ревизии «из
-//! предложения o:<id> (model:<имя> | сессия <id>)» ([`accept_tidy`]). Удаления нет. «Отклонить» —
+//! предложения o:`<id>` (model:<имя> | сессия `<id>`)» (`accept_tidy`). Удаления нет. «Отклонить» —
 //! `declined`: тот же кандидат по ссылкам больше не предлагается ни в какой ревизии.
 //!
 //! **Рабочее место разбора** (M7.7 §13.3, признак `proposals_workbench`): карточка `GET
 //! /proposals/{id}` уборки — ещё `related` (связанные записи, которые видел исполнитель) и
 //! `record_facts` (живое состояние каждой записи: пространство по имени, вид, надёжность,
 //! ревизия, время записи и правки, первые строки, показы, ссылки на файлы с состоянием и
-//! связанные записи — готовые подсказки связей, [`record_facts`]); кандидата в Rules — `overlap`
+//! связанные записи — готовые подсказки связей, `record_facts`); кандидата в Rules — `overlap`
 //! (правила Rules, с которыми он пересекается: заголовок, векторы или слова) и у источников —
 //! пространство, вид, надёжность и время записи. «Применить» уборки — ещё операция `confirm`
 //! (гипотеза → `theorem` с доказательством-ссылкой) и `verify_refs: true` у `append` и `confirm`
@@ -62,7 +62,7 @@
 //! ([`zam_store::entry_refs_verified`]); ответ — `verified: N`. «Принять» кандидата в Rules —
 //! ещё `{append_to: "n:<id>", content?}`: текст дописывается к заметке Rules тем же кодом, что
 //! правка заметки в WebUI (`PUT /nodes/{id}`), от имени человека с сообщением ревизии «из
-//! предложения o:<id> (…)»; предложение `accepted`, `result_ref` — эта заметка.
+//! предложения o:``<id>`` (…)»; предложение `accepted`, `result_ref` — эта заметка.
 //!
 //! **«Объяснить»** (M7.7 §13.4, признак `proposals_explain`): `POST /proposals/{id}/explain
 //! {buttons?, again?}` — понятное человеку объяснение предложения ([`explain_post`]; вид работы
@@ -119,7 +119,7 @@ pub const HUMAN_ONLY_DETAIL: &str = "предложение (кандидата 
 /// Решения по предложениям — по одному: у принятия создание заметки и решение — два шага, и
 /// отклонение или отзыв между ними оставили бы заметку при ответе 409 (ревью r1, Minor 1); второе
 /// решение того же кандидата ждёт первое и видит его итог.
-static DECIDING: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(Default::default);
+pub(crate) static DECIDING: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(Default::default);
 
 /// Предложение по ссылке `o:<id>` или id.
 fn proposal_id(raw: &str) -> Result<Id, ApiError> {
@@ -134,9 +134,8 @@ fn proposal_id(raw: &str) -> Result<Id, ApiError> {
 fn parse_type(raw: Option<&str>) -> Result<ProposalType, ApiError> {
     match raw.map(str::trim).filter(|s| !s.is_empty()) {
         None => Ok(ProposalType::Rule),
-        Some(s) => {
-            ProposalType::parse(s).ok_or_else(|| ApiError::BadRequest("type: rule | tidy".into()))
-        }
+        Some(s) => ProposalType::parse(s)
+            .ok_or_else(|| ApiError::BadRequest("type: rule | tidy | team".into())),
     }
 }
 
@@ -162,7 +161,7 @@ fn target_of(spaces: &Spaces, x: &Proposal) -> Option<RuleTarget> {
 /// Предложение как JSON (карточка списка); токену — с маской. У `rule` — цель `scope` (`all` |
 /// `project`) и `solution` (GUID решения цели или `null`) по справочнику пространств `spaces`
 /// (M9.1, правила проекта §8.4). У `tidy` — ещё поля кандидата уборки из `payload`
-/// (`candidate`, `signals`, `records`, `ops`, `op`); `stale` ставит вызывающий ([`mark_live`]).
+/// (`candidate`, `signals`, `records`, `ops`, `op`); `stale` ставит вызывающий (`mark_live`).
 pub fn proposal_json(p: &Principal, x: &Proposal, spaces: &Spaces) -> Value {
     let ts = |t: Option<jiff::Timestamp>| t.map(zam_store::time::fmt_ts);
     let mut v = json!({
@@ -195,6 +194,9 @@ pub fn proposal_json(p: &Principal, x: &Proposal, spaces: &Spaces) -> Value {
                 .and_then(RuleTarget::guid)
                 .map(SolutionGuid::as_str)
         );
+    }
+    if x.ptype == ProposalType::TeamReview {
+        v["payload"] = x.payload.clone();
     }
     if x.ptype == ProposalType::Tidy {
         for k in ["candidate", "signals", "records", "related", "ops", "op"] {
@@ -323,21 +325,30 @@ fn not_open(x: &Proposal) -> ApiError {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct CreateBody {
+pub(crate) struct CreateBody {
     #[serde(rename = "type")]
-    ptype: String,
-    path: String,
-    content: String,
-    reason: String,
+    pub(crate) ptype: String,
+    pub(crate) path: Option<String>,
+    pub(crate) content: Option<String>,
+    pub(crate) reason: String,
     #[serde(default)]
-    basis: Vec<String>,
-    session_id: Option<String>,
+    pub(crate) basis: Vec<String>,
+    pub(crate) session_id: Option<String>,
     /// Цель (M9.1, правила проекта §8.2): `all` (по умолчанию) | `project`.
     #[serde(default)]
-    scope: Option<RuleScope>,
+    pub(crate) scope: Option<RuleScope>,
     /// Решение цели `project` (GUID); нет — `X-Zam-Solution`.
     #[serde(default)]
-    solution: Option<String>,
+    pub(crate) solution: Option<String>,
+    pub(crate) source: Option<String>,
+    pub(crate) rev: Option<i64>,
+    #[serde(default)]
+    pub(crate) contradicts: Vec<String>,
+    pub(crate) supersedes: Option<String>,
+    #[serde(default)]
+    pub(crate) confirm: bool,
+    #[serde(default)]
+    pub(crate) ack_unverified: Vec<String>,
 }
 
 /// GUID решения цели `project` запроса: поле `solution` (не GUID — 400) или заголовок
@@ -401,7 +412,7 @@ fn dedup_key(target: &RuleTarget, path: &str, content: &str) -> String {
 
 /// Ссылки основания: до [`rules::BASIS_MAX`], каждая — `<буква>:<id>` (или `file:`/`commit:`),
 /// без повторов.
-fn check_basis(basis: Vec<String>) -> Result<Vec<String>, ApiError> {
+pub(crate) fn check_basis(basis: Vec<String>) -> Result<Vec<String>, ApiError> {
     if basis.len() > rules::BASIS_MAX {
         return Err(ApiError::BadRequest(format!(
             "basis: не больше {} ссылок",
@@ -441,18 +452,35 @@ pub async fn create(
     body: Result<Bytes, BytesRejection>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     if p.is_human() {
+        let b: CreateBody = json_body(body)?;
+        if parse_type(Some(&b.ptype))? == ProposalType::Team {
+            return super::team::create_proposal(st, p, headers, origin, b).await;
+        }
         return Err(ApiError::Denied(
             "кандидата предлагает агент; человек пишет правило сам".into(),
         ));
     }
-    require_rw(&p).map_err(|_| ApiError::Denied(RW_REQUIRED_DETAIL.into()))?;
     let b: CreateBody = json_body(body)?;
-    if parse_type(Some(&b.ptype))? != ProposalType::Rule {
-        return Err(ApiError::BadRequest(
-            "type: rule (кандидатов уборки предлагает внутренняя работа tidy)".into(),
-        ));
+    match parse_type(Some(&b.ptype))? {
+        ProposalType::Team => return super::team::create_proposal(st, p, headers, origin, b).await,
+        ProposalType::Rule => {
+            require_rw(&p).map_err(|_| ApiError::Denied(RW_REQUIRED_DETAIL.into()))?;
+        }
+        _ => {
+            return Err(ApiError::BadRequest(
+                "type: rule | team (кандидатов уборки предлагает внутренняя работа tidy)".into(),
+            ));
+        }
     }
-    let basis = check_basis(b.basis)?;
+    let path = b
+        .path
+        .as_deref()
+        .ok_or_else(|| ApiError::BadRequest("path: обязательно у type=rule".into()))?;
+    let content = b
+        .content
+        .as_deref()
+        .ok_or_else(|| ApiError::BadRequest("content: обязательно у type=rule".into()))?;
+    let basis = check_basis(b.basis.clone())?;
     let session = request_session(
         &st,
         &p,
@@ -470,10 +498,10 @@ pub async fn create(
         &db,
         b.scope.unwrap_or_default(),
         b.solution.as_deref(),
-        &b.path,
+        path,
     )
     .await?;
-    let c = rules::check_candidate(&st, &db, user, &target, &b.path, &b.content, &b.reason).await?;
+    let c = rules::check_candidate(&st, &db, user, &target, path, content, &b.reason).await?;
     let new = NewProposal {
         space: target.space,
         ptype: ProposalType::Rule,
@@ -573,7 +601,7 @@ pub async fn list(
     Ok(Json(json!({ "proposals": cards })))
 }
 
-/// `GET /proposals/counts` → `{rules, tidy}`.
+/// `GET /proposals/counts` → `{rules, tidy, team, review}`.
 pub async fn counts(
     State(st): State<AppState>,
     p: Principal,
@@ -582,7 +610,9 @@ pub async fn counts(
     let (_, db) = user_db(&st, &p, &headers).await?;
     let spaces = super::scope::ScopeFilter::of(&p, &db).await?.ids();
     let c = pr::counts_in(&db, spaces).await?;
-    Ok(Json(json!({"rules": c.rules, "tidy": c.tidy})))
+    Ok(Json(
+        json!({"rules": c.rules, "tidy": c.tidy, "team": c.team, "review": c.review}),
+    ))
 }
 
 /// Ссылки основания и источников с заголовками (записи журнала и заметки базы). Ссылки `basis`
@@ -771,6 +801,9 @@ pub async fn get(
     in_token_scope(&p, &db, &x).await?;
     let spaces = spaces_of(&db).await?;
     let mut v = proposal_json(&p, &x, &spaces);
+    if x.ptype == ProposalType::Team {
+        v = super::team::proposal_card(&st, &x, v).await?;
+    }
     if x.ptype == ProposalType::Rule {
         // оценка и пересечения — в цели предложения (M9.1, правила проекта §8.4); пространства
         // цели нет (решение удалено) — Rules, как у прошлых версий
@@ -843,6 +876,9 @@ pub struct AcceptBody {
     scope: Option<RuleScope>,
     /// Кандидат в Rules: решение цели `project` (GUID своего решения); нет — решение предложения.
     solution: Option<String>,
+    /// Team: файлы без проверяемого текста, которые владелец подтвердил явно.
+    #[serde(default)]
+    ack_unverified: Vec<String>,
 }
 
 /// Цель принятия кандидата `x` (M9.1, правила проекта §8.5): полей нет — цель предложения;
@@ -934,12 +970,28 @@ pub async fn accept(
     if x.status != ProposalStatus::Proposed {
         return Err(not_open(&x));
     }
+    if x.ptype == ProposalType::Team {
+        if b.content.is_some()
+            || b.text.is_some()
+            || b.verify_refs.is_some()
+            || b.append_to.is_some()
+            || b.scope.is_some()
+            || b.solution.is_some()
+        {
+            return Err(ApiError::BadRequest(
+                "у предложения team — только path и ack_unverified".into(),
+            ));
+        }
+        return super::team::accept_loaded(&st, &p, &headers, &db, x, b.path, b.ack_unverified)
+            .await;
+    }
     if x.ptype == ProposalType::Tidy {
         if b.path.is_some()
             || b.content.is_some()
             || b.append_to.is_some()
             || b.scope.is_some()
             || b.solution.is_some()
+            || !b.ack_unverified.is_empty()
         {
             return Err(ApiError::BadRequest(
                 "path, content, append_to, scope и solution — у кандидата в Rules; у уборки — \
@@ -950,7 +1002,7 @@ pub async fn accept(
         let verify = b.verify_refs == Some(true);
         return accept_tidy(&st, client, &p, &headers, user, &db, x, b.text, verify).await;
     }
-    if b.text.is_some() || b.verify_refs.is_some() {
+    if b.text.is_some() || b.verify_refs.is_some() || !b.ack_unverified.is_empty() {
         return Err(ApiError::BadRequest(
             "text и verify_refs — у кандидата уборки; у кандидата в Rules — path, content и \
              append_to"

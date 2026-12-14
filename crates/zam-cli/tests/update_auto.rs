@@ -311,19 +311,23 @@ fn dev_build_from_target_debug_no_spawn() {
         eprintln!("платформа без выпусков zam — тест пропущен");
         return;
     }
-    // условие теста: тестовый `zam` — в `target/{debug,release}` (сборка без `--target`)
+    // условие теста: тестовый `zam` — в стандартном `target/{debug,release}`; при ином
+    // CARGO_TARGET_DIR проверка пропускается, поскольку `is_dev_build` намеренно знает только target
     let built = Path::new(env!("CARGO_BIN_EXE_zam"));
     let name = |p: Option<&Path>| {
         p.and_then(Path::file_name)
             .map(|n| n.to_string_lossy().to_ascii_lowercase())
             .unwrap_or_default()
     };
-    assert!(
-        ["debug", "release"].contains(&name(built.parent()).as_str())
-            && name(built.parent().and_then(Path::parent)) == "target",
-        "тестовый zam не в target/{{debug,release}}: {}",
-        built.display()
-    );
+    if !(["debug", "release"].contains(&name(built.parent()).as_str())
+        && name(built.parent().and_then(Path::parent)) == "target")
+    {
+        eprintln!(
+            "проверка относится только к стандартному target/{{debug,release}}: {}",
+            built.display()
+        );
+        return;
+    }
     let url = newer_stub();
     let p = Proj::new("dev-no-spawn");
     let tok = "zam_test_token";

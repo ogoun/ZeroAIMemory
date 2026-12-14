@@ -57,7 +57,7 @@
 //!   инструменты MCP — `mcp`, чтения `/read` из MCP — ещё `mcp_read` (вызов и `reread_calls`,
 //!   токенов 0 — их считает `mcp`); хуки с локальным
 //!   выводом — `pre_tool`, `post_tool_local`, `subagent_local`. С M7.5 (§8.8 п. 2, признак
-//!   `sessions_opened`) — ещё `hints_shown` и `hints_opened` ([`hints_of`]): целей, показанных
+//!   `sessions_opened`) — ещё `hints_shown` и `hints_opened` (`hints_of`): целей, показанных
 //!   сессии подсказкой `/recall` (узлы и записи, каждая один раз во всех эпохах), и из них
 //!   открытых агентом (`usage_opened`, M7.3 §6.6);
 //! - `GET /sessions?solution=&limit=&tokens=&parent=` → `{items}` — свои, свежие первыми (50, до

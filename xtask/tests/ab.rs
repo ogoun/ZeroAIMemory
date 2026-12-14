@@ -1,6 +1,6 @@
 //! Стенд агентного A/B `cargo xtask ab` (спецификация M6 §12, §17 п. 16; задача 12): отчёт по
-//! плечам с интервалами на синтетической фикстуре — два транскрипта Claude Code и один Codex
-//! (только поля, которые читает стенд, и посторонний текст-приманка), ответы заглушки сервера
+//! плечам с интервалами на синтетических фикстурах Claude Code, Codex и Kimi (только поля,
+//! которые читает стенд, и посторонний текст-приманка), ответы заглушки сервера
 //! (`/health`, `GET /sessions/{id}`, субагенты `GET /sessions?parent=` и обход списка, выдача без
 //! сессии `GET /sessions/unattributed` — M7 §5.8 п. 4) и `runs.toml`. Из транскриптов читаются
 //! только `usage` (и тип блоков — счёт вызовов инструментов); файлы не копируются и не меняются —
@@ -206,6 +206,17 @@ fn claude_line(session: &str, msg: &str, usage: [u64; 4], blocks: &[&str]) -> Va
                                  "cache_creation_input_tokens": usage[2],
                                  "output_tokens": usage[3],
                                  "service_tier": "standard"}}})
+}
+
+fn kimi_usage(usage: [u64; 4]) -> Value {
+    json!({"type": "usage.record", "usage": {
+        "inputOther": usage[0], "inputCacheRead": usage[1],
+        "inputCacheCreation": usage[2], "output": usage[3]}})
+}
+
+fn kimi_tool() -> Value {
+    json!({"type": "context.append_loop_event", "event": {
+        "type": "tool.call", "name": "Bash", "arguments": BAIT}})
 }
 
 fn write_jsonl(p: &Path, lines: &[Value]) {
@@ -434,6 +445,8 @@ outcome = "fail"
     assert_eq!(r["memory_session"], 100, "{r}");
     assert_eq!(r["subagents"], 0, "{r}");
     assert_eq!(r["transcripts"], 2, "{r}");
+    assert_eq!(r["agent"], "claude", "{r}");
+    assert!(r["equivalent"].is_null(), "{r}");
     // Codex: итог накопленного, вход без кэша
     let r = run("s-t2-mem");
     assert_eq!(r["input"], 100, "{r}");
@@ -442,6 +455,8 @@ outcome = "fail"
     assert_eq!(r["output"], 30, "{r}");
     assert_eq!(r["tool_calls"], 2, "{r}");
     assert_eq!(r["memory"], 75, "{r}");
+    assert_eq!(r["agent"], "codex", "{r}");
+    assert!(approx(&r["equivalent"], 257.5), "{r}");
     // плечо off: сессий на сервере нет — память 0
     assert_eq!(run("s-t1-off")["memory"], 0);
     assert_eq!(run("s-t2-off")["tool_calls"], 1);
@@ -455,6 +470,11 @@ outcome = "fail"
     assert_eq!(m["sum"]["output"], 53, "{m}");
     assert_eq!(m["sum"]["memory"], 175, "{m}");
     assert_eq!(m["sum"]["tool_calls"], 6, "{m}");
+    assert_eq!(m["equivalent_runs"], 1, "{m}");
+    assert!(approx(&m["sum"]["equivalent"], 257.5), "{m}");
+    assert!(approx(&m["per_task"]["equivalent"]["mean"], 257.5), "{m}");
+    assert!(arm("off")["sum"]["equivalent"].is_null(), "{j}");
+    assert!(arm("off")["per_task"]["equivalent"].is_null(), "{j}");
     // среднее по задачам с интервалом: total t1 = 16+310+22+23 = 371, t2 = 280 → 325,5
     assert!(approx(&m["per_task"]["total"]["mean"], 325.5), "{m}");
     let lo = m["per_task"]["total"]["lo"].as_f64().unwrap();
@@ -479,6 +499,9 @@ outcome = "fail"
         "{c0}"
     );
     assert!(approx(&c0["d_pass_rate"]["mean"], 0.5), "{c0}");
+    assert!(c0["r_equivalent"].is_null(), "{c0}");
+    assert_eq!(c0["equivalent_tasks"], 0, "{c0}");
+    assert!(stdout.contains("эквивалент"), "{stdout}");
     // пустышка — отдельно, агрегаты выше её не учитывают (memory: 2 прогона, доля успешных 1,0)
     assert_eq!(
         j["missing"],
@@ -502,6 +525,109 @@ outcome = "fail"
     for want in ["memory", "off", "R memory / off", "[", "доля успешных"] {
         assert!(stdout.contains(want), "нет «{want}»:\n{stdout}");
     }
+}
+
+/// Kimi: id сессии берётся из пути `agents/<агент>/wire.jsonl`; основной агент и субагент
+/// складываются, вызовы считаются по `tool.call`, а `r_equivalent` — по общим задачам с тарифом.
+#[test]
+fn ab_kimi_usage_and_equivalent() {
+    let d = tmp("kimi");
+    let root = d.join("tr/sessions/wd_zeroaimemory");
+    write_jsonl(
+        &root.join("k-memory/agents/main/wire.jsonl"),
+        &[
+            kimi_usage([100, 1000, 50, 10]),
+            kimi_tool(),
+            kimi_tool(),
+            json!({"type": "content.part", "text": BAIT}),
+        ],
+    );
+    write_jsonl(
+        &root.join("k-memory/agents/sub-1/wire.jsonl"),
+        &[kimi_usage([20, 200, 5, 5]), kimi_tool()],
+    );
+    write_jsonl(
+        &root.join("k-off/agents/main/wire.jsonl"),
+        &[kimi_usage([240, 2000, 100, 20]), kimi_tool()],
+    );
+    fs::write(
+        d.join("runs.toml"),
+        "[[run]]\ntask = \"t1\"\narm = \"memory\"\nrep = 1\nsession = \"k-memory\"\noutcome = \"pass\"\n\n\
+         [[run]]\ntask = \"t1\"\narm = \"off\"\nrep = 1\nsession = \"k-off\"\noutcome = \"pass\"\n",
+    )
+    .unwrap();
+    let (o, j) = run_ab(&d, None, &[]);
+    let rows = j["run"].as_array().unwrap();
+    let m = rows.iter().find(|r| r["session"] == "k-memory").unwrap();
+    assert_eq!(m["agent"], "kimi", "{m}");
+    assert_eq!(m["transcripts"], 2, "{m}");
+    assert_eq!(m["input"], 120, "{m}");
+    assert_eq!(m["cache_read"], 1200, "{m}");
+    assert_eq!(m["cache_creation"], 55, "{m}");
+    assert_eq!(m["output"], 15, "{m}");
+    assert_eq!(m["tool_calls"], 3, "{m}");
+    assert!(approx(&m["equivalent"], 370.0), "{m}");
+    let off = rows.iter().find(|r| r["session"] == "k-off").unwrap();
+    assert!(approx(&off["equivalent"], 640.0), "{off}");
+    assert_eq!(j["arms"]["memory"]["equivalent_runs"], 1, "{j}");
+    assert!(
+        approx(&j["arms"]["memory"]["sum"]["equivalent"], 370.0),
+        "{j}"
+    );
+    let c = &j["compare"][0];
+    assert_eq!(c["equivalent_tasks"], 1, "{c}");
+    assert!(approx(&c["r_equivalent"]["mean"], 370.0 / 640.0), "{c}");
+    let stdout = String::from_utf8_lossy(&o.stdout);
+    assert!(stdout.contains("эквивалент"), "{stdout}");
+    assert!(!stdout.contains(BAIT), "{stdout}");
+}
+
+/// Смешанные форматы одной сессии не выбирают тариф молча; явный `agent` разрешает выбор,
+/// неподдерживаемое значение отклоняется при разборе меток.
+#[test]
+fn ab_agent_required_for_mixed_formats() {
+    let d = tmp("mixed-agent");
+    write_jsonl(
+        &d.join("tr/sessions/wd/mixed/agents/main/wire.jsonl"),
+        &[
+            kimi_usage([100, 1000, 50, 10]),
+            claude_line("mixed", "m1", [1, 2, 3, 4], &["text"]),
+        ],
+    );
+    let runs = d.join("runs.toml");
+    let label = "[[run]]\ntask = \"t1\"\narm = \"memory\"\nrep = 1\nsession = \"mixed\"\noutcome = \"pass\"\n";
+    fs::write(&runs, label).unwrap();
+    let out = d.join("ab.json");
+    let tr = d.join("tr");
+    let args = [
+        "ab",
+        "--transcripts",
+        tr.to_str().unwrap(),
+        "--runs",
+        runs.to_str().unwrap(),
+        "--out",
+        out.to_str().unwrap(),
+    ];
+    let o = xtask(&args);
+    assert!(!o.status.success());
+    let e = String::from_utf8_lossy(&o.stderr);
+    assert!(
+        e.contains("mixed") && e.contains("agent =") && e.contains("claude, kimi"),
+        "{e}"
+    );
+
+    fs::write(&runs, format!("{label}agent = \"kimi\"\n")).unwrap();
+    let o = xtask(&args);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let j: Value = serde_json::from_str(&fs::read_to_string(&out).unwrap()).unwrap();
+    assert_eq!(j["run"][0]["agent"], "kimi", "{j}");
+    assert!(approx(&j["run"][0]["equivalent"], 324.2), "{j}");
+
+    fs::write(&runs, format!("{label}agent = \"other\"\n")).unwrap();
+    let o = xtask(&args);
+    assert!(!o.status.success());
+    let e = String::from_utf8_lossy(&o.stderr);
+    assert!(e.contains("agent") && e.contains("unknown variant"), "{e}");
 }
 
 /// Две метки (`t1`: `memory` — сессия `s-m`, `off` — `s-o`) и их транскрипты Claude Code в `d`.

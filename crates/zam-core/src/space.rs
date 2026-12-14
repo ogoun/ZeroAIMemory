@@ -3,7 +3,7 @@
 //! замечание 26).
 //!
 //! - Префикс распознаётся, только если часть до первого `:` — ровно `rules`, `knowledge`,
-//!   `human`, `solution` или GUID решения (UUID с дефисами, любой регистр); иначе вся строка —
+//!   `human`, `team`, `solution` или GUID решения (UUID с дефисами, любой регистр); иначе вся строка —
 //!   путь (`a:b`, `Knowledge:x` остаются путями).
 //! - Косая после двоеточия необязательна: `rules:`, `rules:/` — корень Rules, `rules:a/b` и
 //!   `rules:/a/b` — путь `a/b`. Ведущие и замыкающие `/` пути отбрасываются.
@@ -45,7 +45,7 @@ pub fn project_rule_rel(path: &str) -> Option<&str> {
 pub enum SpaceSel {
     /// Без префикса: пространство по умолчанию потребителя.
     Default,
-    /// `rules`, `knowledge` или `human`.
+    /// `rules`, `knowledge`, `human` или `team`.
     Fixed(&'static str),
     /// `solution:` — решение потребителя (`solution.toml`, `X-Zam-Solution`).
     Solution,
@@ -70,6 +70,7 @@ pub fn split_space(raw: &str) -> (SpaceSel, &str) {
             "rules" => (SpaceSel::Fixed("rules"), rest),
             "knowledge" => (SpaceSel::Fixed("knowledge"), rest),
             "human" => (SpaceSel::Fixed("human"), rest),
+            "team" => (SpaceSel::Fixed("team"), rest),
             "solution" => (SpaceSel::Solution, rest),
             g if is_guid(g) => (SpaceSel::Guid(g.to_ascii_lowercase()), rest),
             _ => (SpaceSel::Default, raw),
@@ -103,6 +104,7 @@ mod tests {
                 "Инструменты/Bash скрипты",
             ),
             ("human:", SpaceSel::Fixed("human"), ""),
+            ("team:/общее", SpaceSel::Fixed("team"), "общее"),
             ("solution:x", SpaceSel::Solution, "x"),
             ("solution:", SpaceSel::Solution, ""),
             (&upper, SpaceSel::Guid(G.into()), "a/b"),

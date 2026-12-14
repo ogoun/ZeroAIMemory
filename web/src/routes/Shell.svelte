@@ -60,6 +60,7 @@
   // права в пространствах (M7.7 §13.6): реестр страницы и метка «только чтение» участника `ro`
   import { readOnlyHint } from '../lib/spaceAccess';
   import { rightIn, spaceRights } from '../lib/spaceAccess.svelte';
+  import { teamInfo, type TeamInfo } from '../lib/teamApi';
 
   let { me, onlogout, onexpired }: { me: Me; onlogout: () => void; onexpired: () => void } = $props();
 
@@ -71,6 +72,7 @@
   let route = $state<Route>(current());
   let users = $state<User[]>([]);
   let usersError = $state('');
+  let teamState = $state<TeamInfo | null>(null);
   let drawer = $state(false);
   let opened = $state<{ user: string; node: NodeInfo } | null>(null);
   let reveal = $state<Reveal | null>(null);
@@ -136,6 +138,7 @@
     normalize(current());
     route = current();
     loadUsers();
+    teamInfo().then((v) => (teamState = v.enabled && v.role !== 'none' ? v : null), () => {});
     // точки «Проверка» и «Внутренние работы» (M7.3 §6.9): статус проверки и пауза исполнителя
     void refreshAttention();
     // отметка «Обновление» (M8.9 §7): доступна новая версия сервера — один раз, без опроса
@@ -216,6 +219,7 @@
     r.name === 'solutions' ||
     r.name === 'settings' ||
     r.name === 'adminworks' ||
+    r.name === 'adminteam' ||
     r.name === 'backups' ||
     r.name === 'update' ||
     r.name === 'audit' ||
@@ -307,6 +311,8 @@
       works: 'Внутренние работы',
       check: 'Проверка памяти',
       proposals: 'Предложения',
+      team: teamState?.name ?? 'Команда',
+      adminteam: 'Команда',
     };
     return titles[r.name] ?? 'Заметки';
   });
@@ -323,6 +329,7 @@
   let sectionList = $derived.by((): Section[] => {
     const r = route;
     const list: Section[] = [{ key: 'home', to: { name: 'home', user: me.user_id }, label: 'Заметки', current: !!routeUser(r) }];
+    if (teamState) list.push({ key: 'team', to: { name: 'team' }, label: teamState.name, short: 'Команда', current: r.name === 'team' });
     if (admin) {
       list.push(
         { key: 'index', to: { name: 'index' }, label: 'Индекс', current: r.name === 'index' },
@@ -601,6 +608,7 @@
         <nav class="subnav strip" aria-label="Администрирование" use:revealSelected={route.name}>
           <a href={href({ name: 'admin' })} aria-current={route.name === 'admin' ? 'page' : undefined}>Пользователи</a>
           <a href={href({ name: 'solutions' })} aria-current={route.name === 'solutions' ? 'page' : undefined}>Решения</a>
+          <a href={href({ name: 'adminteam' })} aria-current={route.name === 'adminteam' ? 'page' : undefined}>Команда</a>
           <a href={href({ name: 'settings' })} aria-current={route.name === 'settings' ? 'page' : undefined}>Настройки</a>
           <a href={href({ name: 'adminworks' })} aria-current={route.name === 'adminworks' ? 'page' : undefined}>Внутренние работы</a>
           <a href={href({ name: 'backups' })} aria-current={route.name === 'backups' ? 'page' : undefined}>Копии</a>
@@ -626,6 +634,14 @@
             <p class="muted">Загрузка…</p>
           {:then { default: Settings }}
             <Settings {onexpired} />
+          {:catch e}
+            <LazyFail error={e} />
+          {/await}
+        {:else if route.name === 'adminteam'}
+          {#await import('./Team.svelte')}
+            <p class="muted">Загрузка…</p>
+          {:then { default: Team }}
+            <Team admin {onexpired} />
           {:catch e}
             <LazyFail error={e} />
           {/await}
@@ -918,6 +934,16 @@
           <p class="muted">Загрузка…</p>
         {:then { default: Check }}
           <Check {me} {onexpired} />
+        {:catch e}
+          <LazyFail error={e} />
+        {/await}
+      </div>
+    {:else if route.name === 'team'}
+      <div class="admin">
+        {#await import('./Team.svelte')}
+          <p class="muted">Загрузка…</p>
+        {:then { default: Team }}
+          <Team {onexpired} />
         {:catch e}
           <LazyFail error={e} />
         {/await}

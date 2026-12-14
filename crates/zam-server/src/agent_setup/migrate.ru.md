@@ -12,7 +12,7 @@
 {?codex}- Отслеживаемый файл, изменённый `zam init` (`AGENTS.md`, `.codex/hooks.json`, `.codex/config.toml`), не коммить — вопрос владельцу. MCP Codex `zam init` пишет в `.codex/config.toml` проекта (Codex читает его только в доверенном проекте); сервер памяти уже в `~/.codex/config.toml` — в проект не пишет.
 {?agents}- Изменённый `zam init` отслеживаемый `AGENTS.md` не коммить — вопрос владельцу. MCP своего агента подключи по `zam guide` («Подключение»).
 {?kimi}- Отслеживаемый файл, изменённый `zam init` (`AGENTS.md`, `.kimi-code/mcp.json`), не коммить — вопрос владельцу. Хуки Kimi `zam init` пишет в `~/.kimi-code/config.toml` — они общие для всех проектов пользователя (копия прежнего файла — `config.toml.bak-zam`); MCP из `.kimi-code/mcp.json` Kimi берёт после доверия проекту.
-- Инструменты MCP `memory_*` появляются при старте сессии. Нет их — CLI `zam` (`zam <команда> --help`) или пачка через stdio `zam mcp` из корня: строки JSON-RPC `initialize` (`protocolVersion` `2025-03-26`), `notifications/initialized`, затем `tools/call` `{name, arguments}` по строке на вызов; ответ — строка с тем же `id`. Вызовы пачки идут параллельно: зависимые (связи с новыми записями) — следующей пачкой. Каждой записи — `idempotency_key` (CLI `--key`) вида `migrate-<вид>-<метка>`: повтор после сбоя не создаст дублей.
+- Инструменты MCP `memory_*` появляются при старте сессии. Нет их — краткий протокол `zam guide`, CLI `zam` или пачка через stdio `zam mcp` из корня: строки JSON-RPC `initialize` (`protocolVersion` `2025-03-26`), `notifications/initialized`, затем `tools/call` `{name, arguments}` по строке на вызов; ответ — строка с тем же `id`. Вызовы пачки идут параллельно: зависимые (связи с новыми записями) — следующей пачкой. Каждой записи — `idempotency_key` (CLI `--key`) вида `migrate-<вид>-<метка>`: повтор после сбоя не создаст дублей.
 
 ## 2. Опись источников
 
@@ -59,7 +59,7 @@
 
 - Дайджест — `memory_recall {event: "session_start"}`: обзор и статус, задачи с `next_step`, окружение, правила, ловушки.
 - 3–5 поисков по ключевым темам (`zam search "<тема>"`): нужное — в первых местах, иначе уточни `l0`, термин, псевдоним.
-- Ловушка: `zam triggers sync`, затем из корня в stdin `zam hook pre-tool` — `{"hook_event_name":"PreToolUse","session_id":"migrate-check","tool_name":"Edit","tool_input":{"file_path":"<полный путь файла с ловушкой>"}}`: в ответе `ZeroAIMemory: для <маска>: …`; и `memory_recall {event: "brief", task: "<задача про этот файл>"}` — ловушка в `### Ловушки`.
+- Ловушка: `zam triggers sync`, затем проверь её на следующей настоящей правке соответствующего файла — агент сам вызовет хук и покажет подсказку; `zam hook` вручную не имитируй. Дополнительно `memory_recall {event: "brief", task: "<задача про этот файл>"}` — ловушка в `### Ловушки`.
 
 ## 7. Отчёт владельцу
 

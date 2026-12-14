@@ -163,7 +163,7 @@ impl BackupRunner {
         super::delete_copy(dir, name)
     }
 
-    /// Удаляет копии каталога копий `dir` сверх `keep` — `Prune` расписания ([`rotate`]); число
+    /// Удаляет копии каталога копий `dir` сверх `keep` — `Prune` расписания (`rotate`); число
     /// удалённых. Блокирующая: звать вне потоков runtime.
     pub fn rotate(&self, dir: &Path, keep: u32) -> usize {
         rotate(&self.removal, dir, keep)

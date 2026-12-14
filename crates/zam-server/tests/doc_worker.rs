@@ -11,11 +11,12 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use axum::body::Bytes;
+use sha2::{Digest, Sha256};
 use zam_docs::test_pdf::{Page, build, pdfium_path};
 use zam_docs::{DocError, DocKind, Locator};
-use zam_server::config::DocsSection;
+use zam_server::config::{DocsSection, OcrSection};
 use zam_server::docs::pool::TestOp;
-use zam_server::docs::{DocPool, ParseFailure};
+use zam_server::docs::{DocPool, OcrPool, ParseFailure};
 
 fn exe() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_zam-server"))
@@ -110,6 +111,94 @@ async fn worker_roundtrip_extract() {
     assert_eq!(e.reason(), "parse_error");
     assert_eq!(pool.spawned(), 1, "один процесс на все задания");
     assert_eq!(pool.pdfium_error(), None);
+}
+
+#[tokio::test]
+async fn ocr_worker_reads_image_by_path_and_recycles() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let eval = std::env::var_os("ZAM_OCR_TEST_ROOT").map(PathBuf::from);
+    let model_dir = eval.as_ref().map_or_else(
+        || root.join(".tmp/ocr/models/ppocr-ru/models/ppocr-ru"),
+        |dir| dir.join("models/ppocr-ru"),
+    );
+    let platform = if cfg!(windows) {
+        "windows-x64"
+    } else {
+        "linux-x64"
+    };
+    let library = if cfg!(windows) {
+        "onnxruntime.dll"
+    } else {
+        "libonnxruntime.so"
+    };
+    let ort = std::env::var_os("ZAM_ML__ORT_DYLIB")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            root.join("target/deps")
+                .join(platform)
+                .join("onnxruntime")
+                .join(library)
+        });
+    let sample = eval.map_or_else(
+        || root.join(".tmp/ocr/samples/ru_clean.png"),
+        |dir| dir.join("ocr/samples/ru_clean.png"),
+    );
+    if !model_dir.is_dir() || !ort.is_file() || !sample.is_file() {
+        eprintln!(
+            "локальный набор OCR, ONNX Runtime или образец не найден — живой тест пропущен (ZAM_OCR_TEST_ROOT, ZAM_ML__ORT_DYLIB)"
+        );
+        return;
+    }
+    let bytes = std::fs::read(&sample).unwrap();
+    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("ocr-by-path.png");
+    std::fs::write(&path, &bytes).unwrap();
+    let pool = OcrPool::with_program(
+        &OcrSection {
+            budget_ms: 60_000,
+            page_timeout_ms: 60_000,
+            worker_jobs: 1,
+            ..OcrSection::default()
+        },
+        model_dir,
+        None,
+        ort,
+        pdfium_path(env!("CARGO_MANIFEST_DIR")).unwrap_or_else(missing),
+        exe(),
+    );
+    let batch = pool
+        .recognize(
+            DocKind::Image,
+            path.clone(),
+            format!("{:x}", Sha256::digest(&bytes)),
+            bytes.len() as u64,
+            vec![1],
+        )
+        .await
+        .unwrap();
+    assert_eq!(batch.pages.len(), 1);
+    assert_eq!(batch.pages[0].state, "done");
+    assert!(batch.pages[0].text.contains("PaddleOCR"));
+    assert!(!batch.rest);
+    assert!(
+        pool.worker_pids().is_empty(),
+        "worker_jobs = 1 — процесс завершился после первого задания"
+    );
+    let batch = pool
+        .recognize(
+            DocKind::Image,
+            path,
+            format!("{:x}", Sha256::digest(&bytes)),
+            bytes.len() as u64,
+            vec![1],
+        )
+        .await
+        .unwrap();
+    assert_eq!(batch.pages[0].state, "done");
+    assert!(
+        pool.worker_pids().is_empty(),
+        "второй процесс тоже завершился после задания"
+    );
+    pool.close();
 }
 
 #[tokio::test]

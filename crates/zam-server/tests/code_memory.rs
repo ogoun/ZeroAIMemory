@@ -677,16 +677,20 @@ async fn hook_kinds_include_code_map_default_true() {
     ok(&r, StatusCode::OK, "recall");
     let hooks = r.json()["hooks"].clone();
     assert_eq!(hooks["code_map"], true, "{hooks}");
-    // виды хуков — булевы ключи; `preprocess` (M8.4) — объект {on, budget_ms}, `proxy` (M9.1
-    // §5.1, §6.1) — объект режимов проекта посредника: не виды хуков
-    let keys: Vec<&str> = hooks
+    // виды хуков — точно `HOOK_KINDS`; `preprocess` (M8.4) — объект {on, budget_ms}, `proxy`
+    // (M9.1 §5.1, §6.1) — объект режимов проекта посредника: не виды хуков
+    let mut keys: Vec<&str> = hooks
         .as_object()
         .unwrap()
         .keys()
         .map(String::as_str)
         .filter(|k| !["preprocess", "proxy"].contains(k))
         .collect();
-    assert_eq!(keys.len(), 10, "{hooks}");
+    keys.sort_unstable();
+    let mut want = zam_server::api::user_settings::HOOK_KINDS.to_vec();
+    want.sort_unstable();
+    assert_eq!(keys, want, "{hooks}");
+    assert!(keys.iter().all(|k| hooks[*k].is_boolean()), "{hooks}");
     assert!(hooks["preprocess"].is_object(), "{hooks}");
     assert!(hooks["proxy"].is_object(), "{hooks}");
     let uri = format!("/api/v1/admin/users/{}/settings", a.admin_id());
@@ -700,7 +704,6 @@ async fn hook_kinds_include_code_map_default_true() {
         .await;
     ok(&r, StatusCode::OK, "patch");
     assert_eq!(r.json()["hooks"]["code_map"], false, "{}", r.text());
-    assert_eq!(zam_server::api::user_settings::HOOK_KINDS[9], "code_map");
 }
 
 // ---- ревью задачи 6 ----

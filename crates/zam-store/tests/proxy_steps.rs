@@ -13,7 +13,8 @@ use zam_core::snapshot::{SnapStatus, SnapTrigger, SnapshotData};
 use zam_store::{
     DataDir, SessionTouch, SnapshotRow, StepsInsert, StoreError, UsageGroup, UsageInsert,
     UsageQuery, add_usage_rows, check_steps, digest_candidates, end_session, gc_sessions,
-    get_session, insert_steps, list_steps, put_snapshot, quotas, touch_session, usage_models,
+    get_session, insert_steps, latest_steps, list_steps, put_snapshot, quotas, session_usage,
+    steps_for_snapshot, touch_session, usage_models,
 };
 
 fn datadir(name: &str) -> DataDir {
@@ -47,6 +48,7 @@ async fn session(db: &zam_store::Db, id: &str, solution: Option<&str>) {
 fn step(seq: u64, at: &str, out: u64) -> Step {
     Step {
         seq,
+        step_id: None,
         agent: "codex".into(),
         class: RequestClass::Main,
         sub_id: None,
@@ -144,6 +146,47 @@ async fn insert_twice_duplicates() {
         .unwrap();
     assert_eq!(day.len(), 1, "{day:?}");
     assert_eq!((day[0].requests, day[0].usage.output), (3, 18));
+}
+
+/// Ключ шага узнаёт повтор после перемаскирования и отличает запросы-близнецы после сброса seq.
+#[tokio::test]
+async fn insert_step_id_deduplicates_masked_retry_not_twin() {
+    let (_dd, db) = db("step-id").await;
+    session(&db, "s1", None).await;
+    let mut original = step(1, "2026-12-07T10:00:00Z", 5);
+    original.step_id = Some("a".repeat(32));
+    insert_steps(&db, "s1", None, &batch(vec![original.clone()]))
+        .await
+        .unwrap();
+
+    let mut retry = original.clone();
+    retry.seq = 9;
+    retry.prompt = Some("другое маскированное содержимое".into());
+    retry.usage.output = 99;
+    let r = insert_steps(&db, "s1", None, &batch(vec![retry]))
+        .await
+        .unwrap();
+    assert_eq!((r.accepted, r.duplicates, r.renumbered), (0, 1, 0));
+
+    let mut twin = original;
+    twin.step_id = Some("b".repeat(32));
+    let r = insert_steps(&db, "s1", None, &batch(vec![twin]))
+        .await
+        .unwrap();
+    assert_eq!((r.accepted, r.duplicates, r.renumbered), (1, 0, 1));
+    let steps = list_steps(&db, "s1", 0, 100).await.unwrap();
+    assert_eq!(steps.len(), 2);
+    assert_eq!(steps[0].step_id, Some("a".repeat(32)));
+    assert_eq!(steps[1].step_id, Some("b".repeat(32)));
+    assert_eq!(steps[0].prompt.as_deref(), Some("вопрос"));
+    assert_eq!(steps[1].seq, 2);
+
+    let mut bad = step(3, "2026-12-07T10:01:00Z", 1);
+    bad.step_id = Some("короткий".into());
+    assert!(matches!(
+        check_steps(&batch(vec![bad])),
+        Err(StoreError::BadInput(_))
+    ));
 }
 
 /// Решение контроллера M9.1: занятый номер с другим шагом (номера начались заново после сбоя
@@ -300,6 +343,61 @@ async fn daily_aggregates() {
         usage_models(&db, &window("2026-12-7", UsageGroup::Day)).await,
         Err(StoreError::BadInput(_))
     ));
+}
+
+/// Итог открытой сессии — по всем её шагам без окна по датам, по модели и агенту; последние полные
+/// шаги возвращаются по возрастанию номера вместе с общим числом.
+#[tokio::test]
+async fn exact_session_usage_and_latest_steps() {
+    let (_dd, db) = db("session-usage").await;
+    session(&db, "s1", None).await;
+    session(&db, "empty", None).await;
+    let mut recent = step(2, "2026-12-08T10:00:00Z", 7);
+    recent.model = Some("gpt-6".into());
+    recent.usage.cache_read = 100;
+    let mut failed = step(3, "2026-12-09T10:00:00Z", 11);
+    failed.model = None;
+    failed.status = 500;
+    let b = batch(vec![
+        step(1, "2026-12-07T10:00:00Z", 5),
+        recent,
+        failed,
+        step(4, "2026-12-10T10:00:00Z", 13),
+    ]);
+    insert_steps(&db, "s1", None, &b).await.unwrap();
+    let rows = session_usage(&db, "s1").await.unwrap();
+    let got: Vec<(&str, u64, u64, u64, u64, u64)> = rows
+        .iter()
+        .map(|r| {
+            (
+                r.key.as_str(),
+                r.requests,
+                r.errors,
+                r.usage.input_fresh,
+                r.usage.cache_read,
+                r.usage.output,
+            )
+        })
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("", 1, 1, 10, 0, 11),
+            ("gpt-5", 2, 0, 20, 0, 18),
+            ("gpt-6", 1, 0, 10, 100, 7),
+        ]
+    );
+    assert!(rows.iter().all(|r| r.agent == "codex"));
+    assert!(session_usage(&db, "empty").await.unwrap().is_empty());
+
+    let (latest, total) = latest_steps(&db, "s1", 2).await.unwrap();
+    assert_eq!(total, 4);
+    assert_eq!(latest.iter().map(|s| s.seq).collect::<Vec<_>>(), [3, 4]);
+    assert_eq!(latest[1].answer.as_deref(), Some("ответ"));
+    assert_eq!(latest[1].usage.output, 13);
+    let (none, total) = latest_steps(&db, "empty", 20).await.unwrap();
+    assert!(none.is_empty());
+    assert_eq!(total, 0);
 }
 
 /// Группа `session` — по шагам: строка на сессию и агента, окно — по дню UTC начала шага, отбор
@@ -740,6 +838,35 @@ async fn insert_exact_duplicate_in_batch() {
     assert_eq!((day[0].requests, day[0].usage.output), (2, 12));
 }
 
+/// Для снимка читаются только нужные поля вызовов; `limit + 1` отличает ровно полное окно от
+/// обрезанного: два шага при пределе два — полные, три при том же пределе — последние два и срез.
+#[tokio::test]
+async fn snapshot_steps_light_calls_and_exact_cutoff() {
+    let (_dd, db) = db("snapshot-light").await;
+    session(&db, "s", None).await;
+    let steps: Vec<Step> = (1..=3)
+        .map(|seq| {
+            let mut s = step(seq, &format!("2026-12-07T10:0{seq}:00Z"), 1);
+            s.calls[0].result_head = format!("начало {seq}");
+            s.calls[0].result_tail = "большой хвост".repeat(1000);
+            s
+        })
+        .collect();
+    insert_steps(&db, "s", None, &batch(steps)).await.unwrap();
+
+    let (got, cut) = steps_for_snapshot(&db, "s", 2).await.unwrap();
+    assert!(cut);
+    assert_eq!(got.iter().map(|s| s.seq).collect::<Vec<_>>(), [2, 3]);
+    assert_eq!(got[0].calls[0].args, "ls -la 'папка с пробелом'");
+    assert_eq!(got[0].calls[0].result_head, "начало 2");
+    assert!(got[0].calls[0].result_tail.is_empty());
+    assert_eq!(got[0].answer, None);
+
+    let (got, cut) = steps_for_snapshot(&db, "s", 3).await.unwrap();
+    assert!(!cut);
+    assert_eq!(got.iter().map(|s| s.seq).collect::<Vec<_>>(), [1, 2, 3]);
+}
+
 /// Снимок хука сессии `id`, снятый в `at`, повода `trigger`.
 fn snap(id: &str, at: &str, trigger: SnapTrigger) -> SnapshotRow {
     SnapshotRow {
@@ -792,6 +919,22 @@ async fn last_step_at_tracks_content_steps() {
         .await
         .unwrap();
     assert_eq!(at("aux").await, None);
+
+    // Часы клиента в будущем не делают сессию живой дольше серверного «сейчас»; сам момент шага
+    // сохраняется для расхода и журнала.
+    let before = Timestamp::now();
+    insert_steps(
+        &db,
+        "s",
+        None,
+        &batch(vec![step(5, "2999-01-01T00:00:00Z", 1)]),
+    )
+    .await
+    .unwrap();
+    let last = at("s").await.unwrap();
+    assert!(before <= last && last <= Timestamp::now(), "{last}");
+    let stored = list_steps(&db, "s", 4, 1).await.unwrap();
+    assert_eq!(stored[0].started_at, "2999-01-01T00:00:00.000000Z");
 }
 
 /// [решение контроллера M9.1] (рецензия T13, раунд исправлений 1, M5): кандидаты раздела

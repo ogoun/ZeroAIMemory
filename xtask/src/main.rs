@@ -55,7 +55,7 @@ enum Cmd {
         #[arg(long, conflicts_with_all = ["platform", "print_hashes", "flavor"])]
         prune_cache: bool,
     },
-    /// Скачать модели из deploy/models.toml в target/models/<id>/ с проверкой SHA-256
+    /// Скачать модели из deploy/models.toml в target/models/`<id>`/ с проверкой SHA-256
     /// (по умолчанию — модели комплекта zam-models, bundle = true)
     FetchModels {
         /// Только тестовые модели (role = "test"; для CI)
@@ -90,11 +90,11 @@ enum Cmd {
         /// кладётся в downloads/<платформа>/ комплекта сервера
         #[arg(long)]
         cli_other: Option<PathBuf>,
-        /// Также zam-models-<ver>-<id>.zip — по архиву на модель с bundle = true из
+        /// Также zam-models-`<ver>`-`<id>`.zip — по архиву на модель с bundle = true из
         /// target/models (сначала: cargo xtask fetch-models)
         #[arg(long)]
         with_models: bool,
-        /// Также zam-cuda-<ver>-<платформа> — библиотеки NVIDIA по deploy/cuda.toml
+        /// Также zam-cuda-`<ver>`-<платформа> — библиотеки NVIDIA по deploy/cuda.toml
         /// (ставятся в target/deps/<платформа>/onnxruntime-gpu/cuda/, как cuda fetch)
         #[arg(long)]
         cuda: bool,
@@ -139,9 +139,10 @@ enum Cmd {
     /// на старом сервере, verify — те же данные на новом после restore (--no-key — без
     /// мастер-ключа), bindings — базы без прежнего data_dir и имени машины
     TransferCheck(transfer_check::TransferCheckArgs),
-    /// Набор документов eval/docs/ (спецификация M5 §6): DOCX, XLSX, PPTX, PDF и враждебные
-    /// файлы детерминированно из сида; бинарники не в git
+    /// Набор документов eval/docs/ и с --ocr синтетика eval/ocr: бинарники не в git
     DocsCorpus(docs_corpus::DocsCorpusArgs),
+    /// Реальные страницы OCR eval: закреплённая ревизия Hugging Face, SHA-256 и эталонный текст
+    FetchEvalOcr(eval::ocr_fetch::FetchOcrArgs),
     /// Разбор одного PDF бэкендом A/B в этом процессе (JSON в stdout; для eval --docs)
     #[command(hide = true)]
     DocsExtract(eval::docs::extract::ExtractArgs),
@@ -152,7 +153,7 @@ enum Cmd {
     /// Проверка архива zam-cuda: штампы совпадают с deploy/cuda.toml, файлы на месте
     /// (cuda fetch после распаковки ничего не скачает), формат библиотек, лицензии NVIDIA
     SmokeCuda {
-        /// Архив zam-cuda-<ver>-<платформа>.(zip|tar.gz)
+        /// Архив zam-cuda-`<ver>`-<платформа>.(zip|tar.gz)
         #[arg(long)]
         archive: PathBuf,
     },
@@ -565,6 +566,7 @@ fn run(cmd: Cmd) -> Result<()> {
         Cmd::Ab(a) => ab::main(a),
         Cmd::Eval(a) => eval::main(a, &repo_root()),
         Cmd::DocsCorpus(a) => docs_corpus::main(a, &repo_root()),
+        Cmd::FetchEvalOcr(a) => eval::ocr_fetch::run(&a, &repo_root()),
         Cmd::DocsExtract(a) => eval::docs::extract::child_main(a, &repo_root()),
         Cmd::Bench(a) => bench::main(a, &repo_root()),
         Cmd::CodeBench(a) => code_bench::main(a, &repo_root()),

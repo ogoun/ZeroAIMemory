@@ -18,13 +18,32 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use zam_docs::ocr::{Ocr, OcrConfig};
 use zam_docs::pdf::Pdfium;
 use zam_docs::{DocError, DocKind, Limits};
 
 use super::protocol::{
-    Request, Response, WireError, WireExtracted, WireHtml, WireMarkdown, WireSheetPage, parse_kind,
-    read_frame, write_frame,
+    Request, Response, WireError, WireExtracted, WireHtml, WireMarkdown, WireOcrBatch, WireOcrPage,
+    WireSheetPage, parse_kind, read_frame, write_frame,
 };
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OcrWorkerConfig {
+    pub model_dir: PathBuf,
+    pub base_model_dir: Option<PathBuf>,
+    pub ort_dylib: PathBuf,
+    pub threads: usize,
+    #[serde(default)]
+    pub arena: bool,
+    pub memory_mb: u64,
+    pub render_dpi: u32,
+    pub render_max_px: u32,
+    pub image_max_mpx: u32,
+    pub min_confidence: f32,
+    pub page_chars: usize,
+}
 
 /// Бюджет подсветки превью, байт: дальше — экранированный текст (ревью задачи 8, I-1).
 pub const PREVIEW_HIGHLIGHT_BYTES: usize = 64 * 1024;
@@ -38,6 +57,8 @@ const EXIT_PANIC: i32 = 4;
 struct State {
     pdfium_path: PathBuf,
     lib: Option<Result<Pdfium, String>>,
+    ocr_config: Option<OcrWorkerConfig>,
+    ocr: Option<Result<Ocr, String>>,
 }
 
 impl State {
@@ -47,6 +68,58 @@ impl State {
             .get_or_insert_with(|| load_pdfium(path))
             .as_ref()
             .map_err(Clone::clone)
+    }
+
+    fn ocr_and_pdfium(&mut self) -> Result<(&mut Ocr, &Pdfium), String> {
+        let Some(config) = &self.ocr_config else {
+            return Err("OCR не включён в рабочем процессе".into());
+        };
+        let config = OcrConfig {
+            model_dir: config.model_dir.clone(),
+            base_model_dir: config.base_model_dir.clone(),
+            ort_dylib: config.ort_dylib.clone(),
+            threads: config.threads,
+            arena: config.arena,
+            memory_mb: config.memory_mb,
+            render_max_px: config.render_max_px,
+            image_max_mpx: config.image_max_mpx,
+            min_confidence: config.min_confidence,
+            page_chars: config.page_chars,
+        };
+        let ocr = self
+            .ocr
+            .get_or_insert_with(|| Ocr::new(&config).map_err(|e| e.to_string()))
+            .as_mut()
+            .map_err(|e| e.clone())?;
+        let path = &self.pdfium_path;
+        let lib = self
+            .lib
+            .get_or_insert_with(|| load_pdfium(path))
+            .as_ref()
+            .map_err(Clone::clone)?;
+        Ok((ocr, lib))
+    }
+
+    fn ocr(&mut self) -> Result<&mut Ocr, String> {
+        let Some(config) = &self.ocr_config else {
+            return Err("OCR не включён в рабочем процессе".into());
+        };
+        let config = OcrConfig {
+            model_dir: config.model_dir.clone(),
+            base_model_dir: config.base_model_dir.clone(),
+            ort_dylib: config.ort_dylib.clone(),
+            threads: config.threads,
+            arena: config.arena,
+            memory_mb: config.memory_mb,
+            render_max_px: config.render_max_px,
+            image_max_mpx: config.image_max_mpx,
+            min_confidence: config.min_confidence,
+            page_chars: config.page_chars,
+        };
+        self.ocr
+            .get_or_insert_with(|| Ocr::new(&config).map_err(|e| e.to_string()))
+            .as_mut()
+            .map_err(|e| e.clone())
     }
 }
 
@@ -68,7 +141,7 @@ fn init_logging() {
 }
 
 /// Точка входа подкоманды: читает кадры до EOF; возвращает код выхода.
-pub fn run(pdfium: PathBuf, max_frame: usize) -> i32 {
+pub fn run(pdfium: PathBuf, max_frame: usize, ocr: Option<OcrWorkerConfig>) -> i32 {
     init_logging();
     tracing::info!(
         pid = std::process::id(),
@@ -77,6 +150,8 @@ pub fn run(pdfium: PathBuf, max_frame: usize) -> i32 {
     let mut st = State {
         pdfium_path: pdfium,
         lib: None,
+        ocr_config: ocr,
+        ocr: None,
     };
     let mut input = BufReader::with_capacity(64 * 1024, io::stdin().lock());
     let mut output = BufWriter::with_capacity(64 * 1024, io::stdout().lock());
@@ -207,12 +282,154 @@ fn markdown(
     }
 }
 
+fn ocr_batch(
+    st: &mut State,
+    kind: &str,
+    path: &str,
+    sha256: &str,
+    size: u64,
+    pages: &[u32],
+    budget_ms: u64,
+) -> Response {
+    let Some(kind) = parse_kind(kind) else {
+        return error(DocError::Unsupported);
+    };
+    if !matches!(kind, DocKind::Image | DocKind::Pdf | DocKind::Tiff) {
+        return error(DocError::Unsupported);
+    }
+    let path = Path::new(path);
+    if !path.is_absolute() {
+        return error(DocError::Malformed("ocr: путь файла не абсолютный".into()));
+    }
+    match std::fs::metadata(path) {
+        Ok(m) if m.is_file() && m.len() == size => {}
+        Ok(_) => return error(DocError::Malformed("ocr: размер файла не совпал".into())),
+        Err(e) => return error(DocError::Malformed(format!("ocr: файл: {e}"))),
+    }
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(e) => return error(DocError::Malformed(format!("ocr: чтение: {e}"))),
+    };
+    if format!("{:x}", Sha256::digest(&bytes)) != sha256 {
+        return error(DocError::Malformed("ocr: SHA-256 файла не совпал".into()));
+    }
+    let deadline = Instant::now() + Duration::from_millis(budget_ms);
+    let mut average = None::<Duration>;
+    let mut out = Vec::new();
+    for (index, no) in pages.iter().copied().enumerate() {
+        if index > 0 && average.is_some_and(|mean| Instant::now() + mean.mul_f32(1.5) >= deadline) {
+            return Response::Ocr(WireOcrBatch {
+                pages: out,
+                rest: true,
+            });
+        }
+        let started = Instant::now();
+        let result = match kind {
+            DocKind::Image if no == 1 => st.ocr().map_err(DocError::Internal).and_then(|ocr| {
+                ocr.recognize(&bytes)
+                    .map_err(|e| DocError::Internal(e.to_string()))
+            }),
+            DocKind::Image => Err(DocError::Malformed(
+                "ocr: у изображения одна страница".into(),
+            )),
+            DocKind::Pdf => {
+                let dpi = st.ocr_config.as_ref().map_or(300, |c| c.render_dpi);
+                let max_px = st.ocr_config.as_ref().map_or(4096, |c| c.render_max_px);
+                st.ocr_and_pdfium()
+                    .map_err(DocError::Internal)
+                    .and_then(|(ocr, lib)| {
+                        let render_started = Instant::now();
+                        let rendered =
+                            zam_docs::pdf::render_ocr_page(lib, &bytes, no, dpi, max_px)?;
+                        let render_ms = render_started.elapsed().as_millis() as u64;
+                        let width = rendered.image.width();
+                        let height = rendered.image.height();
+                        let mut page = ocr
+                            .recognize_image(rendered.image)
+                            .map_err(|e| DocError::Internal(e.to_string()))?;
+                        page.timings.render_ms += render_ms;
+                        page.text = zam_docs::ocr::pdf_layout_text(
+                            &page,
+                            width,
+                            height,
+                            rendered.width_points,
+                            rendered.height_points,
+                        )
+                        .map_err(|e| DocError::Internal(e.to_string()))?;
+                        Ok(page)
+                    })
+            }
+            DocKind::Tiff => st.ocr().map_err(DocError::Internal).and_then(|ocr| {
+                ocr.recognize_tiff(&bytes, no)
+                    .map_err(|e| DocError::Internal(e.to_string()))
+            }),
+            _ => unreachable!(),
+        };
+        let elapsed = started.elapsed();
+        average = Some(average.map_or(elapsed, |old| (old + elapsed) / 2));
+        let page = match result {
+            Ok(page) => WireOcrPage {
+                no,
+                state: if page.text.is_empty() {
+                    "empty"
+                } else {
+                    "done"
+                }
+                .into(),
+                text: page.text,
+                raw_text: page.raw_text,
+                timings: page.timings,
+                reason: page.truncated.then(|| "truncated: ocr_page_chars".into()),
+                confidence: page.confidence,
+                angle: page.angle,
+                ms: elapsed.as_millis() as u64,
+                truncated: page.truncated,
+            },
+            Err(e) => {
+                let message = e.to_string();
+                let reason = if message.contains("больше предела") {
+                    "ocr_image_too_large".into()
+                } else if message.starts_with("ocr_error:") {
+                    message
+                } else {
+                    format!("ocr_error: {message}")
+                };
+                WireOcrPage {
+                    no,
+                    state: "failed".into(),
+                    text: String::new(),
+                    raw_text: String::new(),
+                    timings: Default::default(),
+                    reason: Some(reason),
+                    confidence: 0.0,
+                    angle: 0,
+                    ms: elapsed.as_millis() as u64,
+                    truncated: false,
+                }
+            }
+        };
+        out.push(page);
+    }
+    Response::Ocr(WireOcrBatch {
+        pages: out,
+        rest: false,
+    })
+}
+
 fn respond(body: &[u8], st: &mut State) -> Response {
     let req: Request<'_> = match serde_json::from_slice(body) {
         Ok(r) => r,
         Err(e) => return error(DocError::Internal(format!("запрос: {e}"))),
     };
     match req {
+        Request::Ocr {
+            kind,
+            path,
+            sha256,
+            size,
+            pages,
+            budget_ms,
+        } => ocr_batch(st, &kind, &path, &sha256, size, &pages, budget_ms),
         Request::Ping => Response::Pong {
             pdfium: st.pdfium().err(),
         },

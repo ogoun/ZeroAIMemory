@@ -35,6 +35,10 @@
 //! enable|disable` (M9.1 §4.1): подъём в нём — под `agents.lock` посредника с ожиданием до 100 мс,
 //! замок занят — подъём на следующем старте (решение контроллера M9.1).
 //!
+//! **Инструкция сжатия Codex** ([`migrate_compact_prompt`]): на каждом `session-start`, независимо
+//! от старых сроков и id сессии, ранее выпущенный zam текст `compact_prompt` обновляется на текущий
+//! того же языка с копией прежнего файла. Текущий и пользовательский тексты не меняются.
+//!
 //! **Препроцессинг** (M8.4 §3): `zam init` пишет хуку `UserPromptSubmit` срок
 //! `zam_core::agent_hooks::PROMPT_HOOK_TIMEOUT_S` (330 с с M8.9; 130 с — у установок M8.4–M8.9
 //! T10), а хук с включённым препроцессингом ждёт ответ `budget_ms + 1500` мс ([`deep_wait_ms`],
@@ -218,6 +222,67 @@ pub fn hooks_raised_line(files: &[RaisedFile]) -> Option<String> {
         list(|r| &r.file),
         list(|r| &r.backup)
     ))
+}
+
+/// Строка дайджеста об автоматически обновлённой выпущенной инструкции сжатия Codex.
+pub fn compact_prompt_line(file: Option<&RaisedFile>) -> Option<String> {
+    file.map(|f| {
+        format!(
+            "ZeroAIMemory: Инструкция сжатия Codex обновлена в {} (копия: {}); действует со \
+             следующего сжатия.",
+            f.file, f.backup
+        )
+    })
+}
+
+/// На каждом `session-start` Codex обновляет только ранее выпущенную zam инструкцию сжатия.
+/// Пользовательский и текущий текст не трогаются; сроки хуков и id сессии на это не влияют.
+fn migrate_compact_prompt(env: &Env) -> Option<RaisedFile> {
+    if env.agent != Agent::Codex {
+        return None;
+    }
+    let path = env.root.join(".codex").join("config.toml");
+    let old = read_raw(&path)?;
+    let new = match crate::cmd::init::compact::codex_prompt_migrate(&old) {
+        Ok(Some(new)) => new,
+        Ok(None) => return None,
+        Err(e) => {
+            env.log(&format!(
+                "инструкция сжатия Codex в {} не обновлена: {e}",
+                path.display()
+            ));
+            return None;
+        }
+    };
+    match super::raise::write_checked(
+        Agent::Codex,
+        Place::Project {
+            dir: &env.root,
+            root: &env.root,
+        },
+        &path,
+        &old,
+        &new,
+    ) {
+        Ok(backup) => {
+            env.log(&format!(
+                "инструкция сжатия Codex обновлена в {}; прежний текст — {}",
+                path.display(),
+                backup.display()
+            ));
+            Some(RaisedFile {
+                file: ".codex/config.toml".into(),
+                backup: shown(env, &backup),
+            })
+        }
+        Err(e) => {
+            env.log(&format!(
+                "инструкция сжатия Codex в {} не обновлена: {e}",
+                path.display()
+            ));
+            None
+        }
+    }
 }
 
 /// Срок, мс → секунды для строки: целые — без дробной части, иначе одна цифра после запятой.
@@ -612,6 +677,8 @@ pub struct HookTime {
     pub stale: Vec<StaleHook>,
     /// Файлы агента, где `session-start` поднял сроки наших хуков ([`locate_stale`], M8.9 T12).
     pub raised: Vec<RaisedFile>,
+    /// Выпущенная zam инструкция сжатия Codex, обновлённая на этом старте.
+    pub compact_prompt: Option<RaisedFile>,
     /// Сроки хуков `zam` на старте сессии ([`start`]), прочитанные до автоподъёма; только
     /// `session-start`.
     pub start: Option<BTreeMap<String, Option<u64>>>,
@@ -639,11 +706,13 @@ pub fn resolve(env: &Env, inp: &Input) -> HookTime {
             agent_ms: None,
             stale: Vec::new(),
             raised: Vec::new(),
+            compact_prompt: None,
             start: None,
         };
     }
     let session = inp.session_id.as_deref();
     let (mut stale, mut raised, mut at_start) = (Vec::new(), Vec::new(), None);
+    let mut compact_prompt = None;
     let agent_ms = match env.kind {
         Kind::SessionStart => {
             // сроки старта — до автоподъёма: с ними агент начал сессию
@@ -664,6 +733,7 @@ pub fn resolve(env: &Env, inp: &Input) -> HookTime {
                 }
                 raised = locate_stale(env, &mut stale, held);
             }
+            compact_prompt = migrate_compact_prompt(env);
             let ms = lookup(
                 env.agent.hook_agent(),
                 &pinned,
@@ -689,6 +759,7 @@ pub fn resolve(env: &Env, inp: &Input) -> HookTime {
         agent_ms,
         stale,
         raised,
+        compact_prompt,
         start: at_start,
     }
 }
@@ -751,7 +822,7 @@ pub fn for_hook(env: &Env, session: Option<&str>, event: &str, kind: Kind) -> Op
     lookup(table, &scan(env), event, kind.as_str())
 }
 
-/// Срок хука запроса для сессии: закреплённый на её старте, иначе [`current`].
+/// Срок хука запроса для сессии: закреплённый на её старте, иначе `current`.
 pub fn for_session(env: &Env, session: Option<&str>) -> Option<u64> {
     for_hook(env, session, PROMPT_EVENT, Kind::Prompt)
 }
@@ -1669,6 +1740,194 @@ mod tests {
         super::super::raise::BEFORE_CHECK.with(|f| *f.borrow_mut() = None);
         assert_eq!(stale.len(), 1);
         assert_eq!(stale[0].file.as_deref(), Some(".claude/settings.json"));
+    }
+
+    /// Выпущенные RU/EN инструкции Codex обновляются на текущие того же языка с сохранением BOM,
+    /// CRLF, комментариев и прочих ключей; копия содержит прежний файл. Текущая, пользовательская
+    /// и отсутствующая инструкции не дают ни записи, ни копии.
+    #[test]
+    fn compact_prompt_migrates_only_released_text() {
+        use crate::cmd::init::compact::{self, CODEX_PROMPTS_PREV};
+
+        for (lang, old_prompt, new_prompt) in [
+            ("ru", CODEX_PROMPTS_PREV[0].0, CODEX_PROMPTS_PREV[1].0),
+            ("en", CODEX_PROMPTS_PREV[0].1, CODEX_PROMPTS_PREV[1].1),
+        ] {
+            let (root, home) = proj(&format!("zam-cli-compact-migrate-{lang}"));
+            let path = root.join(".codex/config.toml");
+            let old = compact::codex_merge(
+                Some("\u{feff}# мой конфиг\r\nmodel = \"gpt-6.2-sol\"\r\n"),
+                120_000,
+                old_prompt,
+            )
+            .unwrap();
+            write(&path, &old);
+            let env = env_of(Agent::Codex, &root, &home);
+            let raised = migrate_compact_prompt(&env).unwrap();
+            assert_eq!(raised.file, ".codex/config.toml");
+            let new = std::fs::read_to_string(&path).unwrap();
+            assert!(new.starts_with("\u{feff}# мой конфиг\r\n"), "{new:?}");
+            assert!(!new.replace("\r\n", "").contains('\n'), "{new:?}");
+            assert!(new.contains("model = \"gpt-6.2-sol\"\r\n"), "{new}");
+            assert!(
+                new.contains("model_auto_compact_token_limit = 120000"),
+                "{new}"
+            );
+            let doc: toml::Table = toml::from_str(strip_bom(&new)).unwrap();
+            assert_eq!(doc["compact_prompt"].as_str(), Some(new_prompt));
+            assert_eq!(
+                std::fs::read_to_string(root.join(&raised.backup)).unwrap(),
+                old
+            );
+            assert_eq!(
+                compact_prompt_line(Some(&raised)).unwrap(),
+                format!(
+                    "ZeroAIMemory: Инструкция сжатия Codex обновлена в .codex/config.toml \
+                     (копия: {}); действует со следующего сжатия.",
+                    raised.backup
+                )
+            );
+            let before = mtime(&path);
+            assert!(migrate_compact_prompt(&env).is_none());
+            assert_eq!(mtime(&path), before);
+
+            for (name, text) in [
+                ("custom", old.replace(old_prompt, &format!("{old_prompt}!"))),
+                ("current", old.replace(old_prompt, new_prompt)),
+                ("absent", "model = \"gpt-6.2-sol\"\n".into()),
+            ] {
+                write(&path, &text);
+                assert!(migrate_compact_prompt(&env).is_none(), "{lang} {name}");
+                assert_eq!(
+                    std::fs::read_to_string(&path).unwrap(),
+                    text,
+                    "{lang} {name}"
+                );
+            }
+        }
+    }
+
+    /// `resolve` обновляет инструкцию Codex без id сессии и без старых сроков хуков; ошибка TOML
+    /// не мешает старту и попадает только в журнал.
+    #[test]
+    fn compact_prompt_resolve_needs_no_session_or_stale_hooks() {
+        if agent_dirs_set("compact_prompt_resolve_needs_no_session_or_stale_hooks") {
+            return;
+        }
+        use crate::cmd::init::compact::{self, CODEX_PROMPTS_PREV};
+
+        let (root, home) = proj("zam-cli-compact-resolve");
+        let path = root.join(".codex/config.toml");
+        write(
+            &path,
+            &compact::codex_merge(None, 150_000, CODEX_PROMPTS_PREV[0].0).unwrap(),
+        );
+        let env = env_of(Agent::Codex, &root, &home);
+        let inp = Input::parse(&super::super::input::from_bytes(
+            br#"{"hook_event_name":"SessionStart","source":"startup"}"#.to_vec(),
+        ))
+        .unwrap()
+        .for_agent(Agent::Codex);
+        let t = resolve(&env, &inp);
+        assert!(t.stale.is_empty() && t.raised.is_empty());
+        assert_eq!(t.compact_prompt.unwrap().file, ".codex/config.toml");
+        let doc: toml::Table = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            doc["compact_prompt"].as_str(),
+            Some(CODEX_PROMPTS_PREV[1].0)
+        );
+
+        write(&path, "compact_prompt = [\n");
+        let t = resolve(&env, &inp);
+        assert!(t.compact_prompt.is_none());
+        let log = std::fs::read_to_string(env.log_path()).unwrap();
+        assert!(
+            log.contains("инструкция сжатия Codex") && log.contains("не обновлена"),
+            "{log}"
+        );
+    }
+
+    /// Ссылка `.codex` за пределы проекта, read-only и гонка — отказ без правки файла; причина в
+    /// журнале. Сбой rename убирает новую копию и временный файл.
+    #[test]
+    fn compact_prompt_write_refusals_leave_file() {
+        use crate::cmd::init::compact::{self, CODEX_PROMPTS_PREV};
+
+        let (base, home) = proj("zam-cli-compact-refusals");
+        let root = base.join("project");
+        std::fs::create_dir_all(root.join(".zeroaimemory")).unwrap();
+        let outside = base.join("outside");
+        let old = compact::codex_merge(None, 150_000, CODEX_PROMPTS_PREV[0].0).unwrap();
+        write(&outside.join("config.toml"), &old);
+        assert!(crate::cmd::code::scan::tests::dir_link(
+            &outside,
+            &root.join(".codex")
+        ));
+        let env = env_of(Agent::Codex, &root, &home);
+        assert!(migrate_compact_prompt(&env).is_none());
+        assert_eq!(
+            std::fs::read_to_string(outside.join("config.toml")).unwrap(),
+            old
+        );
+        assert!(!root.join(".zeroaimemory/cache/backups").exists());
+        let log = std::fs::read_to_string(env.log_path()).unwrap();
+        assert!(
+            log.contains("не обновлена") && log.contains("за пределы проекта"),
+            "{log}"
+        );
+
+        let (root, home) = proj("zam-cli-compact-readonly");
+        let path = root.join(".codex/config.toml");
+        write(&path, &old);
+        let mut perm = std::fs::metadata(&path).unwrap().permissions();
+        perm.set_readonly(true);
+        std::fs::set_permissions(&path, perm.clone()).unwrap();
+        let env = env_of(Agent::Codex, &root, &home);
+        assert!(migrate_compact_prompt(&env).is_none());
+        #[allow(clippy::permissions_set_readonly_false)]
+        perm.set_readonly(false);
+        std::fs::set_permissions(&path, perm).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), old);
+        let log = std::fs::read_to_string(env.log_path()).unwrap();
+        assert!(log.contains("файл только для чтения"), "{log}");
+
+        super::super::raise::BEFORE_CHECK.with(|f| {
+            *f.borrow_mut() = Some(Box::new(|p: &Path| std::fs::write(p, "x = 1\n").unwrap()));
+        });
+        assert!(migrate_compact_prompt(&env).is_none());
+        super::super::raise::BEFORE_CHECK.with(|f| *f.borrow_mut() = None);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "x = 1\n");
+        let log = std::fs::read_to_string(env.log_path()).unwrap();
+        assert!(log.contains("файл изменился после чтения"), "{log}");
+
+        write(&path, &old);
+        let aside = root.join("config.toml.aside");
+        let target = aside.clone();
+        super::super::raise::BEFORE_RENAME.with(|f| {
+            *f.borrow_mut() = Some(Box::new(move |p: &Path| {
+                std::fs::rename(p, &target).unwrap();
+                std::fs::create_dir(p).unwrap();
+                std::fs::write(p.join("keep"), "x").unwrap();
+            }));
+        });
+        assert!(migrate_compact_prompt(&env).is_none());
+        super::super::raise::BEFORE_RENAME.with(|f| *f.borrow_mut() = None);
+        assert!(
+            !root.join(".zeroaimemory/cache/backups").exists()
+                || std::fs::read_dir(root.join(".zeroaimemory/cache/backups"))
+                    .unwrap()
+                    .next()
+                    .is_none()
+        );
+        std::fs::remove_dir_all(&path).unwrap();
+        std::fs::rename(&aside, &path).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), old);
+        assert_eq!(
+            std::fs::read_dir(path.parent().unwrap()).unwrap().count(),
+            1
+        );
+        let log = std::fs::read_to_string(env.log_path()).unwrap();
+        assert!(log.contains("не обновлена: замена:"), "{log}");
     }
 
     /// M8.9, волна правок стыков, M6: срок хука запроса у агента (330 с) вмещает ожидание справки

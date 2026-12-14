@@ -27,7 +27,7 @@
   {
     "case": "служебная операция без step_reason",
     "headers": {
-      "x-msh-client-metadata": "{\"agent_role\":\"main\",\"session_mode\":\"default\",\"user_input_id\":\"input-fx-2\"}"
+      "x-msh-client-metadata": "{\"agent_role\":\"main\",\"user_input_id\":\"input-fx-2\"}"
     },
     "body": {"model": "kimi-fixture", "prompt_cache_key": "sess-kimi-fx-1", "messages": []},
     "expect": {"session_id": "sess-kimi-fx-1", "turn_key": "input-fx-2", "turn_start": false, "class": "auxiliary", "sub_id": null, "parent_session": null, "model": "kimi-fixture", "compaction": false}

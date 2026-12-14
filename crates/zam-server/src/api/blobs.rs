@@ -19,7 +19,7 @@
 //! `If-None-Match` проверяется здесь же. Заголовки безопасности — на любом ответе:
 //! `nosniff`, CSP `sandbox`, `Content-Disposition` (`inline` только для безопасных
 //! для показа типов). Ответы помечаются [`NoCompress`]: сжатие ломает `Range` и
-//! бесполезно для медиа. Та же отдача ([`serve`]) — у файлов отчёта
+//! бесполезно для медиа. Та же отдача (`serve`) — у файлов отчёта
 //! (`GET /entries/{id}/attachments/…`, [`super::reports::view`]); блоб отчёта через
 //! `/blobs/…` не отдаётся (пара привязана к записи, а не к узлу).
 //!
@@ -55,7 +55,7 @@ use zam_store::{
 use super::query;
 use super::scope::{
     Mode, ScopeFilter, foreign_solutions, live, node_scope, owner_db, scope_allows_solution,
-    skip_foreign, user_db,
+    scope_allows_team, skip_foreign, space_scope, user_db,
 };
 use crate::app::AppState;
 use crate::auth::{Principal, USER_HEADER};
@@ -278,7 +278,20 @@ pub async fn list(
     let sc = node_scope(&st, &p, &headers, &id, Mode::Read).await?;
     live(&sc)?;
     let docs = list_attachments(&sc.db, sc.node.id).await?;
-    Ok(Json(docs.iter().map(doc_json).collect()))
+    let fingerprint = st.docs.ocr_fingerprint().unwrap_or_default();
+    let mut out = Vec::with_capacity(docs.len());
+    for doc in &docs {
+        let mut value = doc_json(doc);
+        if doc.ocr_state.is_some() || doc.ocr_needed {
+            let counts = zam_store::ocr_counts(&sc.db, &doc.blob_sha256, fingerprint).await?;
+            value["ocr_pages"] = json!({
+                "total": counts.total, "done": counts.done,
+                "empty": counts.empty, "failed": counts.failed,
+            });
+        }
+        out.push(value);
+    }
+    Ok(Json(out))
 }
 
 fn doc_json(d: &AttachmentDoc) -> Value {
@@ -291,6 +304,8 @@ fn doc_json(d: &AttachmentDoc) -> Value {
         "extract_state": d.extract_state,
         "extract_error": d.extract_error,
         "ocr_needed": d.ocr_needed,
+        "ocr_state": d.ocr_state,
+        "ocr_error": d.ocr_error,
         "extract_partial": d.extract_partial,
         "link": zam_store::attachment_link(&d.blob_sha256, &d.filename),
         "created_at": zam_store::time::fmt_ts(d.created_at),
@@ -473,6 +488,12 @@ async fn locate_blob(
                 }
             }
         }
+    }
+    if scope_allows_team(p)
+        && let Ok(team) = space_scope(st, p, headers, "team", Mode::Read).await
+        && let Some((mime, _)) = blob_meta_in_space(&team.db, sha, filename, team.space.id).await?
+    {
+        return Ok((team.owner, mime));
     }
     for (info, role) in foreign_solutions(st, p, &user).await? {
         // неодобренный или отозванный доступ — как отсутствие: тот же 404, без 403

@@ -18,7 +18,7 @@ use common::ml::{MINILM, external, have, ml, until, vector_ready};
 use common::qdrant::TestQdrant;
 use serde_json::{Value, json};
 use zam_core::Id;
-use zam_docs::test_pdf::{Page, build, pdfium_path};
+use zam_docs::test_pdf::{Page, assemble, build, pdfium_path};
 use zam_index::VectorFilter;
 use zam_server::config::ServerConfig;
 use zam_store::{AttachmentDoc, ExtractState, SpaceKind, list_attachments, list_spaces};
@@ -461,6 +461,375 @@ async fn extract_cache_shared_by_sha() {
 /// Финальное ревью M5, M-2: кэш извлечения годится только тому же виду разбора — один файл как
 /// `a.csv` (таблица) и `a.txt` (текст) разбирается дважды, у документов свои единицы.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn image_ocr_is_indexed_through_separate_worker() {
+    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let models = root.join(".tmp/ocr/models/ppocr-ru/models");
+    let platform = if cfg!(windows) {
+        "windows-x64"
+    } else {
+        "linux-x64"
+    };
+    let library = if cfg!(windows) {
+        "onnxruntime.dll"
+    } else {
+        "libonnxruntime.so"
+    };
+    let ort = root
+        .join("target/deps")
+        .join(platform)
+        .join("onnxruntime")
+        .join(library);
+    let sample = root.join(".tmp/ocr/samples/ru_clean.png");
+    if !models.join("ppocr-ru/model.toml").is_file() || !ort.is_file() || !sample.is_file() {
+        eprintln!("локальный набор OCR, ONNX Runtime или образец не найден — живой тест пропущен");
+        return;
+    }
+    let bytes = std::fs::read(sample).unwrap();
+    let a = api("att-ocr-image", |c| {
+        c.ml.models_dir = Some(models);
+        c.ml.ort_dylib = Some(ort);
+        c.ocr.budget_ms = 60_000;
+        c.ocr.page_timeout_ms = 60_000;
+    })
+    .await;
+    assert!(
+        a.st.docs.ocr_available(),
+        "пул OCR не создан: {:?}",
+        a.st.docs.ocr_reason()
+    );
+    let user = a.st.admin_id;
+    let node = note_as(&a, &a.token, "knowledge", "ocr/image", "# Скан\n").await;
+    upload(&a, &a.token, &node, "page.png", &bytes).await;
+    wait_doc(&a, user, &node, "page.png", ExtractState::Done).await;
+    until("OCR page.png", Duration::from_secs(120), async || {
+        docs(&a, user, &node)
+            .await
+            .iter()
+            .any(|doc| doc.filename == "page.png" && doc.ocr_state.as_deref() == Some("done"))
+    })
+    .await;
+    let doc = wait_doc(&a, user, &node, "page.png", ExtractState::Done).await;
+    assert!(!doc.ocr_needed, "{doc:?}");
+    until(
+        "чанки OCR page.png",
+        Duration::from_secs(30),
+        async || {
+            chunks(&a, user, doc.id)
+                .await
+                .iter()
+                .any(|row| row.3.contains("PaddleOCR"))
+        },
+    )
+    .await;
+    let rows = chunks(&a, user, doc.id).await;
+    assert!(fts(&a, user, doc.id, "PaddleOCR").await > 0, "{rows:?}");
+
+    let r = a
+        .t(
+            Method::GET,
+            &format!("/api/v1/nodes/{node}/attachments"),
+            None,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let listed = r.json();
+    assert_eq!(listed[0]["ocr_state"], "done");
+    assert_eq!(
+        listed[0]["ocr_pages"],
+        json!({"total": 1, "done": 1, "empty": 0, "failed": 0})
+    );
+    let base = format!("/api/v1/spaces/knowledge/attachments/{}/pages", doc.id);
+    let r = a.t(Method::GET, &base, None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let pages = r.json();
+    assert_eq!(pages["total"], 1);
+    assert_eq!(pages["pages"][0]["page"], 1);
+    assert_eq!(pages["pages"][0]["source"], "ocr");
+    assert_eq!(pages["pages"][0]["state"], "done");
+    assert!(pages["pages"][0].get("text").is_none());
+    let r = a.t(Method::GET, &format!("{base}/1"), None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert!(r.json()["text"].as_str().unwrap().contains("PaddleOCR"));
+    let r = a.t(Method::GET, &format!("{base}?limit=0"), None).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+
+    db(&a, user)
+        .await
+        .write(move |tx| {
+            tx.execute(
+                "UPDATE blob_ocr_pages SET state = 'failed', reason = 'ocr_timeout', attempts = 2",
+                [],
+            )?;
+            tx.execute(
+                "UPDATE attachment_docs SET ocr_state = 'partial', ocr_needed = 1,
+                 ocr_error = 'ocr_pages_failed'",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let r = a
+        .t(
+            Method::POST,
+            "/api/v1/spaces/knowledge/attachments/retry",
+            Some(json!({"ids": [doc.id], "ocr": true})),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let retried = r.json();
+    assert_eq!(retried["queued"], 1, "{retried}");
+    assert_eq!(retried["by_reason"]["ocr_failed"], 1, "{retried}");
+    until(
+        "повтор OCR page.png",
+        Duration::from_secs(120),
+        async || {
+            docs(&a, user, &node)
+                .await
+                .iter()
+                .any(|doc| doc.filename == "page.png" && doc.ocr_state.as_deref() == Some("done"))
+        },
+    )
+    .await;
+
+    let recognized = note_as(
+        &a,
+        &a.token,
+        "knowledge",
+        "ocr/recognize",
+        "# Результат OCR\n",
+    )
+    .await;
+    let boundary = "zam-recognize-live";
+    let mut body = format!(
+        "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"page.png\"\r\n\
+         Content-Type: image/png\r\n\r\n"
+    )
+    .into_bytes();
+    body.extend_from_slice(&bytes);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    let r = a
+        .send(
+            Request::post(format!("/api/v1/nodes/{recognized}/recognize?append=true"))
+                .header(header::AUTHORIZATION, format!("Bearer {}", a.token))
+                .header(
+                    header::CONTENT_TYPE,
+                    format!("multipart/form-data; boundary={boundary}"),
+                )
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
+    let job = r.json()["id"].as_str().unwrap().to_string();
+    until(
+        "задание вставки OCR",
+        Duration::from_secs(120),
+        async || {
+            let r = a
+                .t(
+                    Method::GET,
+                    &format!("/api/v1/spaces/knowledge/recognize/{job}"),
+                    None,
+                )
+                .await;
+            r.status == StatusCode::OK && r.json()["state"] == "inserted"
+        },
+    )
+    .await;
+    let r = a
+        .t(Method::GET, &format!("/api/v1/nodes/{recognized}"), None)
+        .await;
+    assert!(r.json()["content"].as_str().unwrap().contains("PaddleOCR"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scanned_pdf_ocr_is_indexed() {
+    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let models = root.join(".tmp/ocr/models/ppocr-ru/models");
+    let platform = if cfg!(windows) {
+        "windows-x64"
+    } else {
+        "linux-x64"
+    };
+    let library = if cfg!(windows) {
+        "onnxruntime.dll"
+    } else {
+        "libonnxruntime.so"
+    };
+    let ort = root
+        .join("target/deps")
+        .join(platform)
+        .join("onnxruntime")
+        .join(library);
+    let sample = root.join(".tmp/ocr/samples/ru_clean.png");
+    let Some(pdfium) = pdfium_path(env!("CARGO_MANIFEST_DIR")) else {
+        return;
+    };
+    if !models.join("ppocr-ru/model.toml").is_file() || !ort.is_file() || !sample.is_file() {
+        return;
+    }
+    let image = image::open(&sample).unwrap().to_rgb8();
+    let (width, height) = image.dimensions();
+    let mut jpeg = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 92)
+        .encode(&image, width, height, image::ExtendedColorType::Rgb8)
+        .unwrap();
+    let content = b"q 612 0 0 792 0 0 cm /Im1 Do Q".to_vec();
+    let mut objects = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /XObject << /Im1 5 0 R >> >> /Contents 4 0 R >>".to_vec(),
+        format!("<< /Length {} >>\nstream\n", content.len()).into_bytes(),
+        format!("<< /Type /XObject /Subtype /Image /Width {width} /Height {height} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length {} >>\nstream\n", jpeg.len()).into_bytes(),
+    ];
+    objects[3].extend_from_slice(&content);
+    objects[3].extend_from_slice(b"\nendstream");
+    objects[4].extend_from_slice(&jpeg);
+    objects[4].extend_from_slice(b"\nendstream");
+    let pdf = assemble(&objects);
+    let a = api("att-ocr-pdf", |c| {
+        c.ml.models_dir = Some(models);
+        c.ml.ort_dylib = Some(ort);
+        c.docs.pdfium_dylib = Some(pdfium);
+        c.ocr.budget_ms = 60_000;
+        c.ocr.page_timeout_ms = 60_000;
+    })
+    .await;
+    let user = a.st.admin_id;
+    let node = note_as(&a, &a.token, "knowledge", "ocr/pdf", "# Скан PDF\n").await;
+    upload(&a, &a.token, &node, "scan.pdf", &pdf).await;
+    let doc = wait_doc(&a, user, &node, "scan.pdf", ExtractState::Done).await;
+    let scan_pages: String = db(&a, user)
+        .await
+        .read(|c| Ok(c.query_row("SELECT scan_pages FROM blob_extract", [], |r| r.get(0))?))
+        .await
+        .unwrap();
+    assert!(
+        doc.ocr_state.is_some(),
+        "после извлечения: {doc:?}; scan_pages={scan_pages}"
+    );
+    for _ in 0..300 {
+        if docs(&a, user, &node)
+            .await
+            .iter()
+            .any(|doc| doc.filename == "scan.pdf" && doc.ocr_state.as_deref() == Some("done"))
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let current = docs(&a, user, &node)
+        .await
+        .into_iter()
+        .find(|doc| doc.filename == "scan.pdf")
+        .unwrap();
+    if current.ocr_state.as_deref() != Some("done") {
+        let debug: Vec<(Option<String>, Option<String>)> = db(&a, user)
+            .await
+            .read(|c| {
+                Ok(c.prepare(
+                    "SELECT reason, NULL FROM blob_ocr_pages
+                     UNION ALL SELECT NULL, last_error FROM index_jobs WHERE target_kind = 'ocr'",
+                )?
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<Result<_, _>>()?)
+            })
+            .await
+            .unwrap();
+        panic!("OCR PDF: {current:?}; подробности: {debug:?}");
+    }
+    let mut rows = Vec::new();
+    for _ in 0..100 {
+        rows = chunks(&a, user, doc.id).await;
+        if rows.iter().any(|row| row.3.contains("PaddleOCR")) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    if !rows.iter().any(|row| row.3.contains("PaddleOCR")) {
+        let encoded: Vec<u8> = db(&a, user)
+            .await
+            .read(|c| Ok(c.query_row("SELECT glyphs FROM blob_ocr_pages", [], |r| r.get(0))?))
+            .await
+            .unwrap();
+        let stored: Value = serde_json::from_slice(&encoded).unwrap();
+        panic!("чанки PDF: {rows:?}; текст OCR: {}", stored["text"]);
+    }
+    assert!(rows.iter().any(|row| row.1.as_deref() == Some("page:1")));
+    assert!(fts(&a, user, doc.id, "PaddleOCR").await > 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn multipage_tiff_ocr_is_indexed() {
+    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let models = root.join(".tmp/ocr/models/ppocr-ru/models");
+    let platform = if cfg!(windows) {
+        "windows-x64"
+    } else {
+        "linux-x64"
+    };
+    let library = if cfg!(windows) {
+        "onnxruntime.dll"
+    } else {
+        "libonnxruntime.so"
+    };
+    let ort = root
+        .join("target/deps")
+        .join(platform)
+        .join("onnxruntime")
+        .join(library);
+    let sample = root.join(".tmp/ocr/samples/ru_clean.png");
+    if !models.join("ppocr-ru/model.toml").is_file() || !ort.is_file() || !sample.is_file() {
+        return;
+    }
+    let gray = image::open(&sample).unwrap().to_luma8();
+    let mut encoded = std::io::Cursor::new(Vec::new());
+    {
+        let mut encoder = tiff::encoder::TiffEncoder::new(&mut encoded).unwrap();
+        for _ in 0..2 {
+            encoder
+                .new_image::<tiff::encoder::colortype::Gray8>(gray.width(), gray.height())
+                .unwrap()
+                .write_data(gray.as_raw())
+                .unwrap();
+        }
+    }
+    let tiff = encoded.into_inner();
+    let a = api("att-ocr-tiff", |c| {
+        c.ml.models_dir = Some(models);
+        c.ml.ort_dylib = Some(ort);
+        c.ocr.budget_ms = 120_000;
+        c.ocr.page_timeout_ms = 60_000;
+    })
+    .await;
+    let user = a.st.admin_id;
+    let node = note_as(&a, &a.token, "knowledge", "ocr/tiff", "# Скан TIFF\n").await;
+    upload(&a, &a.token, &node, "scan.tiff", &tiff).await;
+    let doc = wait_doc(&a, user, &node, "scan.tiff", ExtractState::Done).await;
+    until("OCR scan.tiff", Duration::from_secs(180), async || {
+        docs(&a, user, &node)
+            .await
+            .iter()
+            .any(|doc| doc.filename == "scan.tiff" && doc.ocr_state.as_deref() == Some("done"))
+    })
+    .await;
+    until(
+        "чанки OCR scan.tiff",
+        Duration::from_secs(30),
+        async || {
+            let rows = chunks(&a, user, doc.id).await;
+            ["page:1", "page:2"].iter().all(|page| {
+                rows.iter()
+                    .any(|row| row.1.as_deref() == Some(*page) && row.3.contains("PaddleOCR"))
+            })
+        },
+    )
+    .await;
+    assert!(fts(&a, user, doc.id, "PaddleOCR").await > 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn extract_cache_respects_kind() {
     let a = api("att-cache-kind", |_| {}).await;
     let user = a.st.admin_id;
@@ -877,8 +1246,8 @@ async fn extractor_version_bump_rechunks() {
 /// Неудачи разбора: PDF без pdfium — `failed` с причиной `pdfium_unavailable`, причина
 /// pdfium — в `/index/status` (`docs.pdfium_error`); DOCX с DTD — `parse_error`. Обе — в
 /// `failed_items` с `attachment_id`, `reason` и `node_id` заметки-владельца (рецензия T10:
-/// ссылка строки вложения на странице «Индекс»). Неподдерживаемый файл — `unsupported`, не
-/// неудача.
+/// ссылка строки вложения на странице «Индекс»). Изображение без OCR — `done` с состоянием
+/// `ocr_unavailable`, не неудача извлечения.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn failed_extract_reported_in_index_status() {
     let missing = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
@@ -903,7 +1272,16 @@ async fn failed_extract_reported_in_index_status() {
     .await;
     let p = wait_doc(&a, user, &node, "scan.pdf", ExtractState::Failed).await;
     let x = wait_doc(&a, user, &node, "broken.docx", ExtractState::Failed).await;
-    let png = wait_doc(&a, user, &node, "photo.png", ExtractState::Unsupported).await;
+    wait_doc(&a, user, &node, "photo.png", ExtractState::Done).await;
+    until("OCR photo.png недоступен", LIMIT, async || {
+        docs(&a, user, &node).await.iter().any(|doc| {
+            doc.filename == "photo.png" && doc.ocr_state.as_deref() == Some("unavailable")
+        })
+    })
+    .await;
+    let png = wait_doc(&a, user, &node, "photo.png", ExtractState::Done).await;
+    assert!(png.ocr_needed);
+    assert_eq!(png.ocr_error.as_deref(), Some("ocr_unavailable"));
     assert!(
         p.extract_error
             .as_deref()
@@ -954,7 +1332,7 @@ async fn failed_extract_reported_in_index_status() {
 
 /// Документы `pending` без задания (дозаполнение миграции 0019, задания, закрытые воркером до
 /// задачи 5) получают задание при запуске конвейера; вид — по содержимому: PNG под именем
-/// `.pdf` — `unsupported`, DOCX без расширения — извлекается, файл больше `docs.max_bytes` —
+/// `.pdf` — изображение для OCR, DOCX без расширения — извлекается, файл больше `docs.max_bytes` —
 /// `failed`/`too_large`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pending_without_job_sniffed_by_content() {
@@ -1005,7 +1383,13 @@ async fn pending_without_job_sniffed_by_content() {
     let mut c = c;
     c.docs.max_bytes = 1000;
     let b = api_with(c).await;
-    wait_doc(&b, user, &node, "fake.pdf", ExtractState::Unsupported).await;
+    wait_doc(&b, user, &node, "fake.pdf", ExtractState::Done).await;
+    until("OCR fake.pdf недоступен", LIMIT, async || {
+        docs(&b, user, &node).await.iter().any(|doc| {
+            doc.filename == "fake.pdf" && doc.ocr_state.as_deref() == Some("unavailable")
+        })
+    })
+    .await;
     let r = wait_doc(&b, user, &node, "report", ExtractState::Done).await;
     let big = wait_doc(&b, user, &node, "big.csv", ExtractState::Failed).await;
     assert_eq!(big.extract_error.as_deref(), Some("too_large"));

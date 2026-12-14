@@ -7,7 +7,9 @@
 //! **Прямая совместимость** (спул `spool/<hex16>.jsonl` прежней версии `zam`, старый клиент с
 //! новым сервером): новые поля [`Step`], [`Call`], [`Usage`], [`StepsBatch`], [`UsageRow`] и
 //! [`UsageBatch`] добавляются только как `Option` или с `#[serde(default)]`; незнакомые поля при
-//! разборе пропускаются, `deny_unknown_fields` не ставить.
+//! разборе пропускаются, `deny_unknown_fields` не ставить. У проводных перечислений без
+//! запасного варианта, таких как [`ProxyMode`], новое значение ломает разбор старым клиентом:
+//! его добавляют только вместе с новой версией протокола и согласованным обновлением клиентов.
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -117,7 +119,8 @@ pub enum RequestClass {
     Subagent,
     Auxiliary,
     Compaction,
-    /// Класс, которого эта версия не знает, — исходное значение как есть.
+    /// Класс, которого эта версия не знает, — исходное значение как есть. Создаётся только через
+    /// [`RequestClass::from_wire`]; ручная сборка может нарушить инвариант незнакомого класса.
     Other(String),
 }
 
@@ -218,6 +221,9 @@ pub struct Call {
 pub struct Step {
     /// Номер шага в сессии; строго растёт, его ведёт посредник.
     pub seq: u64,
+    /// Необязательный ключ шага для точного устранения повторов доставки.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_id: Option<String>,
     /// Имя агента, как у хуков ([`AGENTS`]).
     pub agent: String,
     /// Класс запроса (§7.3).
@@ -423,6 +429,7 @@ mod tests {
     fn step_json_field_names() {
         let step = Step {
             seq: 1,
+            step_id: None,
             agent: "codex".to_string(),
             class: RequestClass::Main,
             sub_id: None,

@@ -12,7 +12,7 @@ use zam_server::config::ServerConfig;
 
 /// Решение администратора.
 const G: &str = "0b3c2a8e-6f1d-4c5e-9a7b-1d2e3f405170";
-/// Ключ `user_settings` режимов решения [`G`].
+/// Ключ общей настройки режимов решения [`G`].
 const KEY: &str = "proxy.project.0b3c2a8e-6f1d-4c5e-9a7b-1d2e3f405170";
 const SETTINGS: &str = "/api/v1/proxy/settings";
 const ADMIN_SETTINGS: &str = "/api/v1/admin/settings";
@@ -52,14 +52,14 @@ async fn get_settings(a: &Api, tok: &str, guid: &str) -> Resp {
     .await
 }
 
-/// Аудит `user.settings.update` ключа [`KEY`].
+/// Аудит `solution.proxy.update` ключа [`KEY`].
 async fn audits(a: &Api) -> Vec<Value> {
     a.st.system
         .list_audit(200, None)
         .await
         .unwrap()
         .into_iter()
-        .filter(|r| r.action == "user.settings.update" && r.details["key"] == KEY)
+        .filter(|r| r.action == "solution.proxy.update" && r.details["key"] == KEY)
         .map(|r| r.details)
         .collect()
 }
@@ -196,8 +196,8 @@ async fn get_default_normal() {
     ok(&r, StatusCode::NOT_FOUND);
 }
 
-/// §6.1: сессия WebUI сохраняет режимы — 200 с действующими режимами и `rev` 1; токен агента их
-/// читает; аудит `user.settings.update {key, from, to}`; тот же выбор — без записи и аудита,
+/// Сессия WebUI сохраняет общие режимы — 200 с действующими режимами и `rev` 1; токен агента их
+/// читает; аудит `solution.proxy.update {key, from, to}`; тот же выбор — без записи и аудита,
 /// `rev` прежний; новый выбор — `rev` 2.
 #[tokio::test]
 async fn put_normal_ok_then_get() {
@@ -247,15 +247,105 @@ async fn put_normal_ok_then_get() {
     assert_eq!(r.json()["agents"], json!({}));
     let log = audits(&a).await;
     assert_eq!(log.len(), 2, "{log:?}");
-    let stored = a.st.system.user_settings(a.st.admin_id).await.unwrap();
-    let row = stored
-        .iter()
-        .find(|(k, _)| k == KEY)
-        .map(|(_, v)| v.clone());
+    let row = a.st.system.get_setting::<Value>(KEY).await.unwrap();
     assert_eq!(
         row,
         Some(json!({"default": "normal", "agents": {}, "limit_tokens": {}, "rev": 2}))
     );
+    assert!(
+        a.st.system
+            .user_settings(a.st.admin_id)
+            .await
+            .unwrap()
+            .iter()
+            .all(|(k, _)| k != KEY)
+    );
+}
+
+/// Прежние персональные строки консолидируются одной транзакцией: наибольший `rev`, при равенстве —
+/// наименьший id пользователя. После переноса личных строк нет, а повторное чтение не меняет выбор.
+#[tokio::test]
+async fn legacy_user_modes_consolidate_deterministically() {
+    let a = server("migrate-shared").await;
+    let first = user_session(&a, "pervyy").await;
+    let second = user_session(&a, "vtoroy").await;
+    for (user, rev, mode) in [
+        (a.st.admin_id.to_string(), 3, "normal"),
+        (first.2.clone(), 7, "limit"),
+        (second.2.clone(), 7, "memory"),
+    ] {
+        a.st.system
+            .set_user_settings(
+                user.parse().unwrap(),
+                vec![(
+                    KEY.to_string(),
+                    json!({"default": mode, "agents": {}, "limit_tokens": {}, "rev": rev}),
+                )],
+            )
+            .await
+            .unwrap();
+    }
+    let j = get_settings(&a, &a.token, G).await.json();
+    assert_eq!(j["default"], "limit", "{j}");
+    assert_eq!(j["rev"], 7, "{j}");
+    for user in [a.st.admin_id.to_string(), first.2, second.2] {
+        let rows =
+            a.st.system
+                .user_settings(user.parse().unwrap())
+                .await
+                .unwrap();
+        assert!(rows.iter().all(|(k, _)| k != KEY), "{rows:?}");
+    }
+    assert_eq!(
+        a.st.system
+            .get_setting::<Value>(KEY)
+            .await
+            .unwrap()
+            .unwrap()["default"],
+        "limit"
+    );
+    let again = get_settings(&a, &a.token, G).await.json();
+    assert_eq!(again, j);
+}
+
+/// Выбор принадлежит решению: участник с одобренным доступом читает то же значение, что владелец.
+#[tokio::test]
+async fn shared_choice_visible_to_solution_member() {
+    let a = server("shared-member").await;
+    let member = user_session(&a, "uchastnik").await;
+    let tok = a.issue(&member.2, "rw").await;
+    let r = a
+        .tok(
+            &tok,
+            Method::POST,
+            "/api/v1/solutions",
+            Some(json!({"agent_solution_id": G, "name": "Посредник"})),
+        )
+        .await;
+    ok(&r, StatusCode::ACCEPTED);
+    a.set_access(&a.token, G, &member.2, "ro").await;
+    let r = a
+        .adm(
+            Method::PUT,
+            &put_uri(),
+            Some(json!({"default": "limit", "agents": {"kimi-code": "memory"}})),
+            None,
+        )
+        .await;
+    ok(&r, StatusCode::OK);
+    let owner = r.json();
+    let member_view = get_settings(&a, &tok, G).await.json();
+    assert_eq!(member_view, owner);
+    let web_view = as_user(
+        &a,
+        &member,
+        Method::GET,
+        &format!("{SETTINGS}?solution={G}"),
+        None,
+    )
+    .await
+    .json();
+    assert_eq!(web_view, owner);
 }
 
 /// §6.1: `limit` и `memory` (в том числе в замене агента) сохраняются и попадают в аудит;
@@ -413,8 +503,8 @@ async fn put_no_access_404_or_403() {
     ok(&r, StatusCode::NOT_FOUND);
 }
 
-/// §5.1, §6.1: `/recall(session_start)` с решением — `hooks.proxy {modes, available}` (режимы —
-/// как сохранены пользователем); без решения поля нет.
+/// `/recall(session_start)` с решением — `hooks.proxy {modes, available}` с общим режимом решения;
+/// без решения поля нет.
 #[tokio::test]
 async fn recall_session_start_has_hooks_proxy() {
     let a = server("recall-hooks").await;

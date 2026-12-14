@@ -8,8 +8,8 @@
 //! `Content-Length` больше `import.max_bytes` — 413 без чтения → слот приёма (по одному на
 //! пользователя, [`RECV_SLOTS`] на сервер; занято — 503 с `Retry-After`) → аудит `space.import`
 //! (не записан — 500, тело не читается) → тело потоком в `<data_dir>/.incoming/<id>.part` с
-//! пределом (413), сторожем простоя ([`STALL`]), общим сроком (`max(30 мин, max_bytes / 1 МиБ/с)`)
-//! и минимальной скоростью ([`MIN_SPEED`] после [`SPEED_GRACE`]; 408), остановкой (503). Сбой
+//! пределом (413), сторожем простоя (`STALL`), общим сроком (`max(30 мин, max_bytes / 1 МиБ/с)`)
+//! и минимальной скоростью (`MIN_SPEED` после `SPEED_GRACE`; 408), остановкой (503). Сбой
 //! приёма — ответ сразу и аудит `space.import.done`.
 //!
 //! **Задание** (`tokio::spawn`, владеет `.part`, аудитом и итогом; обрыв клиента его не
@@ -37,19 +37,19 @@
 //! **Отказ при секрете** (`reject_secrets=true`, M7.5 §8.9 п. 5, признак `reject_secrets`):
 //! заметки и записи, в тексте или истории которых сканер нашёл значения, похожие на секреты, не
 //! пишутся — конфликт на файл `secrets: <вид> (строка N)` первым в `conflicts` итога; остальные
-//! пишутся ([`reject_secret_items`]). Без параметра — как 0.0.17 (предупреждение
+//! пишутся (`reject_secret_items`). Без параметра — как 0.0.17 (предупреждение
 //! `secrets_detected`, значения — в исходнике).
 //!
 //! **Правила проекта** (M9.1, правила проекта §5.4, признак `project_rules`): в решение по токену
 //! при `rules.agent_write = false` папки и заметки каталога `rules/` не пишутся — конфликт на узел
-//! [`PROJECT_RULES_CONFLICT`] после конфликтов `secrets` ([`reject_project_rules_items`]); заметка,
+//! [`PROJECT_RULES_CONFLICT`] после конфликтов `secrets` (`reject_project_rules_items`); заметка,
 //! чей id назначения — живое правило базы (ревизия или перенос правила), — тоже, связи от правил
-//! базы пропускаются (`links_skipped`, [`reject_project_rules_existing`]). Остальное пишется.
+//! базы пропускаются (`links_skipped`, `reject_project_rules_existing`). Остальное пишется.
 //!
 //! **Аудит** — без текста: `space.import {space, user, owner, own, on_conflict, axioms,
 //! dry_run}` до тела и `space.import.done {space, user, owner, job?, complete, reason?,
 //! created, revised, skipped, conflicts, bytes}` по окончании (`reason`: `client`, `too_large`,
-//! `stall`, `deadline`, `slow`, `rejected`, `stop`, `error`). Причина сбоя — кодом ([`Recv`]),
+//! `stall`, `deadline`, `slow`, `rejected`, `stop`, `error`). Причина сбоя — кодом (`Recv`),
 //! не по тексту.
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};

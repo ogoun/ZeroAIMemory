@@ -519,8 +519,8 @@ async fn token_render_ignores_attachment_only_in_human() {
     assert!(j["html"].as_str().unwrap().contains("<img"), "{j}");
 }
 
-/// Документы вложений (M5, задача 4): загрузка текста — `pending` (вид по `sniff`), картинки —
-/// `unsupported`; `GET /nodes/{id}/attachments` их перечисляет, `DELETE …/{sha}/{имя}` открепляет
+/// Документы вложений (M5, задача 4): загрузка текста — `pending` (вид по `sniff`), картинки с
+/// возможным OCR — тоже `pending`/`done` вместо прежнего `unsupported`; `GET /nodes/{id}/attachments` их перечисляет, `DELETE …/{sha}/{имя}` открепляет
 /// (204, затем 404), ссылка больше не отдаётся.
 #[tokio::test]
 async fn attachments_list_and_detach() {
@@ -542,7 +542,8 @@ async fn attachments_list_and_detach() {
     // конвейер документов (задача 5) может успеть извлечь текст до запроса списка
     let st = by("отчёт.txt")["extract_state"].clone();
     assert!(st == "pending" || st == "done", "{st}");
-    assert_eq!(by("cat.png")["extract_state"], "unsupported");
+    let image = by("cat.png")["extract_state"].clone();
+    assert!(image == "pending" || image == "done", "{image}");
     assert_eq!(by("отчёт.txt")["ocr_needed"], false);
 
     let del = format!(

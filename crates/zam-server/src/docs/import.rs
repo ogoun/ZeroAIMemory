@@ -64,6 +64,8 @@ pub struct FileMeta {
     pub chars: usize,
     pub preview: String,
     pub warnings: Vec<String>,
+    #[serde(default)]
+    pub recognize: bool,
 }
 
 /// Анализ: чей, где, до какого срока, что в нём.

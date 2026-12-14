@@ -331,7 +331,10 @@ async fn candidate_rule_via_write() {
     assert_eq!(list[0]["path"], "process/tests");
     assert_eq!(list[0]["author_kind"], "agent");
     assert_eq!(list[0]["session"], S1);
-    assert_eq!(counts(&a).await, json!({"rules": 1, "tidy": 0}));
+    assert_eq!(
+        counts(&a).await,
+        json!({"rules": 1, "tidy": 0, "team": 0, "review": 0})
+    );
     let id = o.trim_start_matches("o:");
     let r = a
         .adm(Method::GET, &format!("{PROPOSALS}/{id}"), None, None)
@@ -408,7 +411,10 @@ async fn candidate_limits_and_dedup() {
         )
         .await;
     }
-    assert_eq!(counts(&a).await, json!({"rules": 50, "tidy": 0}));
+    assert_eq!(
+        counts(&a).await,
+        json!({"rules": 50, "tidy": 0, "team": 0, "review": 0})
+    );
     let r = propose(&a, &a.token, "r/50", "Правило номер 50 для всех.", REASON).await;
     problem(&r, StatusCode::CONFLICT, "proposals-full");
     // повтор того же пути и текста и при полном списке — прежнее предложение
@@ -432,7 +438,10 @@ async fn candidate_limits_and_dedup() {
         .await;
     ok(&r, StatusCode::OK);
     assert_eq!(r.json()["status"], "declined");
-    assert_eq!(counts(&a).await, json!({"rules": 49, "tidy": 0}));
+    assert_eq!(
+        counts(&a).await,
+        json!({"rules": 49, "tidy": 0, "team": 0, "review": 0})
+    );
     proposed(&a, "r/50", "Правило номер 50 для всех.").await;
     // отклонённый путь и текст — всё ещё прежнее предложение (решение человека)
     let r = propose(
@@ -460,7 +469,10 @@ async fn candidate_token_ro_403() {
         "{}",
         r.text()
     );
-    assert_eq!(counts(&a).await, json!({"rules": 0, "tidy": 0}));
+    assert_eq!(
+        counts(&a).await,
+        json!({"rules": 0, "tidy": 0, "team": 0, "review": 0})
+    );
     // чтение `ro` — можно
     ok(
         &a.tok(&ro, Method::GET, PROPOSALS, None).await,
@@ -891,7 +903,10 @@ async fn accept_creates_rules_note_by_human() {
         msg.contains(&format!("из предложения {o}")) && msg.contains(S1),
         "{msg}"
     );
-    assert_eq!(counts(&a).await, json!({"rules": 0, "tidy": 0}));
+    assert_eq!(
+        counts(&a).await,
+        json!({"rules": 0, "tidy": 0, "team": 0, "review": 0})
+    );
     let r = a.adm(Method::GET, "/api/v1/admin/audit", None, None).await;
     let row = r.json()["items"]
         .as_array()
@@ -985,7 +1000,10 @@ async fn accept_token_403() {
             r.text()
         );
     }
-    assert_eq!(counts(&a).await, json!({"rules": 1, "tidy": 0}));
+    assert_eq!(
+        counts(&a).await,
+        json!({"rules": 1, "tidy": 0, "team": 0, "review": 0})
+    );
 }
 
 /// §6.7 п. 4: путь занят к моменту принятия — 409 с подсказкой, предложение открыто.
@@ -1007,7 +1025,10 @@ async fn accept_path_taken_409() {
     let v = r.json();
     assert_eq!(v["code"], "path_taken", "{v}");
     assert!(v["detail"].as_str().unwrap().contains("path"), "{v}");
-    assert_eq!(counts(&a).await, json!({"rules": 1, "tidy": 0}));
+    assert_eq!(
+        counts(&a).await,
+        json!({"rules": 1, "tidy": 0, "team": 0, "review": 0})
+    );
 }
 
 /// §6.7 п. 4: автор отзывает своё — токен того же пользователя; человек — 403 (он отклоняет);
@@ -1353,7 +1374,10 @@ async fn rules_item_existing_source_reported() {
         .result
         .unwrap();
     assert_eq!(res["warnings"], json!(warnings), "{res}");
-    assert_eq!(counts(&a).await, json!({"rules": 1, "tidy": 0}));
+    assert_eq!(
+        counts(&a).await,
+        json!({"rules": 1, "tidy": 0, "team": 0, "review": 0})
+    );
 }
 
 /// Ревью r1, Minor 6: элемент `rules`, которому нет места (открытых кандидатов 50) или у
@@ -1450,7 +1474,10 @@ async fn rules_item_full_or_existing_reported() {
     let w = store::get(&db, w.id).await.unwrap().unwrap();
     let res = w.result.unwrap();
     assert_eq!(res["response"]["warnings"], json!(warnings), "{res}");
-    assert_eq!(counts(&a).await, json!({"rules": 50, "tidy": 0}));
+    assert_eq!(
+        counts(&a).await,
+        json!({"rules": 50, "tidy": 0, "team": 0, "review": 0})
+    );
 }
 
 /// §6 «Общее» (маскировка): ответы `/proposals` токену — с маской `‹secret›`, человеку — исходник.
@@ -1557,7 +1584,10 @@ async fn unknown_proposal_type_skipped_on_read() {
     let list = r.json()["proposals"].as_array().unwrap().clone();
     assert_eq!(list.len(), 1, "{list:?}");
     assert_eq!(list[0]["type"], "rule");
-    assert_eq!(counts(&a).await, json!({"rules": 1, "tidy": 0}));
+    assert_eq!(
+        counts(&a).await,
+        json!({"rules": 1, "tidy": 0, "team": 0, "review": 0})
+    );
     ok(
         &a.adm(Method::GET, &format!("{PROPOSALS}/{future}"), None, None)
             .await,

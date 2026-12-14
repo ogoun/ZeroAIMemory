@@ -25,6 +25,8 @@ use crate::client::{CliError, read_text};
 
 pub struct Opts<'a> {
     pub all: bool,
+    pub no_team: bool,
+    pub team_only: bool,
     pub mode: &'a str,
     pub top_k: Option<u32>,
     pub rerank: bool,
@@ -77,6 +79,12 @@ fn body(ctx: &Ctx, query: &str, o: &Opts, file: Option<&str>) -> Value {
     let mut scope = json!({ "all_solutions": o.all });
     if let Some(s) = &ctx.solution {
         scope["solution"] = json!(s.id);
+    }
+    if o.no_team {
+        scope["include_team"] = json!(false);
+    }
+    if o.team_only {
+        scope["team_only"] = json!(true);
     }
     let mut body = json!({
         "query": query,

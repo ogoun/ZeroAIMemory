@@ -410,6 +410,36 @@ async fn gc_crash_between_rename_and_commit_recovers() {
     assert!(!w.file(&sha).exists());
 }
 
+/// Служебная база Team входит в общий проход, хотя не возвращается `list_users()`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gc_covers_team_base() {
+    let w = world("gc-team").await;
+    let team = w.a.st.system.ensure_team().await.unwrap().id;
+    let db = w.a.st.users.get(team).await.unwrap();
+    let store = BlobStore::new(&w.a.st.data_dir.blobs_dir(), team);
+    let data = bytes(23, 128);
+    let (sha, _) = store.put_blocking(&data[..], 1024).unwrap();
+    let created = zam_store::time::fmt_ts(zam_store::time::now());
+    db.write({
+        let sha = sha.clone();
+        move |tx| {
+            tx.execute(
+                "INSERT INTO blobs (sha256, size, mime, refcount, created_at)
+                 VALUES (?1, ?2, 'application/octet-stream', 0, ?3)",
+                rusqlite::params![sha, data.len() as i64, created],
+            )?;
+            Ok(())
+        }
+    })
+    .await
+    .unwrap();
+    age(&store.path_of(&sha), 8.0);
+    let pass = gc_blobs(&w.a.st, Timestamp::now()).await;
+    assert_eq!(pass.rows, 1);
+    assert_eq!(refcount(&db, &sha).await, None);
+    assert!(!store.path_of(&sha).exists());
+}
+
 /// `blob_gc_days = 0` — сборщик не работает: ни прохода воркера, ни удаления.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn gc_disabled_with_zero_days() {

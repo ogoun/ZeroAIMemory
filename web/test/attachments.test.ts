@@ -22,3 +22,24 @@ test('stateText: причина too_large — та же фраза, что в п
   assert.equal(s, 'текст не извлечён: файл больше предела разбора');
   assert.ok(skipText('too_large').startsWith('файл больше предела разбора'));
 });
+
+test('stateText: постраничный OCR и совместимость со старым сервером', () => {
+  const base = { extract_state: 'done' as const, extract_error: null, ocr_needed: false };
+  assert.equal(
+    stateText({ ...base, ocr_needed: true }),
+    'текст извлечён · нужно распознавание',
+  );
+  assert.equal(
+    stateText({ ...base, ocr_state: 'running', ocr_pages: { total: 40, done: 11, empty: 1, failed: 0 } }),
+    'распознаётся: 12 из 40 стр.',
+  );
+  assert.equal(
+    stateText({ ...base, ocr_state: 'done', ocr_pages: { total: 40, done: 40, empty: 0, failed: 0 } }),
+    'распознано (OCR): 40 стр.',
+  );
+  assert.equal(
+    stateText({ ...base, ocr_state: 'partial', ocr_pages: { total: 40, done: 37, empty: 1, failed: 2 } }),
+    'распознано частично: 38 из 40, ошибок — 2',
+  );
+  assert.equal(stateText({ ...base, ocr_state: 'unavailable', ocr_error: 'ocr_disabled' }), 'распознавание выключено');
+});

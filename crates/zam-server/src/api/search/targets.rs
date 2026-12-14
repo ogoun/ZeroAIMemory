@@ -31,7 +31,8 @@ use zam_store::{
 };
 
 use super::super::scope::{
-    Role, SpaceRef, find_space, scope_allows_solution, skip_foreign, solution_space, token_can_read,
+    Mode, Role, SpaceRef, find_space, scope_allows_solution, scope_allows_team, skip_foreign,
+    solution_space, team_scope, token_can_read,
 };
 use super::SOLUTION_HEADER;
 use crate::app::AppState;
@@ -55,6 +56,10 @@ pub struct ScopeReq {
     pub path_prefix: Option<String>,
     pub spaces: Option<Vec<String>>,
     pub include_human: bool,
+    /// Добавлять общую память команды (по умолчанию `true`).
+    pub include_team: Option<bool>,
+    /// Искать только в общей памяти команды.
+    pub team_only: bool,
     /// Строгий фильтр области (§9.1): только узлы и записи с этой `area`.
     pub area: Option<String>,
 }
@@ -130,6 +135,7 @@ pub async fn resolve_targets(
     let human_ok = p.is_human() && sc.include_human;
     let mut personal: Vec<Space> = Vec::new();
     let mut foreign: Vec<Foreign> = Vec::new();
+    let mut team_target: Option<SearchTarget> = None;
     let mut warnings: Vec<String> = Vec::new();
     if let Some(list) = &sc.spaces {
         for raw in list {
@@ -147,6 +153,22 @@ pub async fn resolve_targets(
                     Some(s) => personal.push(s),
                     None => foreign.push(Foreign::Guid(g)),
                 },
+                SpaceRef::Team if scope_allows_team(p) => {
+                    match team_scope(st, p, user.clone(), Mode::Read).await {
+                        Ok(team) => {
+                            team_target = Some(SearchTarget {
+                                owner: team.owner,
+                                db: team.db,
+                                spaces: vec![team.space],
+                                role: team.role,
+                                solution: None,
+                            });
+                        }
+                        Err(ApiError::NotFound) => {}
+                        Err(e) => return Err(e),
+                    }
+                }
+                SpaceRef::Team => {}
                 SpaceRef::Id(id) => match get_space(&db, id).await? {
                     Some(s) => personal.push(s),
                     // чужая база — только пространство решения из реестра
@@ -191,6 +213,28 @@ pub async fn resolve_targets(
             }
         }
     }
+    if sc.team_only {
+        personal.clear();
+        foreign.clear();
+    }
+    if sc.spaces.is_none()
+        && (sc.team_only || sc.include_team.unwrap_or(true))
+        && scope_allows_team(p)
+    {
+        match team_scope(st, p, user.clone(), Mode::Read).await {
+            Ok(team) => {
+                team_target = Some(SearchTarget {
+                    owner: team.owner,
+                    db: team.db,
+                    spaces: vec![team.space],
+                    role: team.role,
+                    solution: None,
+                });
+            }
+            Err(ApiError::NotFound) => {}
+            Err(e) => return Err(e),
+        }
+    }
     // область токена (M8.2 §1.2) — тем же `token_can_read`: решения и Knowledge вне неё молча
     // исключаются
     personal.retain(|s| token_can_read(p, s) && (s.kind != SpaceKind::Human || human_ok));
@@ -210,6 +254,9 @@ pub async fn resolve_targets(
             },
             solution: None,
         });
+    }
+    if let Some(team) = team_target {
+        targets.push(team);
     }
     for f in foreign {
         let info = match f {

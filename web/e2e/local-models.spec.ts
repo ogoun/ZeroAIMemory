@@ -179,7 +179,7 @@ test('models_add_check_assign_remove', async ({ page }) => {
   await modelRadio.click();
   await expect(page.getByTestId('works-mode-error')).toHaveText(
     // порядок — видов сервера (`WorkKind::ALL`)
-    'Режим «модель» — только у работ с моделью задачи: модель не выбрана — Кандидаты в Rules, Уборка памяти, Объяснения в «Предложениях». ' +
+    'Режим «модель» — только у работ с моделью задачи: модель не выбрана — Кандидаты в Rules, Уборка памяти, Объяснения в «Предложениях», Предложения в общую память команды. ' +
       'Выберите её на вкладке «Локальные модели» или оставьте этим работам другой режим.',
   );
   await expect(modelRadio).not.toBeChecked();
@@ -327,7 +327,14 @@ test('models_journal_model_name_no_duration_dash', async ({ page }) => {
     r.fulfill({ json: { days: 7, calls: [row('aborted', null, 'Qwen в LAN'), row('internal', null, null), row('ok', 85, 'Qwen в LAN')] } }),
   );
   await open(page);
+  const disclosure = page.getByTestId('models-calls');
+  await expect(disclosure).not.toHaveAttribute('open', '');
+  await expect(disclosure.getByRole('heading', { name: 'Журнал вызовов (3)' })).toBeVisible();
   const journal = page.getByRole('table', { name: 'Журнал вызовов' });
+  await expect(journal).toBeHidden();
+  await disclosure.locator('summary').click();
+  await expect(disclosure).toHaveAttribute('open', '');
+  await expect(journal).toBeVisible();
   const ms = journal.getByTestId('call-ms');
   await expect(ms).toHaveCount(3);
   await expect(ms.nth(0)).toHaveText('—');

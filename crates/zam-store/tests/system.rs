@@ -484,6 +484,7 @@ async fn token_scope_round_trip() {
     let scope = TokenScope {
         solutions: vec![g.clone()],
         knowledge: false,
+        team: false,
     };
     let (info, plain) = s
         .issue_token_scoped(u.id, "scoped", Access::Rw, Some(scope.clone()))
@@ -517,7 +518,7 @@ async fn token_scope_round_trip() {
     let v: serde_json::Value = serde_json::from_str(&stored.unwrap()).unwrap();
     assert_eq!(
         v,
-        serde_json::json!({"solutions": [g.as_str()], "knowledge": false})
+        serde_json::json!({"solutions": [g.as_str()], "knowledge": false, "team": false})
     );
     // колонка принимает только JSON
     let bad = raw(&dd).execute(
@@ -528,7 +529,8 @@ async fn token_scope_round_trip() {
     assert!(
         TokenScope {
             solutions: vec![],
-            knowledge: false
+            knowledge: false,
+            team: false,
         }
         .is_empty()
     );
@@ -581,6 +583,7 @@ async fn token_scope_migration_keeps_old_tokens() {
     let scope = zam_store::TokenScope {
         solutions: vec![],
         knowledge: true,
+        team: false,
     };
     let (info, _) = s
         .issue_token_scoped(user, "k", Access::Rw, Some(scope.clone()))

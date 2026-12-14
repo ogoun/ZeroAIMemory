@@ -379,7 +379,7 @@ impl IndexRuntime {
     /// и продолжится при следующем открытии), затем Qdrant (`wait=true`-записи завершены).
     pub async fn shutdown(&self, system: &SystemStore, users: &UserDbs) {
         self.worker.shutdown().await;
-        if let Ok(list) = system.list_users().await {
+        if let Ok(list) = system.list_bases().await {
             let wait = async {
                 for u in &list {
                     users.wait_rechunk(u.id).await;

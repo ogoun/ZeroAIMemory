@@ -5,7 +5,7 @@
 //! 2. файл `[vault] master_key_file` (по умолчанию `<data_dir>/master.key`, одна строка base64).
 //!
 //! Файл создаётся только при первом запуске Vault — когда в `system.db` нет ни
-//! `user_keys`, ни `vault.key_check`, — атомарно и без перезаписи ([`publish_key_file`]) до
+//! `user_keys`, ни `vault.key_check`, — атомарно и без перезаписи (`publish_key_file`) до
 //! записи `vault.key_check`; на Linux с правами 0600, на Windows с DACL только владельцу,
 //! SYSTEM и администраторам.
 //!

@@ -1067,7 +1067,7 @@ async fn brief_min_rel_drops_weak() {
     assert_eq!(ch["items"].as_array().unwrap().len(), all.len(), "{ch}");
 }
 
-/// M6.6 §9 (замечание 11): усечение выдачи не молчит. JSON — `omitted {budget, weak}` всегда
+/// M6.6 §9 (замечание 11): усечение выдачи не молчит. JSON — `omitted {budget, team, weak}` всегда
 /// (нули — без усечения), Markdown — строка хвоста «> не поместилось по бюджету: N
 /// (budget_tokens B)» только при N > 0, в резерве упаковки: ответ вместе со строкой MCP `~N tok`
 /// укладывается в бюджет; слабые карточки (`brief_min_rel`) в строку не идут. Заголовок
@@ -1084,7 +1084,11 @@ async fn search_reports_omitted_by_budget() {
     let all = search(&a, body(20000, 0.0, "json")).await.json();
     let total = all["items"].as_array().unwrap().len();
     assert!(total >= 10, "{all}");
-    assert_eq!(all["omitted"], json!({"budget": 0, "weak": 0}), "{all}");
+    assert_eq!(
+        all["omitted"],
+        json!({"budget": 0, "team": 0, "weak": 0}),
+        "{all}"
+    );
     let r = search(&a, body(20000, 0.0, "md")).await;
     assert!(!r.text().contains("не поместилось"), "{}", r.text());
     assert_eq!(r.header("x-zam-omitted"), "budget=0; weak=0");

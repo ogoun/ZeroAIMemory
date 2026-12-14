@@ -7,7 +7,7 @@
 //!   (как у `zam proxy mode`).
 //! - Таблица — как у прочих табличных команд (`zam sessions tokens`): поля через табуляцию,
 //!   строка заголовка, строка «итого» ([`table`]); под ней — окно. Ключ группы «решение» без GUID
-//!   — «вне проекта». `--json` — ответ сервера как есть.
+//!   — «вне проекта», зарегистрированное решение показывается именем из `solution_names`. `--json` — ответ сервера как есть.
 //! - Сервер без маршрута (404) и без признака `memory_proxy` — «сервер не поддерживает расход
 //!   моделей (нужна версия с memory_proxy)», код 2; проверка признака — общий помощник
 //!   [`super::old_server_code`], `/health` не ответил — ошибка запроса как есть, не «не
@@ -102,7 +102,7 @@ fn table(v: &Value, by: UsageBy) -> String {
     for it in v["items"].as_array().into_iter().flatten() {
         let key = match it["key"].as_str().unwrap_or("") {
             "" if by == UsageBy::Solution => "вне проекта",
-            k => k,
+            k => v["solution_names"][k].as_str().unwrap_or(k),
         };
         let mut row = vec![
             it["requests"].as_u64().unwrap_or(0),
@@ -183,6 +183,7 @@ mod tests {
     fn table_rows_and_total() {
         let v = json!({
             "from": "2026-12-02", "to": "2026-12-08", "group": "solution",
+            "solution_names": {"01a1e091-140f-71b5-8d16-adde35981f25": "ZeroAIMemory"},
             "items": [
                 {"key": "", "agent": "codex", "requests": 2, "errors": 1,
                  "usage": {"input_fresh": 10, "output": 5}},
@@ -197,7 +198,7 @@ mod tests {
             "решение\tагент\tзапросов\tошибок\tвход\tиз кэша\tв кэш 5 мин\tв кэш 1 ч\tвыход\t\
              рассуждения\n\
              вне проекта\tcodex\t2\t1\t10\t0\t0\t0\t5\t0\n\
-             01a1e091-140f-71b5-8d16-adde35981f25\tclaude-code\t3\t0\t1\t100\t7\t8\t9\t4\n\
+             ZeroAIMemory\tclaude-code\t3\t0\t1\t100\t7\t8\t9\t4\n\
              итого\t\t5\t1\t11\t100\t7\t8\t14\t4\n\
              окно: 2026-12-02 — 2026-12-08 (UTC)\n"
         );

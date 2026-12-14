@@ -22,6 +22,7 @@ import {
 // `tidy`; решения по уборке (`accept`, `decline`) — изменяющие запросы, числа перечитываются
 test('counts_include_tidy', () => {
   assert.equal(proposalsOpen({ rules: 2, tidy: 3 }), 5);
+  assert.equal(proposalsOpen({ rules: 2, tidy: 3, team: 4 }), 9);
   assert.equal(proposalsOpen({ rules: 4 }), 4);
   assert.equal(proposalsOpen({ rules: 0, tidy: 0 }), 0);
   assert.equal(proposalsOpen(null), 0);

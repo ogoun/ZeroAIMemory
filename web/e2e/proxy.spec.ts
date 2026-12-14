@@ -103,6 +103,21 @@ async function owner(ctx: BrowserContext, page: Page) {
   return { ctx, guid, sol, token: u.token.plaintext };
 }
 
+/** Одобренный участник ro общего решения `guid`; возвращает его токен агента. */
+async function callMember(page: Page, request: APIRequestContext, guid: string) {
+  const call = await adminApi(page.request);
+  const u = await call<{ user: { id: string }; token: { plaintext: string } }>('POST', 'admin/users', {
+    name: `e2e-proxy-member-${Date.now().toString(36)}`,
+  });
+  const r = await request.post(`${base()}api/v1/solutions`, {
+    headers: { Authorization: `Bearer ${u.token.plaintext}` },
+    data: { agent_solution_id: guid, name: 'Общее решение посредника E2E' },
+  });
+  expect(r.status(), await r.text()).toBe(202);
+  await call('POST', `solutions/${guid}/access/${u.user.id}/approve`, { access: 'ro' });
+  return u.token.plaintext;
+}
+
 test('proxy_context_user', async ({ page, browser }) => {
   const uctx = await browser.newContext({ storageState: { cookies: [], origins: [] } });
   try {
@@ -158,6 +173,13 @@ test('proxy_context_user', async ({ page, browser }) => {
     expect(bodyLimit).toEqual({ default: 'limit', agents: {}, limit_tokens: {} });
     await expect(save).toBeDisabled();
     expect(await settings()).toMatchObject({ default: 'limit', rev: 2 });
+    // выбор общий для решения: одобренный участник ro читает ту же настройку и ревизию
+    const member = await callMember(page, uctx.request, o.guid);
+    const shared = await uctx.request.get(`${base()}api/v1/proxy/settings?solution=${o.guid}`, {
+      headers: { Authorization: `Bearer ${member}` },
+    });
+    expect(shared.status(), await shared.text()).toBe(200);
+    expect(await shared.json()).toMatchObject({ default: 'limit', rev: 2 });
     // после перезагрузки — выбранный режим и действующие значения на месте
     await up.reload();
     await up.locator(`tr[data-solution="${o.guid}"]`).getByRole('button', { name: 'Контекст агентов' }).click();
@@ -194,15 +216,15 @@ test('sessions_model_usage', async ({ page, playwright }) => {
   const problems = watch(page);
   const rc = await playwright.request.newContext({ baseURL: base() });
   const id = `e2e-proxy-steps-${Date.now().toString(36)}`;
-  const step = {
-    seq: 1,
-    agent: 'claude-code',
+  const step = (seq: number) => ({
+    seq,
+    agent: 'codex',
     class: 'main',
     sub_id: null,
     turn_key: null,
     mode: 'normal',
     model: 'e2e-model',
-    started_at: new Date().toISOString(),
+    started_at: new Date(Date.now() - (201 - seq) * 1000).toISOString(),
     ms: 1200,
     status: 200,
     partial: false,
@@ -212,31 +234,48 @@ test('sessions_model_usage', async ({ page, playwright }) => {
     history_reset: false,
     usage: { input_fresh: 1234, cache_read: 3_400_000, cache_write_5m: 100, cache_write_1h: 0, output: 300, reasoning: 0 },
     quota: {},
-  };
-  // шаги пишет посредник токеном агента: сессии нет — она регистрируется
-  const r = await rc.post(`api/v1/sessions/${id}/steps`, {
-    headers: { Authorization: `Bearer ${env('E2E_ADMIN_TOKEN')}` },
-    data: { agent: 'claude-code', steps: [step] },
   });
-  expect(r.status(), await r.text()).toBe(200);
-  await rc.dispose();
+  try {
+    // шаги пишет посредник токеном агента: сессии нет — она регистрируется; предел пачки — 64
+    for (let first = 1; first <= 201; first += 64) {
+      const steps = Array.from({ length: Math.min(64, 202 - first) }, (_, i) => step(first + i));
+      const r = await rc.post(`api/v1/sessions/${id}/steps`, {
+        headers: { Authorization: `Bearer ${env('E2E_ADMIN_TOKEN')}` },
+        data: { agent: 'codex', steps },
+      });
+      expect(r.status(), await r.text()).toBe(200);
+    }
+  } finally {
+    await rc.dispose();
+  }
 
-  // список: за 7 дней по агентам (шаг вне проекта — тоже)
+  // список: за 7 дней по агентам (шаги вне проекта — тоже)
   await page.goto(`${base()}#/sessions`);
   const week = page.getByRole('region', { name: 'Расход моделей за 7 дней' });
-  await expect(week.getByRole('table', { name: 'Расход моделей по агентам' }).locator('tr[data-agent="claude-code"]')).toContainText(
-    'Claude Code',
-  );
-  // карточка сессии: шаг и итог
+  await expect(week.getByRole('table', { name: 'Расход моделей по агентам' }).locator('tr[data-agent="codex"]')).toContainText('Codex');
+  // карточка: первая страница из 64, но итог сразу по всем 201 шагам
   await page.goto(`${base()}#/sessions/${id}`);
   const card = page.getByRole('region', { name: `Сессия ${id}` });
+  const snapshot = card.getByRole('region', { name: 'Снимок сессии' });
+  await expect(snapshot).toContainText('из шагов посредника');
   const usage = card.getByRole('region', { name: 'Расход модели', exact: true });
-  const row = usage.getByRole('table', { name: 'Расход модели по шагам' }).locator('tr[data-step="1"]');
+  const table = usage.getByRole('table', { name: 'Расход модели по шагам' });
+  const row = table.locator('tr[data-step="1"]');
   await expect(row).toContainText('основной');
   await expect(row).toContainText('e2e-model');
   await expect(row).toContainText('1,2 тыс.');
   await expect(row).toContainText('3,4 млн');
-  await expect(usage.locator('tfoot')).toContainText('Итого: шагов 1');
+  await expect(table.locator('tbody tr')).toHaveCount(64);
+  await expect(usage.locator('tfoot')).toContainText('Итого: шагов 201');
+  await expect(usage).not.toContainText('загружены не все');
+  const footer = await usage.locator('tfoot').textContent();
+  for (const count of [128, 192, 201]) {
+    await usage.getByRole('button', { name: 'Ещё шаги' }).click();
+    await expect(table.locator('tbody tr')).toHaveCount(count);
+  }
+  await expect(table.locator('tr[data-step="201"]')).toBeVisible();
+  await expect(usage.locator('tfoot')).toHaveText(footer ?? '');
+  await expect(usage.getByRole('button', { name: 'Ещё шаги' })).toHaveCount(0);
   expect(problems, problems.join('\n')).toEqual([]);
 });
 
@@ -245,20 +284,25 @@ test('proxy_hidden_without_feature', async ({ page }) => {
   const proxyCalls: string[] = [];
   page.on('request', (r) => {
     const p = new URL(r.url()).pathname;
-    if (/\/api\/v1\/(proxy\/settings|usage\/models|solutions\/[^/]+\/proxy|sessions\/[^/]+\/steps)$/.test(p)) proxyCalls.push(p);
+    if (/\/api\/v1\/(proxy\/settings|usage\/models|solutions\/[^/]+\/proxy|sessions\/[^/]+\/(steps|usage))$/.test(p)) proxyCalls.push(p);
   });
   await withoutFeature(page);
   // признаки сервера пришли — иначе отсутствие кнопки ничего не доказывает. Запросов `/health` на
   // странице два: версия в шапке (`Shell`) и признаки (`features.svelte.ts`) — ждать оба ответа
   // целиком, а не первый из них; сбой загрузки или ответ не 2xx — признаков нет, проверка пустая
   const health: Promise<string | null>[] = [];
-  page.on('response', (r) => {
+  const onHealth = (r: import('@playwright/test').Response) => {
     if (new URL(r.url()).pathname.endsWith('/api/v1/health'))
       health.push(r.finished().then((e) => (e ? e.message : r.ok() ? null : `HTTP ${r.status()}`)));
-  });
-  await page.goto(`${base()}#/admin/solutions`);
-  await expect.poll(() => health.length).toBeGreaterThanOrEqual(2);
-  expect((await Promise.all(health)).filter((e) => e !== null)).toEqual([]);
+  };
+  page.on('response', onHealth);
+  try {
+    await page.goto(`${base()}#/admin/solutions`);
+    await expect.poll(() => health.length).toBeGreaterThanOrEqual(2);
+    expect((await Promise.all(health)).filter((e) => e !== null)).toEqual([]);
+  } finally {
+    page.off('response', onHealth);
+  }
   await expect(page.getByRole('heading', { level: 2, name: 'Решения' })).toBeVisible();
   await expect(page.locator('tr[data-solution]').first()).toBeVisible();
   await expect(page.getByRole('button', { name: 'Контекст агентов' })).toHaveCount(0);

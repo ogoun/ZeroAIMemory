@@ -515,6 +515,51 @@ async fn rebuild_skips_broken_user_db_and_does_not_repeat_others() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn team_base_is_indexed_and_reindexed() {
+    let e = env("team-base").await;
+    let team = e.system.ensure_team().await.unwrap().id;
+    let db = e.users.get(team).await.unwrap();
+    let knowledge = list_spaces(&db)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|s| s.kind == SpaceKind::Knowledge)
+        .unwrap()
+        .id;
+    let node = create_note(
+        &db,
+        NewNote {
+            space_id: knowledge,
+            path: NodePath::parse("team/shared").unwrap(),
+            content: NOTE.into(),
+            l0: None,
+            attrib: Attribution::new(AuthorKind::Human),
+        },
+    )
+    .await
+    .unwrap()
+    .id;
+    let filter = VectorFilter::scope(team, vec![knowledge]);
+    let w = e.spawn();
+    e.until(
+        "заметка команды не проиндексирована",
+        async || {
+            get_node(&db, node).await.unwrap().index_state == "indexed"
+                && e.vector.count(&filter).await.unwrap() > 0
+        },
+    )
+    .await;
+    w.request_rebuild();
+    e.until(
+        "база команды не пересобрана",
+        async || w.jobs_done() >= 2 && get_node(&db, node).await.unwrap().index_state == "indexed",
+    )
+    .await;
+    assert!(e.vector.count(&filter).await.unwrap() > 0);
+    w.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn foreign_model_collection_is_not_written() {
     let e = env("mismatch").await;
     e.vector.ensure("other/model@ffff", DIM).await.unwrap();
@@ -1038,7 +1083,17 @@ async fn reindex_retries_delete_on_rename_error() {
             },
         )
         .await;
-    assert_eq!(e.faults.attempts(), 3, "две неудачи и удача");
+    assert_eq!(
+        e.faults.left(),
+        0,
+        "обе подставленные неудачи израсходованы"
+    );
+    // На Windows настоящий rename тоже может отказать сверх подставленных сбоев.
+    let attempts = e.faults.attempts();
+    assert!(
+        (3..=5).contains(&attempts),
+        "две неудачи и удача: {attempts}"
+    );
     assert!(rep.recreated, "{rep:?}");
     // эмбеддингов заметки в кэше нет: точки — заданием воркера в новой коллекции
     e.indexed(a).await;

@@ -151,8 +151,8 @@ fn layer_key(night: civil::Date, layer: &str) -> [u8; 32] {
 /// Источник с ключом порядка внутри слоя.
 type Keyed = ([u8; 32], ProbeSource);
 
-/// Порядок источников ночи `night`: по кругу слоёв (порядок слоёв в круге — [`layer_key`]),
-/// внутри слоя — по [`order_key`].
+/// Порядок источников ночи `night`: по кругу слоёв (порядок слоёв в круге — `layer_key`),
+/// внутри слоя — по `order_key`.
 pub fn order(night: civil::Date, sources: Vec<ProbeSource>) -> Vec<ProbeSource> {
     let mut layers: BTreeMap<String, Vec<Keyed>> = BTreeMap::new();
     for s in sources {

@@ -690,7 +690,7 @@ fn session_start_note_at_key_points_only() {
     );
 }
 
-/// Протокол `zam guide` (ru, en): в разделе «Запись» — буфер изменений и `zam changes flush`.
+/// Полный протокол `zam guide --full` (ru, en): в разделе «Запись» — буфер изменений и `zam changes flush`.
 #[test]
 fn guide_writing_mentions_change_buffer() {
     let (url, tok) = start("guide");
@@ -699,7 +699,7 @@ fn guide_writing_mentions_change_buffer() {
         ("ru", "## Запись\n", "**Буфер изменений**"),
         ("en", "## Writing\n", "**Change buffer**"),
     ] {
-        let g = ok(&p.zam(&["guide", "--lang", lang], b""));
+        let g = ok(&p.zam(&["guide", "--full", "--lang", lang], b""));
         let sec = g
             .split(title)
             .nth(1)

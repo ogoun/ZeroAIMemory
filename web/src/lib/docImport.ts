@@ -46,6 +46,7 @@ export interface PreviewFile {
   chars: number;
   preview: string;
   warnings: string[];
+  recognize: boolean;
 }
 
 /** Ответ `POST /spaces/{space}/docs/import/preview`. */
@@ -60,7 +61,7 @@ export interface CommitBody {
   token: string;
   folder: string;
   attach_original: boolean;
-  items: { i: number; title: string }[];
+  items: { i: number; title: string; recognize?: boolean }[];
 }
 
 /** Ответ commit: созданные заметки и ошибки по файлам (частичный успех допустим). */
@@ -95,6 +96,7 @@ export function parsePreview(v: unknown): PreviewResult {
         chars: num(f.chars),
         preview: str(f.preview),
         warnings: Array.isArray(f.warnings) ? f.warnings.filter((w): w is string => typeof w === 'string' && w !== '') : [],
+        recognize: f.recognize === true,
       },
     ];
   });
@@ -141,6 +143,8 @@ export interface Item {
   /** Начало Markdown (`preview`). */
   preview: string;
   warnings: string[];
+  /** Скан или изображение: вместо готового Markdown запускается OCR. */
+  recognize: boolean;
   /** Причина отказа (`refused`) или сбоя анализа (`failed`) — текстом для человека. */
   reason: string;
   /** Сбой анализа, который имеет смысл повторить (сеть, занятость сервера). */
@@ -258,6 +262,7 @@ export function newItem(key: number, f: FileLike): Item {
     chars: 0,
     preview: '',
     warnings: [],
+    recognize: false,
     reason: '',
     retry: false,
     error: '',
@@ -286,6 +291,7 @@ export function applyPreview(it: Item, f: PreviewFile, token: string): void {
   it.chars = f.chars;
   it.preview = f.preview;
   it.warnings = f.warnings.map(warningText);
+  it.recognize = f.recognize;
 }
 
 /** Сбой анализа. */
@@ -407,7 +413,12 @@ export function commitGroups(items: Item[], folder: string, attach: boolean): { 
   }
   return [...by].map(([token, g]) => ({
     keys: g.map((x) => x.key),
-    body: { token, folder, attach_original: attach, items: g.map((x) => ({ i: x.i, title: norm(x.title) })) },
+    body: {
+      token,
+      folder,
+      attach_original: attach,
+      items: g.map((x) => ({ i: x.i, title: norm(x.title), ...(x.recognize && { recognize: true }) })),
+    },
   }));
 }
 

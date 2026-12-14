@@ -341,3 +341,20 @@ fn ts1_never_loads_sessions_corpus() {
         assert!(e.contains("sessions-corpus") && !e.contains("нет "), "{e}");
     }
 }
+
+#[test]
+fn ocr_stress_pages_range() {
+    for bad in ["0", "101"] {
+        let o = xtask(&["eval", "ocr", "--stress-pages", bad]);
+        assert!(!o.status.success());
+        assert!(stderr(&o).contains("invalid value"), "{bad}: {o:?}");
+    }
+    let d = tmp("ocr-stress-range").join("missing");
+    let o = xtask(&["eval", "ocr", "--stress-pages", "100", "--samples", &s(&d)]);
+    assert!(!o.status.success());
+    let e = stderr(&o);
+    assert!(
+        e.contains("truth.json") && !e.contains("invalid value"),
+        "{e}"
+    );
+}

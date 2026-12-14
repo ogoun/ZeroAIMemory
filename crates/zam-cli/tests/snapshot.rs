@@ -397,6 +397,87 @@ fn codex_live_format_fixture() {
     assert_eq!(s.data.ended_at.as_deref(), Some("2026-12-07T10:05:05Z"));
 }
 
+/// `CommandExecution` с выводом больше общего предела строки не теряется: гигантский
+/// `aggregated_output` читается потоковым deserializer с ограничением, команда и исход сохраняются.
+#[test]
+fn codex_long_command_execution_is_kept() {
+    let c = Case::new("codex-long-command");
+    let line = codex_rec(
+        "event_msg",
+        serde_json::json!({"type": "item_completed", "item": {
+            "type": "CommandExecution", "id": "long-1",
+            "command": ["bash", "-lc", "cargo test -p demo"],
+            "aggregated_output": "x".repeat(snapshot::LINE_MAX + 100_000),
+            "exit_code": 1, "status": "failed"
+        }}),
+    );
+    assert!(line.len() > snapshot::LINE_MAX);
+    let p = c.journal(&[], &[line]);
+    let s = c.take(AgentKind::Codex, "", &p);
+    assert_eq!(s.status, SnapStatus::Complete, "{s:?}");
+    assert_eq!(s.skipped, 0);
+    assert_eq!(
+        s.data.commands,
+        [SnapCommand {
+            cmd: "cargo test -p demo".into(),
+            failed: Some(true)
+        }]
+    );
+}
+
+/// `FileChange.move_path` добавляет новый путь; неподтверждённый массив `changes` и мусорные
+/// типы полей игнорируются. `declined` — неудача, строковый `exit_code` не скрывает `status`,
+/// числовой код сильнее противоречащего статуса.
+#[test]
+fn codex_item_field_types_move_path_and_declined() {
+    let c = Case::new("codex-item-fields");
+    let item = |item: serde_json::Value| {
+        codex_rec(
+            "event_msg",
+            serde_json::json!({"type": "item_completed", "item": item}),
+        )
+    };
+    let command = |id: &str, cmd: &str, code: serde_json::Value, status: &str| {
+        item(serde_json::json!({"type": "CommandExecution", "id": id,
+            "command": ["bash", "-lc", cmd], "exit_code": code, "status": status}))
+    };
+    let lines = [
+        command("c1", "one", serde_json::json!("7"), "completed"),
+        command("c2", "two", serde_json::Value::Null, "declined"),
+        command("c3", "three", serde_json::json!(0), "failed"),
+        item(serde_json::json!({"type": "FileChange", "changes": {
+            "src/old.rs": {"type": "update", "move_path": "src/new.rs"}
+        }})),
+        item(serde_json::json!({"type": "FileChange", "changes": [
+            {"path": "src/not-confirmed.rs"}
+        ]})),
+        item(serde_json::json!({"type": "FileChange", "changes": "junk"})),
+    ];
+    let p = c.journal(&[], &lines);
+    let s = c.take(AgentKind::Codex, "", &p);
+    assert_eq!(s.skipped, 0);
+    assert_eq!(
+        s.data.commands,
+        [
+            SnapCommand {
+                cmd: "one".into(),
+                failed: Some(false)
+            },
+            SnapCommand {
+                cmd: "two".into(),
+                failed: Some(true)
+            },
+            SnapCommand {
+                cmd: "three".into(),
+                failed: Some(false)
+            },
+        ]
+    );
+    let mut files = s.data.files.clone();
+    files.sort();
+    assert_eq!(files, ["src/new.rs", "src/old.rs"]);
+}
+
 /// Журнал с обоими видами (переходная версия Codex): запрос `user_message` и сразу тот же
 /// `UserMessage` — один запрос; вызов оболочки и `CommandExecution` с тем же `id` — одна команда,
 /// исход — из `CommandExecution`, если ответа инструмента нет; тот же текст позже — новый запрос.
@@ -2239,6 +2320,54 @@ fn codex_subagent_journal_result() {
     assert_eq!(sub.task.as_deref(), Some("Проверь модуль a"));
     assert_eq!(sub.actions, Some(3));
     assert_eq!(sub.files_read, ["src/a.rs"]);
+    assert_eq!(sub.entries, [format!("i:{REF}")]);
+    assert_eq!(sub.result.as_deref(), Some(last.as_str()));
+}
+
+/// Codex 0.174: `CommandExecution` — те же действия субагента, что прежние вызовы оболочки:
+/// чтение файла, результат записи `zam`, последний ответ модели.
+#[test]
+fn codex_subagent_item_command_result() {
+    let c = Case::new("sub-codex-items");
+    let item = |item: serde_json::Value| {
+        codex_rec(
+            "event_msg",
+            serde_json::json!({"type": "item_completed", "item": item}),
+        )
+    };
+    let last = format!("Прочитал b и записал i:{REF}.");
+    let lines = [
+        codex_rec(
+            "session_meta",
+            serde_json::json!({"id": "00000000-0000-4000-8000-0000000000c3",
+                               "cwd": c.root, "originator": "codex_cli_rs"}),
+        ),
+        codex_rec(
+            "event_msg",
+            serde_json::json!({"type": "user_message", "message": "Проверь модуль b"}),
+        ),
+        item(
+            serde_json::json!({"type": "CommandExecution", "id": "item-read",
+            "command": ["bash", "-lc", "cat src/b.rs"],
+            "aggregated_output": "fn b() {}", "exit_code": 0, "status": "completed"}),
+        ),
+        item(
+            serde_json::json!({"type": "CommandExecution", "id": "item-zam",
+            "command": ["bash", "-lc", "zam log insight --kind gotcha --title b"],
+            "aggregated_output": format!("Записано i:{REF} insight/gotcha «b»"),
+            "exit_code": 0, "status": "completed"}),
+        ),
+        codex_rec(
+            "event_msg",
+            serde_json::json!({"type": "agent_message", "message": last}),
+        ),
+    ];
+    let p = c.journal(&[], &lines);
+    let s = snapshot::take(&p, &sub_opts(&c, AgentKind::Codex, None)).expect("снимок");
+    let sub = s.data.subagent.as_ref().expect("subagent");
+    assert_eq!(sub.task.as_deref(), Some("Проверь модуль b"));
+    assert_eq!(sub.actions, Some(2));
+    assert_eq!(sub.files_read, ["src/b.rs"]);
     assert_eq!(sub.entries, [format!("i:{REF}")]);
     assert_eq!(sub.result.as_deref(), Some(last.as_str()));
 }

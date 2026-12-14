@@ -15,8 +15,9 @@
 //! разбирает (только вид вложения), но копирует исходники и пишет заметки всех файлов до ответа —
 //! `файлов × 60 с + 60 с` ([`commit_wait`]).
 //!
-//! `zam docs retry [<id>…] [--space <пространство>] [--json]` — «Разобрать снова» (M8.10 §5.3,
-//! признак `docs_retry`): `POST /spaces/{space}/attachments/retry {ids?}`. Пространство по
+//! `zam docs retry [<id>…] [--space <пространство>] [--ocr] [--json]` — «Разобрать снова» (M8.10 §5.3,
+//! признак `docs_retry`): `POST /spaces/{space}/attachments/retry {ids?, ocr?}`. `--ocr` повторяет
+//! только неудавшиеся страницы OCR (признак `ocr`). Пространство по
 //! умолчанию — как у `zam export` (решение из `solution.toml`, иначе `knowledge`). Печать —
 //! `снова в очереди: N (<причина>: n, …)` или `разбирать снова нечего` и строка на каждый
 //! пропущенный id; `--json` — ответ сервера. Старый сервер без признака — код 1 с подсказкой.
@@ -81,7 +82,7 @@ pub const RETRY_OLD_SERVER: &str =
     "сервер не умеет разбирать документы снова: нужен 0.0.35-m8.10 или новее — обновите zam-server";
 
 /// Причины повтора в печати `zam docs retry` (ключи `by_reason` ответа, порядок сервера).
-const RETRY_LABELS: [(&str, &str); 7] = [
+const RETRY_LABELS: [(&str, &str); 8] = [
     ("parse_timeout", "не уложились в срок"),
     ("parse_crash", "сбой разбора"),
     ("parse_oom", "не хватило памяти"),
@@ -89,6 +90,7 @@ const RETRY_LABELS: [(&str, &str); 7] = [
     ("partial", "разобраны не полностью"),
     ("parse_error", "ошибка разбора"),
     ("unsupported", "вид не поддерживался"),
+    ("ocr_failed", "ошибки OCR"),
 ];
 
 /// Аргументы `zam docs retry`.
@@ -96,6 +98,7 @@ pub struct RetryArgs<'a> {
     /// Документы (`<id>` или `d:<id>`); пусто — все сбои и частичные пространства.
     pub ids: &'a [String],
     pub space: Option<&'a str>,
+    pub ocr: bool,
 }
 
 /// Текст итога `zam docs retry` по ответу сервера (см. модуль).
@@ -141,11 +144,21 @@ pub fn retry(ctx: &Ctx, a: &RetryArgs) -> Result<(), CliError> {
     if !a.ids.is_empty() {
         body["ids"] = json!(a.ids);
     }
+    if a.ocr {
+        body["ocr"] = json!(true);
+    }
     let r = ctx
         .client
         .post_json(&format!("/spaces/{space}/attachments/retry"), &body)
         .and_then(read_json)
-        .map_err(|e| old_server(ctx, e, &[404, 405], "docs_retry", RETRY_OLD_SERVER))?;
+        .map_err(|e| {
+            let e = old_server(ctx, e, &[404, 405], "docs_retry", RETRY_OLD_SERVER);
+            if a.ocr {
+                old_server(ctx, e, &[400], "ocr", "сервер не умеет повторять страницы OCR: нужен выпуск с признаком ocr — обновите zam-server")
+            } else {
+                e
+            }
+        })?;
     if ctx.json {
         emit_json(&r)
     } else {
@@ -246,7 +259,11 @@ pub fn import(ctx: &Ctx, a: &ImportArgs) -> Result<(), CliError> {
         .filter_map(|f| {
             let i = f["i"].as_u64()?;
             let title = a.titles.get(usize::try_from(i).ok()?);
-            Some(json!({ "i": i, "title": title }))
+            let mut item = json!({ "i": i, "title": title });
+            if f["recognize"] == true {
+                item["recognize"] = json!(true);
+            }
+            Some(item)
         })
         .collect();
     let mut errors: Vec<Value> = files

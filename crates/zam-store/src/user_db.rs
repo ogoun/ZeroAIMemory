@@ -163,6 +163,18 @@ pub static USER_MIGRATIONS: &[Migration] = &[
         sql: include_str!("../migrations/user/0028_proxy_steps.sql"),
         rebuild: false,
     },
+    // M9.4: командная память и OCR — пересборка proposals, кэш страниц и задания распознавания
+    Migration {
+        version: 29,
+        sql: include_str!("../migrations/user/0029_team_ocr.sql"),
+        rebuild: true,
+    },
+    // 0.0.40: необязательный устойчивый ключ шага посредника и частичный уникальный индекс
+    Migration {
+        version: 30,
+        sql: include_str!("../migrations/user/0030_proxy_step_id.sql"),
+        rebuild: false,
+    },
 ];
 
 /// Вид пространства.

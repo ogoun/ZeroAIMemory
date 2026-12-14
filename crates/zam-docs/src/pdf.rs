@@ -4,7 +4,7 @@
 //! поэтому эти функции вызываются только в отдельном процессе с лимитом памяти и сроком.
 //!
 //! - Текст — постранично: символы страницы (`FPDFText`) с прямоугольниками → строки в порядке
-//!   чтения по XY-cut ([`crate::pdf_layout`]); единица — страница, `Locator::Page(n)`.
+//!   чтения по XY-cut (`crate::pdf_layout`); единица — страница, `Locator::Page(n)`.
 //! - Колонтитулы — строки в верхних/нижних 8 % высоты, повторяющиеся на ≥ 60 % страниц.
 //! - Страница без текста с изображением — `ocr_needed` (OCR — вне M5).
 //! - JavaScript документа не исполняется (форма инициализируется без обработчиков, действия
@@ -73,7 +73,7 @@ pub fn extract_pdf(
     // накопленный, но ещё не выданный текст страниц (учёт `max_chars`, как в OOXML)
     let mut pending = 0u64;
     let mut collected: Vec<(u32, PageText)> = Vec::new();
-    let mut ocr_needed = false;
+    let mut scan_pages = Vec::new();
     // нечитаемые страницы — одним предупреждением в конце, а не тысячами
     let mut skipped = 0u32;
     for i in 0..take {
@@ -101,8 +101,12 @@ pub fn extract_pdf(
             .iter()
             .any(|g| !g.c.is_whitespace() && !g.c.is_control());
         if !visible {
-            if !ocr_needed && has_image(&page, &mut clock) {
-                ocr_needed = true;
+            if has_image(&page, &mut clock) {
+                scan_pages.push(i + 1);
+            }
+            if clock.expired() {
+                ctx.stop("timeout_ms");
+                break;
             }
             continue;
         }
@@ -155,12 +159,13 @@ pub fn extract_pdf(
         kind: DocKind::Pdf,
         units,
         warnings,
-        ocr_needed,
+        ocr_needed: !scan_pages.is_empty(),
+        scan_pages,
     })
 }
 
 /// PDF → Markdown заметки (импорт документов, M8.6 §2): строки страниц в порядке чтения с
-/// кеглем — абзацы и, если надёжно, заголовки ([`crate::markdown::pdf`]). Защищённый паролем —
+/// кеглем — абзацы и, если надёжно, заголовки (`crate::markdown::pdf`). Защищённый паролем —
 /// [`Refusal::Encrypted`]; ни одной страницы с текстом — [`Refusal::Scan`] (есть страницы с
 /// изображением) или [`Refusal::Empty`]; страницы-сканы среди текстовых — предупреждение.
 /// Заголовок — Title метаданных, иначе первая крупная строка первой страницы. Текста страниц
@@ -354,6 +359,59 @@ fn object_has_image(o: &PdfPageObject<'_>, depth: u8, seen: &mut usize, clock: &
         }
         _ => false,
     }
+}
+
+#[cfg(feature = "images")]
+pub struct OcrPdfPage {
+    pub image: image::DynamicImage,
+    pub width_points: f32,
+    pub height_points: f32,
+}
+
+/// Страница PDF для OCR в оттенках серого; текстовый слой и аннотации в изображение не идут.
+#[cfg(feature = "images")]
+pub fn render_ocr_page(
+    lib: &Pdfium,
+    bytes: &[u8],
+    page: u32,
+    dpi: u32,
+    max_px: u32,
+) -> Result<OcrPdfPage, DocError> {
+    let doc = lib.load_pdf_from_byte_slice(bytes, None).map_err(pdf_err)?;
+    let index = page
+        .checked_sub(1)
+        .and_then(|p| i32::try_from(p).ok())
+        .ok_or_else(|| DocError::Malformed("pdf: страницы нет".into()))?;
+    let p = doc.pages().get(index).map_err(pdf_err)?;
+    let width_points = p.width().value;
+    let height_points = p.height().value;
+    if width_points <= 0.0 || height_points <= 0.0 || dpi == 0 || max_px == 0 {
+        return Err(DocError::Malformed("pdf: неверные размеры страницы".into()));
+    }
+    let scale = (dpi as f32 / 72.0).min(max_px as f32 / width_points.max(height_points));
+    let width = (width_points * scale).round().clamp(1.0, max_px as f32) as i32;
+    let height = (height_points * scale).round().clamp(1.0, max_px as f32) as i32;
+    let config = PdfRenderConfig::new()
+        .set_target_width(width)
+        .set_target_height(height)
+        // У связки Gray + DCTDecode pdfium вернул белый кадр; RGBA → серый сохраняет изображение.
+        .set_format(pdfium_render::prelude::PdfBitmapFormat::BGRA)
+        .render_annotations(false)
+        .render_form_data(false);
+    let bitmap = p.render_with_config(&config).map_err(pdf_err)?;
+    let (width, height) = (bitmap.width().max(0) as u32, bitmap.height().max(0) as u32);
+    let bytes = bitmap.as_rgba_bytes();
+    let rgba = image::ImageBuffer::from_raw(width, height, bytes)
+        .ok_or_else(|| DocError::Malformed("pdf: неверный размер RGBA-рендера".into()))?;
+    let gray = image::DynamicImage::ImageRgba8(rgba).into_luma8();
+    if width == 0 || height == 0 {
+        return Err(DocError::Malformed("pdf: пустой серый рендер".into()));
+    }
+    Ok(OcrPdfPage {
+        image: image::DynamicImage::ImageLuma8(gray),
+        width_points,
+        height_points,
+    })
 }
 
 /// Миниатюра страницы `page` (с 1) в PNG: большая сторона — `max_px` (1..=[`THUMB_MAX_PX`]).
