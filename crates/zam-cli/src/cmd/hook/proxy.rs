@@ -190,10 +190,8 @@ fn own_base_url(env: &Env, agent: Agent, e: &AgentEntry) {
 
 fn own_project_setting(dir: &Path) -> Option<(PathBuf, &'static str, String)> {
     #[cfg(unix)]
-    if let Some(root) = dir
-        .ancestors()
-        .find(|p| crate::cmd::refs::in_git(p))
-        .map(Path::to_path_buf)
+    if let Some(root) = crate::cmd::code::scan::git_marker(dir)
+        .and_then(|marker| marker.parent().map(Path::to_path_buf))
         .filter(|root| root != dir)
         && let Some(v) = settings_base_url(&root.join(".claude/settings.local.json"))
     {
@@ -412,7 +410,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn claude_git_root_local_settings_win() {
+    fn claude_git_root_local_settings_unix() {
         let target = std::env::var_os("CARGO_TARGET_DIR").map_or_else(
             || Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target"),
             PathBuf::from,
@@ -438,7 +436,7 @@ mod tests {
         )
         .unwrap();
         let got = own_project_setting(&nested).unwrap();
-        assert_eq!(got.0, root);
+        assert_eq!(got.0, crate::cmd::code::scan::real_dir(&root));
         assert_eq!(got.1, "settings.local.json");
         assert_eq!(got.2, "https://root.example");
     }
