@@ -293,9 +293,9 @@ test('attachments_list_detach', async ({ page }) => {
   const list = page.getByRole('list', { name: 'Вложения заметки' });
   const row = (name: string) => list.getByRole('listitem').filter({ has: page.getByRole('link', { name, exact: true }) });
   await expect(list.getByRole('listitem')).toHaveCount(5);
-  // состояние извлечения: неудача — по коду причины (не путь), «нужно распознавание», размер
+  // состояние извлечения: неудача — по коду причины (не путь), OCR без моделей — недоступен, размер
   await expect(row(FILES.broken)).toContainText('текст не извлечён: файл повреждён или не соответствует формату');
-  await expect(row(FILES.scan)).toContainText('нужно распознавание');
+  await expect(row(FILES.scan)).toContainText('распознавание недоступно: набор моделей OCR не найден или повреждён');
   await expect(row(FILES.svg)).toContainText('без извлечения текста');
   await expect(row(FILES.text)).toContainText('текст извлечён');
   await expect(row(FILES.text)).toContainText(/\d+ Б/);

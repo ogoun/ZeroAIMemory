@@ -2,8 +2,8 @@
 //!
 //! Kimi 2.9.0 (PR #5509, #5762): `PostToolUse` при успехе ждёт хук и принимает
 //! `hookSpecificOutput.updatedToolOutput`, `SessionStart` — `additionalContext`. С какой версии
-//! хуки этим пользуются — [`KIMI_INJECT_MIN`]: до живой проверки с владельцем (§14.4) порога нет,
-//! доставка выключена у любой версии, поведение — как у Kimi 2.8.1.
+//! хуки этим пользуются — [`KIMI_INJECT_MIN`]: с 0.0.40 порог — 2.9.0 после живой проверки
+//! (§14.4); у более ранних версий доставка идёт со следующим запросом.
 //!
 //! - **Бинарник** ([`locate`]) **[решение исполнителя M8.10]**: exe предка хука с именем `kimi`
 //!   (не дальше [`ANCESTORS_MAX`] поколений: Kimi запускает хук через оболочку; дальше — уже
@@ -49,9 +49,8 @@ use super::procs::{self, Proc};
 use super::{Agent, Env, Kind};
 
 /// Наименьшая версия Kimi Code с доставкой подсказок с результатом инструмента и дайджеста полем
-/// `additionalContext`. `Some([2, 9, 0])` — только после живой проверки с владельцем (§14.4);
-/// до неё `None`: доставка выключена у любой версии.
-pub const KIMI_INJECT_MIN: Option<[u64; 3]> = None;
+/// `additionalContext`. С 0.0.40 — 2.9.0: возможность подтверждена живой проверкой (§14.4).
+pub const KIMI_INJECT_MIN: Option<[u64; 3]> = Some([2, 9, 0]);
 /// Подмена порога в отладочной сборке (тесты): `X.Y.Z` — порог, иное — порога нет.
 #[cfg(debug_assertions)]
 pub const TEST_INJECT_MIN_ENV: &str = "ZAM_TEST_KIMI_INJECT_MIN";
@@ -814,8 +813,8 @@ mod tests {
         assert!(!inject_enabled(Some(&k290), min, true));
         assert!(!inject_enabled(Some(&k300), None, false));
         assert!(!inject_enabled(None, None, true));
-        // до живой проверки (§14.4) порога нет
-        assert_eq!(KIMI_INJECT_MIN, None);
+        // с 0.0.40 доставка включена начиная с живо проверенной 2.9.0
+        assert_eq!(KIMI_INJECT_MIN, Some([2, 9, 0]));
         let off = crate::cmd::update::auto::switched_off;
         assert!(off("0") && off(" OFF ") && off("False") && off("no"));
         assert!(!off("1") && !off("") && !off("on"));

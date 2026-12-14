@@ -24,7 +24,7 @@ pub struct Scripted {
     pub headers: Vec<(String, String)>,
     /// Куски тела: байты и пауза перед ними (пустые куски не шлются).
     pub chunks: Vec<(Vec<u8>, Duration)>,
-    /// `Content-Length` (сумма кусков); `false` — `Transfer-Encoding: chunked`.
+    /// `Content-Length` (сумма кусков, если не задан в `headers`); `false` — `Transfer-Encoding: chunked`.
     pub content_length: bool,
 }
 
@@ -154,9 +154,13 @@ fn respond(c: &TcpStream, sc: &Scripted) -> Result<(), Closed> {
     for (k, v) in &sc.headers {
         head.push_str(&format!("{k}: {v}\r\n"));
     }
-    if sc.content_length {
+    let declared_length = sc
+        .headers
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("content-length"));
+    if sc.content_length && !declared_length {
         head.push_str(&format!("Content-Length: {}\r\n", sc.body().len()));
-    } else {
+    } else if !sc.content_length {
         head.push_str("Transfer-Encoding: chunked\r\n");
     }
     head.push_str("Connection: close\r\n\r\n");

@@ -28,6 +28,7 @@
     setAgentWrite,
     setPreprocessDefault,
     setProxyDefault,
+    setTeamShareLimit,
     serverFeatures,
     type TemplateAgent,
     type Lang,
@@ -48,6 +49,37 @@
   /** Сервер с посредником памяти (`memory_proxy`, M9.1 §6.1). */
   let proxyOk = $state(false);
   let proxySaved = $state('');
+  let teamLimit = $state('');
+  let teamLimitDirty = $state(false);
+  let teamSaved = $state('');
+
+  $effect(() => {
+    const value = settings?.team?.fields.share_max_bytes.value;
+    if (value !== undefined && !teamLimitDirty) teamLimit = String(value);
+  });
+
+  async function saveTeamLimit(reset = false) {
+    const team = settings?.team;
+    if (!team) return;
+    const value = Number(teamLimit);
+    if (!reset && (!Number.isSafeInteger(value) || value < 0 || value > team.fields.share_max_bytes.max)) {
+      error = `Размер — целое число байт от 0 до ${team.fields.share_max_bytes.max}.`;
+      return;
+    }
+    busy = true;
+    error = '';
+    teamSaved = '';
+    try {
+      settings = await setTeamShareLimit(team.rev, reset ? null : value);
+      teamLimitDirty = false;
+      teamLimit = String(settings.team?.fields.share_max_bytes.value ?? 0);
+      teamSaved = reset ? 'Предел возвращён к значению файла конфигурации.' : 'Предел сохранён и действует со следующего переноса.';
+    } catch (e) {
+      fail(e);
+    } finally {
+      busy = false;
+    }
+  }
 
   function fail(e: unknown) {
     if (e instanceof ApiError && e.status === 401) return onexpired();
@@ -63,50 +95,39 @@
     }
   }
 
-  async function toggle(e: Event) {
-    const on = (e.currentTarget as HTMLInputElement).checked;
-    busy = true;
-    error = '';
-    saved = '';
-    try {
-      settings = await setAgentWrite(on);
-      saved = on ? 'Запись в Rules по токенам rw разрешена.' : 'Запись в Rules — только из WebUI.';
-    } catch (err) {
-      fail(err);
-      await load();
-    } finally {
-      busy = false;
-    }
+  const TOGGLES = {
+    rules: {
+      save: setAgentWrite,
+      on: 'Запись в Rules по токенам rw разрешена.',
+      off: 'Запись в Rules — только из WebUI.',
+    },
+    preprocess: {
+      save: setPreprocessDefault,
+      on: 'Справка локальной модели по умолчанию включена.',
+      off: 'Справка локальной модели по умолчанию выключена.',
+    },
+    proxy: {
+      save: setProxyDefault,
+      on: 'Посредник памяти включается при подключении проекта.',
+      off: 'Посредник памяти не включается при подключении проекта.',
+    },
+  };
+  type ToggleKind = keyof typeof TOGGLES;
+
+  function toggleNotice(kind: ToggleKind, text: string) {
+    if (kind === 'rules') saved = text;
+    else if (kind === 'preprocess') preSaved = text;
+    else proxySaved = text;
   }
 
-  async function togglePreDefault(e: Event) {
+  async function toggle(e: Event, kind: ToggleKind) {
     const on = (e.currentTarget as HTMLInputElement).checked;
     busy = true;
     error = '';
-    preSaved = '';
+    toggleNotice(kind, '');
     try {
-      settings = await setPreprocessDefault(on);
-      preSaved = on
-        ? 'Справка локальной модели по умолчанию включена.'
-        : 'Справка локальной модели по умолчанию выключена.';
-    } catch (err) {
-      fail(err);
-      await load();
-    } finally {
-      busy = false;
-    }
-  }
-
-  async function toggleProxyDefault(e: Event) {
-    const on = (e.currentTarget as HTMLInputElement).checked;
-    busy = true;
-    error = '';
-    proxySaved = '';
-    try {
-      settings = await setProxyDefault(on);
-      proxySaved = on
-        ? 'Посредник памяти включается при подключении проекта.'
-        : 'Посредник памяти не включается при подключении проекта.';
+      settings = await TOGGLES[kind].save(on);
+      toggleNotice(kind, on ? TOGGLES[kind].on : TOGGLES[kind].off);
     } catch (err) {
       fail(err);
       await load();
@@ -256,7 +277,7 @@
   {#if error}<p class="error" role="alert">{error}</p>{/if}
   {#if settings}
     <label class="opt">
-      <input type="checkbox" checked={settings.rules.agent_write} disabled={busy} onchange={toggle} />
+      <input type="checkbox" checked={settings.rules.agent_write} disabled={busy} onchange={(e) => toggle(e, 'rules')} />
       <span>
         <strong>Агенты могут писать в Rules</strong> <code>rules.agent_write</code>
         <span class="muted small">
@@ -275,7 +296,7 @@
           checked={settings.preprocess.default_enabled}
           disabled={busy}
           aria-describedby="pre-default-note"
-          onchange={togglePreDefault}
+          onchange={(e) => toggle(e, 'preprocess')}
         />
         <span>
           <strong>Справка локальной модели у пользователей по умолчанию</strong>
@@ -295,7 +316,7 @@
           checked={settings.proxy.default_enabled}
           disabled={busy}
           aria-describedby="proxy-default-note"
-          onchange={toggleProxyDefault}
+          onchange={(e) => toggle(e, 'proxy')}
         />
         <span>
           <strong>Посредник памяти: включать при подключении проекта</strong>
@@ -308,6 +329,33 @@
         </span>
       </label>
       {#if proxySaved}<p class="muted" role="status">{proxySaved}</p>{/if}
+    {/if}
+    {#if settings.team}
+      <section class="team-limit" aria-labelledby="team-limit-h">
+        <h3 id="team-limit-h">Общая память команды</h3>
+        <label for="team-share-limit">Файлы одного переноса в общее, не больше (байт)</label>
+        <input
+          id="team-share-limit"
+          type="number"
+          min="0"
+          max={settings.team.fields.share_max_bytes.max}
+          step="1"
+          bind:value={teamLimit}
+          disabled={busy}
+          oninput={() => (teamLimitDirty = true)}
+        />
+        <p class="muted small">
+          {settings.team.fields.share_max_bytes.source === 'webui'
+            ? 'Задано здесь; сильнее файла конфигурации.'
+            : `Из файла конфигурации: ${settings.team.fields.share_max_bytes.file} байт.`}
+          Действует со следующего предложения или подтверждения. 0 — переносятся только заметки без файлов.
+        </p>
+        <div class="row">
+          <button class="primary" disabled={busy} onclick={() => saveTeamLimit()}>Сохранить предел</button>
+          <button disabled={busy || settings.team.fields.share_max_bytes.source !== 'webui'} onclick={() => saveTeamLimit(true)}>Вернуть к файлу</button>
+        </div>
+        {#if teamSaved}<p class="muted" role="status">{teamSaved}</p>{/if}
+      </section>
     {/if}
   {:else if !error}
     <p class="muted">Загрузка…</p>
@@ -372,6 +420,12 @@
   }
   .pre-default {
     margin-top: 16px;
+  }
+  .team-limit {
+    margin-top: 20px;
+    display: grid;
+    gap: 8px;
+    max-width: 680px;
   }
   .small {
     font-size: 12px;

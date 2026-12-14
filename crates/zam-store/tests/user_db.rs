@@ -1,7 +1,10 @@
 use std::path::PathBuf;
 
 use zam_core::Id;
-use zam_store::{DataDir, SpaceKind, UserDbs, list_spaces};
+use zam_store::{
+    DataDir, SESSIONS_COLUMN_0028, SESSIONS_INDEX_0028, SESSIONS_INDEX_0028_SQL, SpaceKind,
+    UserDbs, list_spaces,
+};
 
 fn datadir(name: &str) -> DataDir {
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("userdb-{name}"));
@@ -229,16 +232,7 @@ const TABLES_0028: [&str; 4] = [
     "usage_batches",
 ];
 
-/// Столбец 0028 у `sessions` — как его вписывает `ALTER TABLE ADD COLUMN`: после последнего
-/// определения столбца, перед закрывающей скобкой (у `sessions` ограничений таблицы нет).
-const SESSIONS_COLUMN_0028: &str = "last_step_at TEXT";
-
-/// Индекс 0028 на прежней таблице `sessions` и его SQL (без лишних пробелов).
-const SESSIONS_INDEX_0028: &str = "sessions_open_root";
-const SESSIONS_INDEX_0028_SQL: &str = concat!(
-    "CREATE INDEX sessions_open_root ON sessions(solution_guid) ",
-    "WHERE ended_at IS NULL AND parent_id IS NULL"
-);
+// Столбец и индекс 0028 импортированы из общего эталона `zam_store`.
 
 /// Объекты `sqlite_master` (тип, имя, таблица, SQL без лишних пробелов) по порядку.
 fn master(c: &rusqlite::Connection) -> Vec<(String, String, String, String)> {
@@ -284,25 +278,20 @@ fn v26_db(name: &str) -> (DataDir, Id, PathBuf) {
 /// (`sqlite_master`, кроме новых таблиц 0027 и 0028) не изменились, кроме изменений 0028 у
 /// `sessions` (столбец `last_step_at` в конце, индекс `sessions_open_root`); строки прежних таблиц
 /// на месте.
-#[tokio::test]
-async fn migrate_v26_to_v27_new_tables_only() {
-    let (dd, user, path) = v26_db("mig-v27");
+#[test]
+fn migrate_v26_to_v28_new_tables_only() {
+    let (_dd, user, path) = v26_db("mig-v27");
     let before = master(&rusqlite::Connection::open(&path).unwrap());
     assert!(before.iter().all(|o| !TABLES_0027.contains(&o.2.as_str())));
-    let db = UserDbs::new(dd.users_dir()).get(user).await.unwrap();
+    let mut c = rusqlite::Connection::open(&path).unwrap();
+    let ver = zam_store::migrate::apply(&mut c, &path, &zam_store::USER_MIGRATIONS[..28]).unwrap();
     assert!(path.with_file_name(format!("{user}.db.bak-v26")).exists());
-    let (ver, after, usage): (u32, _, i64) = db
-        .read(|c| {
-            Ok((
-                c.query_row("PRAGMA user_version", [], |r| r.get(0))?,
-                master(c),
-                c.query_row("SELECT count(*) FROM usage", [], |r| r.get(0))?,
-            ))
-        })
-        .await
+    let after = master(&c);
+    let usage: i64 = c
+        .query_row("SELECT count(*) FROM usage", [], |r| r.get(0))
         .unwrap();
     assert_eq!(ver, 28);
-    assert_eq!(ver, zam_store::USER_MIGRATIONS.len() as u32);
+    assert_eq!(zam_store::USER_MIGRATIONS[27].version, 28);
     assert!(
         !zam_store::USER_MIGRATIONS[26].rebuild,
         "0027 — без пересборки"
@@ -364,21 +353,17 @@ async fn migrate_v26_to_v27_new_tables_only() {
         );
     }
     // внешних ключей на `entries` и `sessions` нет (§6 «Общее», §6.6 п. 1)
-    let fks: Vec<String> = db
-        .read(|c| {
-            let mut out = Vec::new();
-            for t in TABLES_0027 {
-                let mut st = c.prepare(&format!(
-                    "SELECT \"table\" FROM pragma_foreign_key_list('{t}')"
-                ))?;
-                for r in st.query_map([], |r| r.get::<_, String>(0))? {
-                    out.push(format!("{t}→{}", r?));
-                }
-            }
-            Ok(out)
-        })
-        .await
-        .unwrap();
+    let mut fks = Vec::new();
+    for t in TABLES_0027 {
+        let mut st = c
+            .prepare(&format!(
+                "SELECT \"table\" FROM pragma_foreign_key_list('{t}')"
+            ))
+            .unwrap();
+        for r in st.query_map([], |r| r.get::<_, String>(0)).unwrap() {
+            fks.push(format!("{t}→{}", r.unwrap()));
+        }
+    }
     assert!(
         fks.iter()
             .all(|f| !f.ends_with("→entries") && !f.ends_with("→sessions")),

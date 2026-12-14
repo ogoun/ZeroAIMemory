@@ -184,7 +184,7 @@ export const revokeOwnToken = (id: string) => call<void>('DELETE', `auth/tokens/
 
 // ---- пространства и узлы (администратор — от имени пользователя `user`) ----
 
-export type SpaceKind = 'rules' | 'human' | 'knowledge' | 'solution';
+export type SpaceKind = 'rules' | 'human' | 'knowledge' | 'solution' | 'team';
 
 export interface Space {
   id: string;
@@ -193,7 +193,8 @@ export interface Space {
   name: string;
   /** Роль пользователя (`GET /spaces`): `personal` — фиксированное, `owner` — своё решение,
    * `member` — чужое решение из базы владельца (§11.6). */
-  role?: 'personal' | 'owner' | 'member';
+  role?: 'personal' | 'owner' | 'member' | 'team';
+  team_role?: 'none' | 'read' | 'write' | 'moderate';
   /** Своё решение с одобренными участниками. */
   shared?: boolean;
   /** Режим участника чужого решения. */
@@ -410,6 +411,9 @@ export interface Attachment {
   extract_error: string | null;
   /** Текста нет (скан): нужно распознавание. */
   ocr_needed: boolean;
+  ocr_state?: 'pending' | 'running' | 'done' | 'partial' | 'failed' | 'unavailable' | null;
+  ocr_error?: string | null;
+  ocr_pages?: { total: number; done: number; empty: number; failed: number };
   /**
    * Разобран не полностью: не уложился в срок (M8.10 §5.3, признак `docs_retry`; у старого
    * сервера поля нет).
@@ -438,13 +442,34 @@ export interface RetryReport {
  * «Разобрать снова» (признак `docs_retry`): документы `ids` пространства `space` (без `ids` —
  * все сбои и частичные пространства) снова в очереди на разбор. Право записи в пространство.
  */
-export const retryAttachments = (user: string, space: string, ids?: string[]) =>
+export const retryAttachments = (user: string, space: string, ids?: string[], ocr = false) =>
   call<RetryReport>(
     'POST',
     `spaces/${q(space)}/attachments/retry`,
-    ids ? { ids } : {},
+    { ...(ids ? { ids } : {}), ...(ocr ? { ocr: true } : {}) },
     user,
   );
+
+export interface OcrPage {
+  page: number;
+  source: 'text' | 'ocr' | 'none';
+  state: 'done' | 'empty' | 'pending' | 'failed';
+  confidence: number | null;
+  angle: number;
+  reason?: string | null;
+  text?: string;
+}
+
+export const attachmentPages = (user: string, space: string, doc: string, offset = 0, limit = 500) =>
+  call<{ total: number; pages: OcrPage[] }>(
+    'GET',
+    `spaces/${q(space)}/attachments/${q(doc)}/pages?offset=${offset}&limit=${limit}`,
+    undefined,
+    user,
+  );
+
+export const attachmentPage = (user: string, space: string, doc: string, page: number) =>
+  call<OcrPage>('GET', `spaces/${q(space)}/attachments/${q(doc)}/pages/${page}`, undefined, user);
 
 /** Открепление вложения от заметки (право записи). */
 export const detachAttachment = (user: string, node: string, sha: string, filename: string) =>
@@ -836,6 +861,17 @@ export interface IndexStatus {
     error: string | null;
   };
   queue: { queued: number; running: number; failed: number; oldest: string | null };
+  ocr?: {
+    state: 'ready' | 'disabled' | 'unavailable';
+    reason: string | null;
+    model: string | null;
+    queue_docs: number;
+    queue_pages: number;
+    pages_done: number;
+    pages_failed: number;
+    avg_page_ms: number;
+    jobs: { queued: number; running: number; pages_left: number };
+  };
   failed_items: {
     /** Id задания: у одного узла неудавшихся заданий может быть несколько. */
     id: number;
@@ -1942,6 +1978,19 @@ export interface Settings {
   /** Умолчание администратора «включать посредник памяти при подключении проекта» — `zam init` без
    * `--proxy` (M9.1 §6.1, признак `memory_proxy`); сервер без признака поля не шлёт. */
   proxy?: { default_enabled: boolean };
+  team?: {
+    rev: number;
+    fields: {
+      share_max_bytes: {
+        value: number;
+        file: number;
+        source: 'webui' | 'config';
+        applies: 'next_call';
+        min: number;
+        max: number;
+      };
+    };
+  };
   /** Шаблоны блока инструкции: ключ `<agent>.<lang>`, `custom` — свой (не по умолчанию). */
   agent_setup: { version: number; templates: Record<string, { text: string; custom: boolean }> };
 }
@@ -1955,6 +2004,8 @@ export const setPreprocessDefault = (on: boolean) =>
 /** Умолчание посредника памяти при подключении проекта (M9.1 §6.1). */
 export const setProxyDefault = (on: boolean) =>
   call<Settings>('PATCH', 'admin/settings', { proxy: { default_enabled: on } });
+export const setTeamShareLimit = (rev: number, value: number | null) =>
+  call<Settings>('PATCH', 'admin/settings', { team: { rev, values: { share_max_bytes: value } } });
 /** Сохранить шаблон (`text`) или сбросить к умолчанию (`null`); версия растёт, если текст
  * изменился. */
 export const saveTemplate = (key: string, text: string | null) =>
@@ -2356,7 +2407,7 @@ export type ProxyMode = 'normal' | 'limit' | 'memory';
 /** Агент посредника (имя хука). */
 export type ProxyAgent = 'claude-code' | 'codex' | 'kimi-code';
 
-/** Выбор пользователя для проекта — тело `PUT /solutions/{guid}/proxy`: режим для всех агентов,
+/** Общий выбор решения — тело `PUT /solutions/{guid}/proxy`: режим для всех агентов,
  * замены по агентам и лимит режима `limit` по агентам. */
 export interface ProjectModes {
   default: ProxyMode;
@@ -2385,7 +2436,7 @@ export interface Usage {
 }
 
 /** Строка `GET /usage/models`: сумма группы (`key` — день, модель, GUID решения или `""` — «вне
- * проекта», id сессии) по агенту. */
+ * проекта», id сессии) по агенту. У `GET /sessions/{id}/usage` `key` — модель (`""` — неизвестна). */
 export interface UsageAgg {
   key: string;
   agent: string;
@@ -2428,11 +2479,11 @@ export interface ProxyStep {
   quota: Record<string, string>;
 }
 
-/** Режимы контекста проекта `guid` у пользователя (разбор — `parseProxySettings`). */
+/** Общие режимы контекста решения `guid` (разбор — `parseProxySettings`). */
 export const getProxySettings = (guid: string) =>
   call<unknown>('GET', `proxy/settings?solution=${q(guid)}`);
 
-/** Сохранить выбор пользователя для проекта `guid` — только сессией WebUI (токен — 403). Тело
+/** Сохранить общий выбор решения `guid` — только сессией WebUI (токен — 403). Тело
  * строгое (сервер отвергает незнакомые поля): из `m` уходят только `default`, `agents`,
  * `limit_tokens`, даже если передан весь ответ `GET`. Ответ — как у `getProxySettings`. */
 export const putProxySettings = (guid: string, m: ProjectModes) =>
@@ -2459,7 +2510,7 @@ export function getModelUsage(f: UsageQuery, user?: string) {
   return call<{ from: string; to: string; group: string; items: UsageAgg[] }>('GET', `usage/models?${p}`, undefined, user);
 }
 
-/** Шаги сессии `id` с номером больше `since` по возрастанию, до `limit` (1–500, по умолчанию 200);
+/** Шаги сессии `id` с номером больше `since` по возрастанию, до `limit` (1–64, по умолчанию 64);
  * администратор — пользователя `user`. */
 export function getSessionSteps(id: string, since?: number, limit?: number, user?: string) {
   const p = new URLSearchParams();
@@ -2467,6 +2518,10 @@ export function getSessionSteps(id: string, since?: number, limit?: number, user
   if (limit !== undefined) p.set('limit', String(limit));
   return call<{ items: ProxyStep[] }>('GET', `sessions/${q(id)}/steps?${p}`, undefined, user);
 }
+
+/** Точный расход всех шагов сессии по модели и агенту; администратор — пользователя `user`. */
+export const getSessionUsage = (id: string, user?: string) =>
+  call<{ items: UsageAgg[] }>('GET', `sessions/${q(id)}/usage`, undefined, user);
 
 /** Rules пользователя (`GET /index/status?only=rules`, M6 §8): `warning` — `rules_heavy` при
  * числе правил больше `warn_count` или L1 в сумме больше `warn_tokens` (пороги пользователя,
@@ -2538,6 +2593,7 @@ export const entryFeedback = (user: string, id: string, value: 'useful' | 'usele
 export interface ProposalCounts {
   rules: number;
   tidy?: number;
+  team?: number;
 }
 
 /** Числа открытых предложений (метка дерева «кандидаты: N» — `rules`; «Предложения N» в шапке —

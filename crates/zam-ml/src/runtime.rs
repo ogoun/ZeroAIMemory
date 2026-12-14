@@ -60,7 +60,7 @@ pub fn init_runtime(dylib: &Path) -> Result<(), MlError> {
 }
 
 /// Окружение ORT для `dylib` (загружает библиотеку при первом вызове).
-pub(crate) fn environment(dylib: &Path) -> Result<Environment, MlError> {
+pub fn environment(dylib: &Path) -> Result<Environment, MlError> {
     let dylib = &resolve_dylib(dylib)?;
     let mut guard = RUNTIME.lock().unwrap_or_else(|p| p.into_inner());
     if let Some(rt) = guard.as_ref() {

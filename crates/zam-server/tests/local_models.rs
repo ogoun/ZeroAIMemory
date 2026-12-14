@@ -281,14 +281,16 @@ async fn migrate_on_start_four_cases() {
     let b = api_with(cfg.clone()).await;
     let models_of =
         async |u: Id| UserModels::from_value(&row(&b, u, "models").await.expect("строка models"));
-    // только `works.model`: «Модель работ» у всех задач (и у справки)
+    // только `works.model`: «Модель работ» у прежних задач (и у справки)
     let m0 = models_of(users[0]).await;
     assert_eq!(m0.list.len(), 1, "{m0:?}");
     assert_eq!(
         (m0.list[0].name.as_str(), &m0.list[0].conn),
         (WORKS_MODEL_NAME, &conn_of(&w))
     );
-    for t in ModelTask::ALL {
+    // только `works.model`: «Модель работ» у прежних задач (и у справки); team и echo не наследуют
+    let legacy = |t: &&ModelTask| !matches!(**t, ModelTask::Team | ModelTask::Echo);
+    for t in ModelTask::ALL.iter().filter(legacy) {
         assert_eq!(m0.for_task(*t).map(|m| m.id), Some(m0.list[0].id), "{t:?}");
     }
     // своё `preprocess.model`: второе подключение — только справке
@@ -300,7 +302,11 @@ async fn migrate_on_start_four_cases() {
         m1.for_task(ModelTask::Preprocess).map(|m| m.id),
         Some(m1.list[1].id)
     );
-    for t in ModelTask::ALL.iter().filter(|t| t.kind().is_some()) {
+    for t in ModelTask::ALL
+        .iter()
+        .filter(legacy)
+        .filter(|t| t.kind().is_some())
+    {
         assert_eq!(m1.for_task(*t).map(|m| m.id), Some(m1.list[0].id), "{t:?}");
     }
     // оба одинаковые целиком — одно подключение
@@ -397,7 +403,7 @@ async fn explain_and_tidy_call_own_endpoints() {
     let r = patch(
         &a,
         json!({"models": {"add": conn("Объяснения", "llm-a"),
-                          "for": models::assign(&["explain", "probes", "rules", "echo",
+                          "for": models::assign(&["explain", "probes", "rules", "team", "echo",
                                                    "preprocess"], json!("new"))}}),
     )
     .await;
@@ -1049,7 +1055,7 @@ async fn admin_edits_foreign_models() {
 }
 
 /// Виды работ (задачи, у которых подключение — исполнитель; `echo` — тестовая сборка).
-const WORK_TASKS: [&str; 5] = ["explain", "probes", "rules", "tidy", "echo"];
+const WORK_TASKS: [&str; 6] = ["explain", "probes", "rules", "tidy", "team", "echo"];
 
 /// Ответ подставной модели: ключ не принят.
 fn bad_key() -> MockReply {
@@ -1214,7 +1220,7 @@ async fn pauses_own_per_connection() {
     let r = patch(
         &a,
         json!({"models": {"add": conn("B", "llm-b"),
-                          "for": models::assign(&["rules", "tidy"], json!("new"))},
+                          "for": models::assign(&["rules", "tidy", "team"], json!("new"))},
                "works": {"mode": "model"}}),
     )
     .await;
@@ -1509,7 +1515,7 @@ async fn patch_migrates_when_boot_missed() {
 }
 
 /// §17.6г п. 6, §12: признак `local_models` дописан в конец `/health.features` — после него только
-/// признаки следующих этапов (M9.1 §8.3: `memory_proxy`; M9.1, правила проекта: `project_rules`).
+/// признаки следующих этапов (M9.1 и M9.4).
 #[test]
 fn health_feature_last() {
     let f = zam_server::api::health::FEATURES;
@@ -1517,5 +1523,15 @@ fn health_feature_last() {
         .iter()
         .position(|x| *x == "local_models")
         .expect("local_models");
-    assert_eq!(&f[at + 1..], ["memory_proxy", "project_rules"]);
+    assert_eq!(
+        &f[at + 1..],
+        [
+            "memory_proxy",
+            "project_rules",
+            "preprocess_v2",
+            "team_memory",
+            "ocr",
+            "attach_recognize"
+        ]
+    );
 }

@@ -7,8 +7,9 @@
 # Rust
 target/
 
-# Набор документов eval (M5): генерируется `cargo xtask docs-corpus`, бинарники не в git
+# Наборы документов и OCR eval: генерируются `cargo xtask docs-corpus`, бинарники не в git
 /eval/docs/
+/eval/ocr/
 
 # Web
 web/node_modules/

@@ -39,7 +39,7 @@ use super::log::log;
 use super::paths::ProxyPaths;
 use crate::cmd::hook::cache::private_options;
 
-/// Предел читаемого `agents.json`, байт.
+/// Предел читаемого `agents.json`, байт **[решение исполнителя M9.1]**.
 pub const AGENTS_MAX: u64 = 1024 * 1024;
 /// Версия формата, которую пишет [`write_agents`].
 pub const AGENTS_V: u32 = 1;
@@ -144,6 +144,7 @@ impl std::fmt::Display for AgentsError {
 impl std::error::Error for AgentsError {}
 
 /// `agents.json` из каталога посредника (см. модуль): нет файла — пустой, сбой — [`AgentsError`].
+/// Начальный UTF-8 BOM пропускается **[решение исполнителя M9.1]**.
 /// Читают регистрация сессии хуком ([`crate::cmd::hook::proxy`]) и `zam proxy enable|disable`.
 pub fn read_agents(p: &ProxyPaths) -> Result<AgentsFile, AgentsError> {
     load(p).map(Option::unwrap_or_default)
@@ -270,7 +271,9 @@ impl AgentsCache {
                 let from_file = read.is_some();
                 let af = Arc::new(read.unwrap_or_default());
                 st.good = from_file.then(|| Arc::clone(&af));
-                st.last = stamp.map(|s| (s, Arc::clone(&af)));
+                st.last = stamp
+                    .filter(|s| s.is_some() == from_file)
+                    .map(|s| (s, Arc::clone(&af)));
                 if st.failed.take().is_some() {
                     log(p, "agents.json снова читается");
                 }

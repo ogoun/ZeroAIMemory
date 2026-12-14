@@ -14,7 +14,7 @@
 //! предложения человеку — кандидаты в Rules (`proposals`; M7.3), контрольные суммы миграций
 //! (`zam_migrations`), открытие без изменений и сверка схемы с эталоном ([`inspect`]; M7.4),
 //! сборщик мусора блобов и замок блобов пользователя ([`blob_gc`]; M7.4), очистка истории
-//! администратором ([`purge`]; M8.2), шаги сессий посредника памяти, расход моделей по дням и
+//! администратором ([`purge()`]; M8.2), шаги сессий посредника памяти, расход моделей по дням и
 //! квота агентов (`session_steps`, `model_usage_daily`, `usage_batches`, `agent_quota`,
 //! [`proxy_steps`]; M9.1).
 
@@ -44,12 +44,14 @@ pub mod jobs;
 pub mod links;
 pub mod migrate;
 pub mod nodes;
+pub mod ocr;
 pub mod paths;
 pub mod probes;
 pub mod proposals;
 pub mod proxy_steps;
 pub mod purge;
 pub mod questions;
+pub mod recognize;
 mod schema_repair;
 pub mod search;
 mod secrets_delta;
@@ -75,11 +77,12 @@ pub use attachments::{
     ExtractEnd, ExtractState, ExtractTarget, PDFIUM_UNAVAILABLE, RETRY_REASONS, ReindexAttachment,
     RetryReport, TOO_LARGE, attachment_chunk_owner, attachment_chunker_fingerprint,
     attachment_chunks_for_index, attachment_pieces, blob_sheet_locators, cached_extract, chunk_ref,
-    detach, doc_chunk_heads, doc_chunk_texts, doc_sheet_locators, enqueue_attachment_upserts,
-    ensure_extract_jobs, error_code, extract_cached, extract_target, find_docs, finish_extract,
-    has_attachment_chunks, has_failed_with, list_attachments, put_extract, put_extract_failure,
-    rechunk_docs_if_stale, reindex_attachments_page, reindex_docs, replace_attachment_chunks,
-    requeue_failed_with, retry_docs, set_extract_state, sync_doc_limits, sync_docs_timeout,
+    copy_extract, detach, doc_chunk_heads, doc_chunk_texts, doc_sheet_locators,
+    enqueue_attachment_upserts, ensure_extract_jobs, error_code, extract_cached, extract_target,
+    find_docs, finish_extract, has_attachment_chunks, has_failed_with, list_attachments,
+    put_extract, put_extract_failure, rechunk_docs_if_stale, reindex_attachments_page,
+    reindex_docs, replace_attachment_chunks, requeue_failed_with, retry_docs, set_extract_state,
+    sync_doc_limits, sync_docs_timeout,
 };
 pub use backup::{
     BACKUP_FLAG_FILE, BackupFlag, BackupFlagHold, Chunkers, OpenMode, backup_flag_active,
@@ -178,11 +181,18 @@ pub use nodes::{
     set_token_counter, token_counter_exact, unified_diff, update_note, update_note_keyed,
 };
 pub use nodes::{apply_ops, apply_ops_tracking, patch_note_prepared, patch_replayed};
+pub use ocr::{
+    OcrCounts, OcrJob, OcrPageResult, OcrTarget, cancel_ocr_job, claim_ocr_jobs, defer_ocr_job,
+    ensure_ocr_jobs, fail_ocr_job, live_attachments_for_blob, mark_ocr_unavailable,
+    merged_ocr_units, ocr_counts, ocr_page_results, ocr_target, pending_ocr_pages,
+    requeue_running_ocr, retry_ocr_pages, retry_ocr_publication, save_ocr_batch,
+};
 pub use paths::{NodePath, path_ancestors};
 pub use proxy_steps::{
-    SNAPSHOT_PROMPT_CHARS, StepsInsert, UsageAgg, UsageGroup, UsageInsert, UsageQuery,
-    add_usage_rows, check_steps, insert_steps, list_steps, quotas, steps_for_snapshot,
-    usage_models,
+    SESSIONS_COLUMN_0028, SESSIONS_INDEX_0028, SESSIONS_INDEX_0028_SQL, SNAPSHOT_PROMPT_CHARS,
+    StepsInsert, UsageAgg, UsageGroup, UsageInsert, UsageQuery, add_usage_rows, check_steps,
+    insert_steps, latest_steps, list_steps, quotas, session_usage, steps_for_snapshot,
+    usage_models, usage_models_days,
 };
 pub use purge::{
     PURGE_AUDIT_ACTION, PURGE_BATCH_ROWS, PurgeCond, PurgeCounts, PurgeKind, purge, purge_audit,
@@ -220,8 +230,8 @@ pub use snapshots::{
 };
 pub use solution_registry::{RegistryReport, register_user_solutions};
 pub use system::{
-    Access, AuditRow, AuthToken, SYSTEM_MIGRATIONS, SkippedIndex, SystemStore, TokenInfo,
-    TokenScope, User, WebSession,
+    Access, AuditRow, AuthToken, SYSTEM_MIGRATIONS, SkippedIndex, SystemStore, TeamMember,
+    TeamRole, TeamSettings, TokenInfo, TokenScope, User, UserKind, WebSession,
 };
 pub use tasks::{
     AutoClaim, CLAIM_TTL_DEFAULT_MIN, CLAIM_TTL_MAX_MIN, Claim, ClaimedTask, OpenTask, Owner,

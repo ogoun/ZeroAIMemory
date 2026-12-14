@@ -43,7 +43,7 @@
 //! повторный сигнал помощника не завершает, дочерние процессы (`systemctl`, `service install`,
 //! `zam-server rollback`) идут в своей группе процессов (`crate::service::children_in_own_group`)
 //! — Ctrl+C и обрыв SSH их не задевают; под systemd юнит помощника даёт на откат
-//! `TimeoutStopSec` = `start_timeout_s` + предел отката баз ([`ROLLBACK_DBS_LIMIT`]) + 5 мин
+//! `TimeoutStopSec` = `start_timeout_s` + предел отката баз (`ROLLBACK_DBS_LIMIT`) + 5 мин
 //! (`KillMode=mixed`, `crate::service::systemd::update_stop_timeout`). Строки хода в stderr при
 //! оборванном терминале не роняют помощника (ошибка записи пропускается). Путь описи
 //! отката (`rollback.json`) — в пояснении шага `installing`. Перед остановкой службы проверяется

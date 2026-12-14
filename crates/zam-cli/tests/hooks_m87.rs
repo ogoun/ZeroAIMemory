@@ -779,7 +779,7 @@ fn hookstat_and_status_line() {
 
 /// §4.5: ответ `/recall` с `agent_block {current, outdated: true}` и старый срок хуков, который хук
 /// поднять не смог (файл только для чтения, M8.9 T12) — `systemMessage` человеку у Claude Code
-/// «(блок v8 → v11, сроки хуков)», файл не тронут; поднял — «(блок v8 → v11)» и строкой ниже
+/// «(блок v8 → v12, сроки хуков)», файл не тронут; поднял — «(блок v8 → v12)» и строкой ниже
 /// «сроки хуков обновлены»; у Codex — только строка дайджеста; старый сервер без `agent_block`
 /// и новые сроки — без сообщения.
 #[test]
@@ -788,8 +788,8 @@ fn digest_stale_hooks_and_human_note() {
     reset_counts();
     let (url, _seen) = stub(|_, _, b| {
         let mut v = json!({"text": "Дайджест."});
-        if b["agent_block_version"].as_u64().is_some_and(|x| x < 11) {
-            v["agent_block"] = json!({"current": 11, "outdated": true});
+        if b["agent_block_version"].as_u64().is_some_and(|x| x < 12) {
+            v["agent_block"] = json!({"current": 12, "outdated": true});
         }
         (200, v, Duration::ZERO)
     });
@@ -815,7 +815,7 @@ fn digest_stale_hooks_and_human_note() {
     let v = json_of(&o);
     assert_eq!(
         v["systemMessage"],
-        "ZeroAIMemory: обновите подключение — zam init (блок v8 → v11, сроки хуков)"
+        "ZeroAIMemory: обновите подключение — zam init (блок v8 → v12, сроки хуков)"
     );
     let c = context(&o);
     assert!(
@@ -837,7 +837,7 @@ fn digest_stale_hooks_and_human_note() {
     assert_eq!(
         v["systemMessage"],
         format!(
-            "ZeroAIMemory: обновите подключение — zam init (блок v8 → v11)\n{}",
+            "ZeroAIMemory: обновите подключение — zam init (блок v8 → v12)\n{}",
             common::HOOKS_RAISED_NOTE
         )
     );
@@ -863,7 +863,7 @@ fn digest_stale_hooks_and_human_note() {
     p.claude_timeouts(&[("SessionStart", "session-start", 60.0)]);
     std::fs::write(
         p.repo.join("CLAUDE.md"),
-        "<!-- zeroaimemory:begin v11 -->\nZeroAIMemoryUrl=http://h\n<!-- zeroaimemory:end -->\n",
+        "<!-- zeroaimemory:begin v12 -->\nZeroAIMemoryUrl=http://h\n<!-- zeroaimemory:end -->\n",
     )
     .unwrap();
     let ev = p.ev("SessionStart", "hn-2", json!({"source": "startup"}));
@@ -906,7 +906,10 @@ fn precompact_stale_step_and_clear_hint() {
     let ev = p.ev("PreCompact", s, json!({"trigger": "auto"}));
     let (o, _) = p.hook(&url, "checkpoint", "claude", &ev, &[]);
     let text = String::from_utf8_lossy(&o.stdout).into_owned();
-    assert!(text.starts_with("Сводка — короткая:"), "{text}");
+    assert!(
+        text.starts_with("Сводка для продолжения работы — короткая"),
+        "{text}"
+    );
     assert!(
         text.contains("Задача в работе — k:01A «Прогон L7»: её next_step от ")
             && text.contains(" UTC устарел — сессия работала после.")

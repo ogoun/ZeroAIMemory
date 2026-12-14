@@ -19,7 +19,7 @@
 //! title}]}` → 200 `{created: [{i, id, path, warnings?}], errors: [{i, reason}]}`. Токен
 //! неизвестный, истёкший, уже записанный, чужого пользователя или пространства — 404
 //! `/problems/import-expired` «анализ устарел — добавьте файлы снова». Каждый файл — своя
-//! запись заметки тем же кодом, что `POST /nodes` ([`create_note_in`]: предел, сканер секретов и
+//! запись заметки тем же кодом, что `POST /nodes` (`create_note_in`: предел, сканер секретов и
 //! предупреждения, индексация, уведомления); частичный успех допустим. Путь — `<folder>/<имя из
 //! заголовка>` ([`zam_docs::markdown::note_name`]: `/` и `\` — «-», управляющие — пробел, до
 //! 200 байт); занятое имя — ошибка файла «заметка с таким именем уже есть — измените
@@ -151,6 +151,7 @@ fn refused(i: usize, name: String, size: u64, kind: &str, code: &str, reason: St
         chars: 0,
         preview: String::new(),
         warnings: Vec::new(),
+        recognize: false,
     }
 }
 
@@ -298,6 +299,27 @@ pub async fn preview(
                             title: Some(m.title),
                             title_source: m.title_source,
                             warnings: m.warnings,
+                            recognize: false,
+                        }
+                    }
+                    Some(r)
+                        if matches!(r, Refusal::Image | Refusal::Scan)
+                            && st.docs.ocr_available() =>
+                    {
+                        FileMeta {
+                            i,
+                            name: name.clone(),
+                            size,
+                            kind: m.kind,
+                            ok: true,
+                            reason: None,
+                            reason_code: None,
+                            title: Some(name),
+                            title_source: "filename".into(),
+                            chars: 0,
+                            preview: String::new(),
+                            warnings: Vec::new(),
+                            recognize: true,
                         }
                     }
                     Some(r) => refused(i, name, size, &m.kind, r.code(), r.reason().into()),
@@ -353,6 +375,8 @@ pub async fn preview(
 pub struct CommitItem {
     i: usize,
     title: Option<String>,
+    #[serde(default)]
+    recognize: bool,
 }
 
 #[derive(Deserialize)]
@@ -450,6 +474,7 @@ async fn import_one(
     title: Option<String>,
     folder: &str,
     attach_original: bool,
+    recognize: bool,
 ) -> Result<Value, String> {
     let auto = f.title.clone().unwrap_or_default();
     let title = title
@@ -468,12 +493,18 @@ async fn import_one(
     guard_project_rules(st, p, &sc.space, sc.role, path.as_str())
         .await
         .map_err(note_error)?;
-    let md = tokio::fs::read_to_string(stage::md_path(dir, f.i))
-        .await
-        .map_err(|_| "анализ устарел — добавьте файлы снова".to_string())?;
-    let mut content = retitle(&md, &auto, &title);
+    let recognize = recognize && f.recognize;
+    let recognize_id = recognize.then(Id::new);
+    let mut content = if let Some(id) = recognize_id {
+        format!("# {title}\n\n{}\n", crate::docs::recognize::marker(id))
+    } else {
+        let md = tokio::fs::read_to_string(stage::md_path(dir, f.i))
+            .await
+            .map_err(|_| "анализ устарел — добавьте файлы снова".to_string())?;
+        retitle(&md, &auto, &title)
+    };
     let src = stage::src_path(dir, f.i);
-    let attachment = if attach_original {
+    let attachment = if attach_original && !recognize {
         let fname = attachment_name(&f.name);
         let sha = file_sha256(src.clone())
             .await
@@ -499,6 +530,63 @@ async fn import_one(
         .await
         .map_err(note_error)?;
     let mut warnings: Vec<Value> = v["warnings"].as_array().cloned().unwrap_or_default();
+    if let Some(id) = recognize_id {
+        let result = async {
+            let sha256 = file_sha256(src.clone()).await.map_err(|e| e.to_string())?;
+            let expires_at = zam_store::time::now()
+                .checked_add(jiff::Span::new().hours(st.cfg.ocr.result_ttl_hours as i64))
+                .map(zam_store::time::fmt_ts)
+                .map_err(|e| e.to_string())?;
+            let attribution =
+                crate::attrib::attribution(p, headers, None).map_err(|e| e.to_string())?;
+            let job = zam_store::recognize::create_recognize_job(
+                &sc.db,
+                zam_store::recognize::NewRecognizeJob {
+                    id,
+                    space: sc.space.id,
+                    node: node.id,
+                    created_by: sc.user.id.to_string(),
+                    author_kind: attribution.author_kind.as_str().into(),
+                    filename: attachment_name(&f.name),
+                    kind: f.kind.clone(),
+                    sha256,
+                    size: f.size,
+                    keep_original: attach_original,
+                    append: true,
+                    expires_at,
+                },
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+            let dir = crate::docs::recognize::job_dir(&st.data_dir.blobs_dir(), id);
+            tokio::fs::create_dir_all(&dir)
+                .await
+                .map_err(|e| e.to_string())?;
+            if let Err(e) = tokio::fs::rename(&src, dir.join("source")).await {
+                let _ = zam_store::recognize::cancel_recognize_job(&sc.db, id).await;
+                return Err(e.to_string());
+            }
+            Ok(job)
+        }
+        .await;
+        match result {
+            Ok(_) => st.docs.notify(),
+            Err(e) => {
+                let attribution =
+                    crate::attrib::attribution(p, headers, None).map_err(|e| e.to_string())?;
+                let _ = zam_store::update_note(
+                    &sc.db,
+                    node.id,
+                    1,
+                    format!("# {title}\n"),
+                    None,
+                    attribution,
+                )
+                .await;
+                warnings.push(json!(format!("recognize_not_started: {e}")));
+            }
+        }
+    }
     if let Some(fname) = attachment {
         // автор — как у `POST /blobs` (матрица certainty для вложения)
         let author = crate::attrib::attribution(p, headers, None)
@@ -510,6 +598,9 @@ async fn import_one(
         }
     }
     let mut out = json!({ "i": f.i, "id": node.id, "path": node.path });
+    if let Some(id) = recognize_id {
+        out["recognize"] = json!(id);
+    }
     if !warnings.is_empty() {
         out["warnings"] = Value::Array(warnings);
     }
@@ -593,6 +684,7 @@ pub async fn commit(
             it.title,
             &folder,
             attach_original,
+            it.recognize,
         )
         .await
         {
@@ -601,7 +693,7 @@ pub async fn commit(
         }
     }
     drop(guard);
-    if attach_original && !created.is_empty() {
+    if !created.is_empty() {
         st.render_gen.bump_user(sc.owner);
         st.docs.notify();
     }

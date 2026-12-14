@@ -22,6 +22,7 @@ pub mod ideas;
 pub mod index;
 pub mod insights;
 pub mod nodes;
+pub mod ocr;
 pub mod opened;
 pub mod previews;
 pub mod proposals;
@@ -32,6 +33,7 @@ pub mod questions;
 pub mod read;
 pub mod read_focus;
 pub mod recall;
+pub mod recognize;
 pub mod releases;
 pub mod render;
 pub mod reports;
@@ -46,6 +48,7 @@ pub mod solutions;
 pub mod spaces;
 pub mod subagents;
 pub mod tasks;
+pub mod team;
 pub mod transfer;
 pub mod triggers;
 pub mod update;
@@ -312,6 +315,27 @@ fn service_routes(cfg: &ServerConfig) -> Router<AppState> {
             "/api/v1/proposals/{id}/explain/cancel",
             post(proposals::explain_cancel),
         )
+        .route("/api/v1/team", get(team::get))
+        .route("/api/v1/team/return", post(team::return_copy))
+        .route("/api/v1/team/reviews", get(team::reviews))
+        .route("/api/v1/team/reviews/{id}", get(team::review_get))
+        .route(
+            "/api/v1/team/reviews/{id}/files/{sha256}/{filename}",
+            get(team::review_file),
+        )
+        .route(
+            "/api/v1/team/reviews/{id}/decide",
+            post(team::review_decide),
+        )
+        .route(
+            "/api/v1/admin/team",
+            get(team::admin_get).patch(team::admin_patch),
+        )
+        .route("/api/v1/admin/team/members", get(team::members))
+        .route(
+            "/api/v1/admin/team/members/{user_id}",
+            put(team::set_member),
+        )
         .route("/api/v1/spaces", get(spaces::list))
         .route("/api/v1/spaces/{space}/tree", get(spaces::tree))
         // анализ импорта документов (M8.6 §4): не запись памяти — файлы во временный каталог;
@@ -417,6 +441,36 @@ fn service_routes(cfg: &ServerConfig) -> Router<AppState> {
             "/api/v1/spaces/{space}/attachments/retry",
             post(doc_retry::retry),
         )
+        .route(
+            "/api/v1/spaces/{space}/attachments/{doc}/pages",
+            get(ocr::pages),
+        )
+        .route(
+            "/api/v1/spaces/{space}/attachments/{doc}/pages/{page}",
+            get(ocr::page),
+        )
+        .route("/api/v1/nodes/{id}/recognize", post(recognize::create))
+        .route("/api/v1/spaces/{space}/recognize", get(recognize::list))
+        .route(
+            "/api/v1/spaces/{space}/recognize/{job}",
+            get(recognize::get).delete(recognize::cancel),
+        )
+        .route(
+            "/api/v1/spaces/{space}/recognize/{job}/retry",
+            post(recognize::retry),
+        )
+        .route(
+            "/api/v1/spaces/{space}/recognize/{job}/markdown",
+            get(recognize::markdown_get),
+        )
+        .route(
+            "/api/v1/spaces/{space}/recognize/{job}/take",
+            post(recognize::take),
+        )
+        .route(
+            "/api/v1/spaces/{space}/recognize/{job}/attach",
+            post(recognize::attach),
+        )
         .route("/api/v1/search", post(search::search))
         .route("/api/v1/read", post(read::read))
         // подсказки пишут только `usage` и `session_seen`, не память (R12)
@@ -461,6 +515,10 @@ fn service_routes(cfg: &ServerConfig) -> Router<AppState> {
             get(proxy_steps::list)
                 .post(proxy_steps::add)
                 .layer(DefaultBodyLimit::max(proxy_steps::STEPS_BODY_MAX)),
+        )
+        .route(
+            "/api/v1/sessions/{id}/usage",
+            get(proxy_steps::session_totals),
         )
         .route("/api/v1/sessions/{id}/context", get(proxy_steps::context))
         .route(

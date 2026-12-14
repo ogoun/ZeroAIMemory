@@ -468,7 +468,7 @@
                 <span class="sub">
                   <span class="meta muted">{bytesText(it.size)} · {kindLabel(it.kind, it.name)}</span>
                   {#if it.state === 'ready'}
-                    <span class="state ok">можно импортировать</span>
+                    <span class="state ok">{it.recognize ? 'будет распознан при импорте' : 'можно импортировать'}</span>
                   {:else if it.state === 'refused'}
                     <span class="state no">нельзя импортировать</span>
                   {:else if it.state === 'failed'}

@@ -122,19 +122,17 @@ pub fn is_shell(program: &str) -> bool {
     )
 }
 
-/// Текст команды: строка или массив аргументов; `[оболочка, ключ, скрипт, …]` → скрипт.
+/// Текст команды: строка или массив аргументов; обёртка оболочки снимается общим разбором
+/// [`strip_shell_wrapper`] (массив предварительно соединяется пробелами, как делает посредник).
 pub fn command_text(v: &Value) -> Option<String> {
     if let Some(s) = v.as_str() {
         return Some(s.to_string());
     }
     let argv: Vec<&str> = v.as_array()?.iter().filter_map(Value::as_str).collect();
-    match argv.as_slice() {
-        [sh, flag, script, ..] if is_shell(sh) && flag.starts_with(['-', '/']) => {
-            Some(script.to_string())
-        }
-        [] => None,
-        _ => Some(argv.join(" ")),
+    if argv.is_empty() {
+        return None;
     }
+    Some(strip_shell_wrapper(&argv.join(" ")).to_string())
 }
 
 /// Команда из аргументов-объекта инструмента оболочки: поле `command`, иначе `cmd`
@@ -408,6 +406,15 @@ mod tests {
         assert_eq!(
             command_arg(&json!({"command": ["bash", "-lc", "cargo test"]})).as_deref(),
             Some("cargo test")
+        );
+        assert_eq!(
+            command_arg(&json!({"command": ["bash", "-x", "s.sh"]})).as_deref(),
+            Some("bash -x s.sh")
+        );
+        assert_eq!(
+            command_arg(&json!({"command": ["pwsh", "-ep", "Bypass", "-Command", "Get-Date"]}))
+                .as_deref(),
+            Some("Get-Date")
         );
         assert_eq!(
             command_arg(&json!({"command": ["ls", "-la"]})).as_deref(),

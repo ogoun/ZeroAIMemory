@@ -236,7 +236,7 @@ pub fn complete(data: &mut SnapshotData, o: &SubOpts) {
 }
 
 /// Предел текста ответа инструмента для поиска ссылок записей, байт.
-const OUTPUT_SCAN_MAX: usize = 64 * 1024;
+pub(super) const OUTPUT_SCAN_MAX: usize = 64 * 1024;
 
 /// Текст ответа инструмента из JSON любой формы (строка, строка с JSON, блоки `{type: text,
 /// text}`, `{content: …}`, `{Ok: …}`): все строки по порядку через перевод строки, до

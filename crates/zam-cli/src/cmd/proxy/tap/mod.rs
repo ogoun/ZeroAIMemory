@@ -38,6 +38,7 @@ use zam_core::proxy::{Quota, Usage};
 use self::quota::quota_from_headers;
 use self::sse::{SseEvent, SseParser};
 use super::decode;
+use super::http::header;
 use super::upstream::Tap;
 use crate::cmd::hook::Agent;
 use crate::cmd::hook::snapshot::MASK_MARGIN;
@@ -218,6 +219,11 @@ enum Body {
     Sniff(Vec<u8>),
     /// SSE без сжатия — разбор потоком.
     Stream(SseParser),
+    /// Сжатый SSE — распаковка и разбор по мере поступления.
+    CompressedStream {
+        decoder: Box<decode::StreamDecoder>,
+        parser: SseParser,
+    },
     /// Копия копится до конца: JSON или сжатый ответ. `form` — вид после распаковки; `None` —
     /// тип не дан заголовком, вид — [`sniff`] распакованного.
     Buffer {
@@ -355,14 +361,6 @@ impl ProtoTap {
     }
 }
 
-/// Значение заголовка `name` (регистр имени не важен), без пробелов по краям.
-fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
-    headers
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case(name))
-        .map(|(_, v)| v.trim())
-}
-
 impl Tap for ProtoTap {
     fn head(&mut self, status: u16, headers: &[(String, String)]) {
         if !matches!(self.body, Body::Wait) || self.ended {
@@ -387,6 +385,16 @@ impl Tap for ProtoTap {
                 self.partial = true;
                 Body::Skip
             }
+            (Some(e), Some(Form::Sse)) => match decode::StreamDecoder::new(e) {
+                Ok(decoder) => Body::CompressedStream {
+                    decoder: Box::new(decoder),
+                    parser: SseParser::new(),
+                },
+                Err(_) => {
+                    self.partial = true;
+                    Body::Skip
+                }
+            },
             (Some(e), form) => Body::Buffer {
                 bytes: Vec::new(),
                 encoding: Some(e.to_string()),
@@ -413,6 +421,16 @@ impl Tap for ProtoTap {
         }
         let events = match &mut self.body {
             Body::Stream(p) => p.push(b),
+            Body::CompressedStream { decoder, parser } => {
+                let plain = match decoder.push(b, self.max_copy) {
+                    Ok(plain) => plain,
+                    Err(_) => {
+                        self.fail();
+                        return;
+                    }
+                };
+                parser.push(&plain)
+            }
             Body::Buffer { bytes, .. } => {
                 bytes.extend_from_slice(b);
                 return;
@@ -436,7 +454,8 @@ impl Tap for ProtoTap {
         // поток дошёл до завершающего события — разбор полон: обрыв после него (Codex закрывает
         // соединение сразу после `response.completed`, хвост сверху не дочитан) — не `partial`
         // (поправка 0.0.37-m9.1.1, i:01M9DAB8N1EZQTZ20RPKQ2PZGE)
-        let finished = matches!(self.body, Body::Stream(_)) && self.proto.done();
+        let finished = matches!(self.body, Body::Stream(_) | Body::CompressedStream { .. })
+            && self.proto.done();
         if !complete && !finished {
             self.partial = true;
         }
@@ -454,6 +473,23 @@ impl Tap for ProtoTap {
             Body::Skip | Body::Sniff(_) => {}
             Body::Stream(p) => {
                 if !finished && (p.pending() || !self.proto.done()) {
+                    self.partial = true;
+                }
+            }
+            Body::CompressedStream {
+                decoder,
+                mut parser,
+            } => {
+                if complete {
+                    match decoder.finish(self.max_copy) {
+                        Ok(tail) => {
+                            let events = parser.push(&tail);
+                            self.events(events);
+                        }
+                        Err(_) => self.partial = true,
+                    }
+                }
+                if !finished && (parser.pending() || !self.proto.done()) {
                     self.partial = true;
                 }
             }
@@ -540,6 +576,8 @@ mod tests {
     use std::io::Write;
 
     const JSON: &str = include_str!("../../../../tests/fixtures/proxy/anthropic_json.json");
+    const SSE_FINAL: &str =
+        include_str!("../../../../tests/fixtures/proxy/anthropic_sse_final.txt");
 
     /// §7.4: ответ Anthropic JSON в gzip (кусками) распакован копией и разобран: текст, вызов с
     /// входом целиком, причина, usage (запись в кэш без разбивки — 5 мин), квота, статус.
@@ -585,6 +623,44 @@ mod tests {
             (plain.text, plain.calls, plain.usage),
             (r.text, r.calls, r.usage)
         );
+    }
+
+    /// Сжатый SSE распаковывается потоком и даёт тот же разбор, что обычный: текст, вызовы,
+    /// расход и завершение; куски сжатых байт специально не совпадают с границами событий.
+    #[test]
+    fn compressed_sse_gzip_and_zstd() {
+        let plain = feed(Agent::Claude, SSE, SSE_FINAL.as_bytes(), 7, true);
+        let gz = {
+            let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            e.write_all(SSE_FINAL.as_bytes()).unwrap();
+            e.finish().unwrap()
+        };
+        let zs = zstd::encode_all(SSE_FINAL.as_bytes(), 3).unwrap();
+        for (encoding, body) in [("gzip", gz), ("zstd", zs)] {
+            let headers = [
+                ("content-type", "text/event-stream; charset=utf-8"),
+                ("content-encoding", encoding),
+            ];
+            let got = feed(Agent::Claude, &headers, &body, 5, true);
+            assert_eq!(got, plain, "{encoding}");
+            assert!(!got.partial, "{encoding}");
+        }
+    }
+
+    /// Не-JSON в `data` SSE — ошибка разбора и `partial`, а не паника или нулевой полный расход.
+    #[test]
+    fn sse_non_json_data_partial() {
+        let r = feed(
+            Agent::Claude,
+            SSE,
+            b"event: message\ndata: definitely-not-json\n\n",
+            3,
+            true,
+        );
+        assert!(r.partial);
+        assert_eq!(r.status, 200);
+        assert_eq!(r.text, None);
+        assert!(r.calls.is_empty());
     }
 
     /// §7.4, план M9.1: `Content-Encoding: br` не распаковывается — `partial`, статус и квота
@@ -732,6 +808,38 @@ mod tests {
         assert!(feed(Agent::Codex, SSE, cut, 11, false).partial);
         let json = [("content-type", "application/json")];
         assert!(feed(Agent::Claude, &json, JSON.as_bytes(), 11, false).partial);
+    }
+
+    /// Сжатый SSE разбирается по мере распаковки; при обрыве уже принятые события сохраняются.
+    #[test]
+    fn compressed_sse_streams_and_keeps_prefix_on_cut() {
+        const LIVE: &str =
+            include_str!("../../../../tests/fixtures/proxy/responses_sse_chatgpt.txt");
+        let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gzip.write_all(LIVE.as_bytes()).unwrap();
+        let gzip = gzip.finish().unwrap();
+        let zstd = zstd::encode_all(LIVE.as_bytes(), 3).unwrap();
+        for (encoding, body) in [("gzip", gzip), ("zstd", zstd)] {
+            let headers = [
+                ("content-type", "text/event-stream"),
+                ("content-encoding", encoding),
+            ];
+            let r = feed(Agent::Codex, &headers, &body, 7, true);
+            assert!(!r.partial, "{encoding}");
+            assert_eq!(r.usage.output, 410, "{encoding}");
+            assert_eq!(r.calls.len(), 1, "{encoding}");
+        }
+        let cut = &LIVE.as_bytes()[..LIVE.find("event: response.completed").unwrap()];
+        let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gzip.write_all(cut).unwrap();
+        let gzip = gzip.finish().unwrap();
+        let headers = [
+            ("content-type", "text/event-stream"),
+            ("content-encoding", "gzip"),
+        ];
+        let r = feed(Agent::Codex, &headers, &gzip, 7, false);
+        assert!(r.partial);
+        assert_eq!(r.calls.len(), 1);
     }
 
     /// Сжатый ответ без типа: вид — по распакованному телу (JSON Anthropic в gzip).

@@ -125,6 +125,67 @@ fn log_with(p: &Proxy, needle: &str) -> String {
     }
 }
 
+/// Коды и тела 3xx/5xx API передаются клиенту как есть, включая `Location` и служебный заголовок;
+/// посредник не превращает их в собственную ошибку и не следует перенаправлению.
+#[test]
+fn proxy_upstream_redirect_and_error_pass_through() {
+    let redirect = Scripted {
+        status: 302,
+        headers: vec![
+            ("Content-Type".into(), "text/plain".into()),
+            ("Location".into(), "https://api.example/retry".into()),
+            ("X-Up".into(), "redirect".into()),
+        ],
+        chunks: vec![(b"redirect body".to_vec(), Duration::ZERO)],
+        content_length: true,
+    };
+    let failed = Scripted {
+        status: 503,
+        headers: vec![
+            ("Content-Type".into(), "application/json".into()),
+            ("Retry-After".into(), "7".into()),
+        ],
+        chunks: vec![(br#"{"error":"busy"}"#.to_vec(), Duration::ZERO)],
+        content_length: true,
+    };
+    let (p, _, _) = setup("status-pass-through", vec![redirect, failed]);
+    let key = p.key();
+    let line = format!("POST /k/{key}/claude/v1/messages HTTP/1.1");
+    let r = send(p.port, &line, b"{}");
+    assert_eq!(r.status, 302, "{}", r.text());
+    assert_eq!(r.body, b"redirect body");
+    assert_eq!(r.header("location"), Some("https://api.example/retry"));
+    assert_eq!(r.header("x-up"), Some("redirect"));
+    let r = send(p.port, &line, b"{}");
+    assert_eq!(r.status, 503, "{}", r.text());
+    assert_eq!(r.body, br#"{"error":"busy"}"#);
+    assert_eq!(r.header("retry-after"), Some("7"));
+}
+
+/// Отказ TCP-соединения к вышестоящему API — собственный 502 посредника с JSON ошибки, а не
+/// обрыв соединения или ложный ответ модели.
+#[test]
+fn proxy_upstream_connection_refused_502() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    drop(listener);
+    let home = common::sandbox("proxy-forward", "connection-refused");
+    write_agents(
+        &home,
+        &json!({"v": 1, "agents": {"claude-code": {"enabled": true, "upstream": base}}}),
+    );
+    let p = Proxy::start(home, &[]);
+    let r = send(
+        p.port,
+        &format!("POST /k/{}/claude/v1/messages HTTP/1.1", p.key()),
+        b"{}",
+    );
+    assert_eq!(r.status, 502, "{}", r.text());
+    let body: Value = serde_json::from_slice(&r.body).unwrap();
+    assert_eq!(body["zam"], "proxy", "{body}");
+    assert!(body.get("error").is_some(), "{body}");
+}
+
 /// П2: SSE из 5 кусков с паузами 30 мс доходит до клиента побайтно (sha256 то же) и потоком —
 /// куски идут с паузами, посредник их не копит; путь с запросом, метод, тело и заголовки — у
 /// заглушки как есть; в журнале — маска пути без ключа.
@@ -208,6 +269,39 @@ fn proxy_sse_bytes_identical() {
         "{log}"
     );
     assert!(!log.contains(&key), "ключ в журнале:\n{log}");
+}
+
+/// Тело короче `Content-Length` сверху — неполный ответ: посредник закрывает соединение и пишет
+/// причину в журнал, а не считает обрыв полным телом.
+#[test]
+fn proxy_short_content_length_is_incomplete() {
+    let script = Scripted {
+        status: 200,
+        headers: vec![
+            ("Content-Type".into(), "application/json".into()),
+            ("Content-Length".into(), "10".into()),
+        ],
+        chunks: vec![(b"{}".to_vec(), Duration::ZERO)],
+        content_length: true,
+    };
+    let (p, _, _) = setup("short-content-length", vec![script]);
+    let key = p.key();
+    let s = TcpStream::connect(("127.0.0.1", p.port)).unwrap();
+    s.set_read_timeout(Some(IO_WAIT)).unwrap();
+    (&s).write_all(
+        format!(
+            "POST /k/{key}/claude/v1/messages/count_tokens HTTP/1.1\r\nHost: 127.0.0.1\r\n\
+                 Content-Length: 2\r\n\r\n{{}}"
+        )
+        .as_bytes(),
+    )
+    .unwrap();
+    let mut raw = Vec::new();
+    (&s).read_to_end(&mut raw).unwrap();
+    let text = String::from_utf8(raw).unwrap();
+    assert!(text.starts_with("HTTP/1.1 200 "), "{text}");
+    assert!(text.ends_with("\r\n\r\n{}"), "{text}");
+    log_with(&p, "тело сверху оборвалось");
 }
 
 /// §7.2, §10.1: сжатый ответ проходит без распаковки — gzip с `Content-Length` (тот же), zstd

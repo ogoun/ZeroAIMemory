@@ -54,7 +54,9 @@
   import { go, href } from '../lib/router';
   import { canWrite } from '../lib/spaceAccess.svelte';
   import { ALL_CHIP, TERM_CHIPS, chipEmpty, chipHas, chipsOf } from '../lib/statusChips';
+  import { teamInfo } from '../lib/teamApi';
   import JournalSplit from './JournalSplit.svelte';
+  import ShareTeamDialog from './ShareTeamDialog.svelte';
 
   interface Props {
     user: string;
@@ -121,6 +123,9 @@
 
   /** Окно «Новый термин» (правило Б). */
   let createOpen = $state(false);
+  let shareOpen = $state(false);
+  let canShare = $state(false);
+  teamInfo().then((t) => (canShare = t.enabled && t.can_propose), () => {});
   let cf = $state<TermFields>(EMPTY());
   let cConflicts = $state<Conflict[]>([]);
   /** Окно «Отозвать термин» (правило Б). */
@@ -537,6 +542,9 @@
   </JournalSplit>
 </section>
 
+{#if shareOpen && cur}
+  <ShareTeamDialog source={`t:${cur.id}`} title={cur.title} onclose={() => (shareOpen = false)} {onexpired} />
+{/if}
 <Prompt bind:ask />
 
 {#snippet termList()}
@@ -625,6 +633,9 @@
             {/if}
             <button type="button" class="danger" onclick={() => askDelete(c)} disabled={busy}>Удалить</button>
           </div>
+        {/if}
+        {#if canShare && space !== 'team' && c.status === 'active'}
+          <div class="row"><button type="button" onclick={() => (shareOpen = true)}>Предложить команде</button></div>
         {/if}
         <div class="card-notice"><Notice text={notice} /></div>
         {#if actionError}<p class="error" role="alert">{actionError}</p>{/if}

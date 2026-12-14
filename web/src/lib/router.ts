@@ -69,6 +69,8 @@ export type Route =
   | { name: 'audit' }
   | { name: 'purge' }
   | { name: 'adminworks' }
+  | { name: 'adminteam' }
+  | { name: 'team' }
   | { name: 'account' }
   | { name: 'mysolutions' }
   | { name: 'agentsetup' }
@@ -129,6 +131,7 @@ export function parse(hash: string): Route {
   if (parts.length === 1 && parts[0] === 'works') return { name: 'works', user: query?.get('user') || null };
   if (parts.length === 1 && parts[0] === 'models') return { name: 'models', user: query?.get('user') || null };
   if (parts.length === 1 && parts[0] === 'check') return { name: 'check' };
+  if (parts.length === 1 && parts[0] === 'team') return { name: 'team' };
   if ((parts.length === 1 || parts.length === 2) && parts[0] === 'proposals') {
     return { name: 'proposals', proposal: parts[1] ? dec(parts[1]) : null };
   }
@@ -142,6 +145,7 @@ export function parse(hash: string): Route {
     if (parts[1] === 'audit') return { name: 'audit' };
     if (parts[1] === 'purge') return { name: 'purge' };
     if (parts[1] === 'works') return { name: 'adminworks' };
+    if (parts[1] === 'team') return { name: 'adminteam' };
   }
   if (parts[0] === 'u' && parts[1]) {
     const user = dec(parts[1]);
@@ -196,6 +200,10 @@ export function href(r: Route): string {
       return '#/admin/purge';
     case 'adminworks':
       return '#/admin/works';
+    case 'adminteam':
+      return '#/admin/team';
+    case 'team':
+      return '#/team';
     case 'account':
       return '#/account';
     case 'mysolutions':

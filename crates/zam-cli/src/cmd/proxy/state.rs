@@ -153,7 +153,7 @@ impl SessionState {
         let tmp = dir.join(format!(".{hex16}.json.{}.{nanos}.tmp", std::process::id()));
         let written = private_options()
             .open(&tmp)
-            .and_then(|mut f| f.write_all(&bytes));
+            .and_then(|mut f| f.write_all(&bytes).and_then(|()| f.sync_all()));
         let replaced =
             written.and_then(|()| zam_core::fsx::rename_over(&tmp, &state_path(p, hex16)));
         if replaced.is_err() {

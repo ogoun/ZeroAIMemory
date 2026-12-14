@@ -177,6 +177,21 @@ fn not_found(raw: &str) -> ApiError {
     })
 }
 
+fn team_source() -> ApiError {
+    ApiError::CacheSource {
+        kind: "/problems/cache-team-source",
+        detail: "выжимку по знаниям команды не сохраняем — сохраните выжимку без них".into(),
+    }
+}
+
+async fn is_team_owner(st: &AppState, owner: Id) -> Result<bool, ApiError> {
+    Ok(st
+        .system
+        .team_user()
+        .await?
+        .is_some_and(|team| team.id == owner))
+}
+
 /// Цель по сырой ссылке в базе `db` (в том числе Human, удалённая): узел, запись, отчёт или
 /// Vault.
 enum Raw {
@@ -262,6 +277,9 @@ async fn resolve_source(
             Err(StoreError::NotFound) => return Err(not_found(raw)),
             Err(e) => return Err(e.into()),
         };
+        if matches!(at.role, Role::Team(_)) {
+            return Err(team_source());
+        }
         if at.owner != sc.owner {
             return Err(cross_db(raw));
         }
@@ -284,7 +302,7 @@ async fn resolve_source(
         other => other,
     };
     // база кэша — целиком, кроме участника: ему видно только пространство решения
-    let member = matches!(sc.role, Role::Member(_));
+    let member = matches!(sc.role, Role::Member(_) | Role::Team(_));
     let (me, own) = user_db(st, p, headers).await?;
     let mut dbs: Vec<(Id, Db)> = Vec::new();
     if !member {
@@ -301,6 +319,9 @@ async fn resolve_source(
             Raw::Report => return Err(forbidden_source(raw)),
             Raw::Target(_, sp) if sp.kind == SpaceKind::Human => {
                 return Err(forbidden_source(raw));
+            }
+            Raw::Target(..) if is_team_owner(st, *owner).await? => {
+                return Err(team_source());
             }
             Raw::Target(t, sp) if *owner == sc.owner && !member => {
                 // источник вне области токена (M8.2 §1.2) — 403 `token-scope`, как его чтение
@@ -332,6 +353,7 @@ async fn resolve_source(
         },
     };
     match found {
+        Ok((owner, _, _)) if is_team_owner(st, owner).await? => Err(team_source()),
         Ok((owner, space, kind)) if owner == sc.owner && space == sc.space.id => {
             Ok(TargetRef { kind, id })
         }
@@ -361,7 +383,7 @@ async fn attachment_source(
         return Ok(None);
     };
     let (me, own) = user_db(st, p, headers).await?;
-    let member = matches!(sc.role, Role::Member(_));
+    let member = matches!(sc.role, Role::Member(_) | Role::Team(_));
     let mut dbs: Vec<(&Db, Option<Id>)> = vec![(&sc.db, member.then_some(sc.space.id))];
     if me.id != sc.owner {
         dbs.push((&own, None));
@@ -396,7 +418,7 @@ pub(crate) async fn cache_space(
 
 /// Пространства, видимые запросу в базе кэша: участнику — только решение.
 fn visible_spaces(sc_role: Role, space: &Space) -> Option<Vec<Id>> {
-    matches!(sc_role, Role::Member(_)).then(|| vec![space.id])
+    matches!(sc_role, Role::Member(_) | Role::Team(_)).then(|| vec![space.id])
 }
 
 /// Пространства, видимые запросу `p` в базе кэша `db` с источниками выжимок: участнику — только

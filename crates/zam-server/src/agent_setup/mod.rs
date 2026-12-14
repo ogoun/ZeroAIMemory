@@ -320,8 +320,9 @@ pub const CODEX_TOOLS: &str = "Bash|apply_patch|spawn_agent|wait_agent|wait";
 /// команды, как у Claude Code; с M8.8 — запуск субагента `Agent` (очередь заданий: задача
 /// субагента для его итога; пакет `SubagentStart` до субагента Kimi не доходит). `Task` — имя
 /// того же инструмента у Claude Code до `Agent`: клиент принимает оба, лишнее имя ничего не стоит
-/// **[решение исполнителя M8.8]**.
-pub const KIMI_PRE_TOOL: &str = "^(Write|Edit|Bash|Agent|Task)$";
+/// **[решение исполнителя M8.8]**. `Read`/`Grep`/`Glob` нужны защите от повторного обзора после
+/// пакета восстановления; без него хук не блокирует вызовы.
+pub const KIMI_PRE_TOOL: &str = "^(Write|Edit|Bash|Read|Grep|Glob|Agent|Task)$";
 /// Matcher `PostToolUse` Kimi Code: чтение и правки файлов, команды и запись в память через MCP
 /// (имена MCP у Kimi — `mcp__<сервер>__<инструмент>`, как у Claude Code); с M8.7 (§4.2) — и
 /// `memory_update_entry`, `memory_write`, как у Claude Code; с M8.8 — и делегирование
@@ -663,11 +664,13 @@ pub fn init_cmd(c: &InitCmd<'_>) -> Value {
     json!({"linux": init_line(c, sh_quote), "windows": init_line(c, ps_quote)})
 }
 
-/// Полный протокол (`GET /agent-guide`).
-pub fn guide(lang: Lang) -> &'static str {
-    match lang {
-        Lang::Ru => templates::GUIDE_RU,
-        Lang::En => templates::GUIDE_EN,
+/// Протокол (`GET /agent-guide`): полный по умолчанию, краткий для `zam guide`.
+pub fn guide(lang: Lang, brief: bool) -> &'static str {
+    match (lang, brief) {
+        (Lang::Ru, false) => templates::GUIDE_RU,
+        (Lang::En, false) => templates::GUIDE_EN,
+        (Lang::Ru, true) => templates::GUIDE_BRIEF_RU,
+        (Lang::En, true) => templates::GUIDE_BRIEF_EN,
     }
 }
 

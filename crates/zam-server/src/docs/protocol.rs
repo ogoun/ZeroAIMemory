@@ -22,6 +22,7 @@ use std::borrow::Cow;
 use std::io::{self, Read, Write};
 
 use serde::{Deserialize, Serialize};
+use zam_docs::ocr::OcrTimings;
 use zam_docs::{DocError, DocKind, Extracted, Limits, Locator, SheetPage, Unit};
 use zam_markdown::SourceHtml;
 
@@ -203,6 +204,15 @@ pub enum Request<'a> {
         #[serde(borrow)]
         bytes: Cow<'a, str>,
     },
+    /// Пакет страниц OCR. Файл читается процессом по пути, а не передаётся в кадре.
+    Ocr {
+        kind: String,
+        path: String,
+        sha256: String,
+        size: u64,
+        pages: Vec<u32>,
+        budget_ms: u64,
+    },
     /// Проверка: процесс жив; загружен ли pdfium.
     Ping,
     /// Тест: аварийное завершение процесса.
@@ -272,6 +282,7 @@ pub struct WireExtracted {
     pub kind: String,
     pub units: Vec<WireUnit>,
     pub warnings: Vec<String>,
+    pub scan_pages: Vec<u32>,
     pub ocr_needed: bool,
 }
 
@@ -289,6 +300,7 @@ impl From<Extracted> for WireExtracted {
                 })
                 .collect(),
             warnings: x.warnings,
+            scan_pages: x.scan_pages,
             ocr_needed: x.ocr_needed,
         }
     }
@@ -315,6 +327,7 @@ impl TryFrom<WireExtracted> for Extracted {
             kind,
             units,
             warnings: x.warnings,
+            scan_pages: x.scan_pages,
             ocr_needed: x.ocr_needed,
         })
     }
@@ -426,9 +439,37 @@ pub fn parse_kind(s: &str) -> Option<DocKind> {
         DocKind::Ods,
         DocKind::Csv,
         DocKind::Text,
+        DocKind::Image,
+        DocKind::Tiff,
     ]
     .into_iter()
     .find(|k| k.as_str() == s)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct WireOcrPage {
+    pub no: u32,
+    pub state: String,
+    #[serde(default)]
+    pub text: String,
+    /// Текст до выравнивания алфавитов — для воспроизводимого замера качества.
+    #[serde(default)]
+    pub raw_text: String,
+    #[serde(default)]
+    pub timings: OcrTimings,
+    #[serde(default)]
+    pub reason: Option<String>,
+    pub confidence: f32,
+    pub angle: u32,
+    pub ms: u64,
+    #[serde(default)]
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct WireOcrBatch {
+    pub pages: Vec<WireOcrPage>,
+    pub rest: bool,
 }
 
 /// Ответ рабочего процесса.
@@ -450,6 +491,8 @@ pub enum Response {
     Html(WireHtml),
     /// Импорт документа: Markdown или отказ.
     Markdown(WireMarkdown),
+    /// Пакет страниц OCR.
+    Ocr(WireOcrBatch),
     /// `pdfium` — `None`, если библиотека загружена, иначе причина.
     Pong {
         pdfium: Option<String>,
@@ -614,6 +657,7 @@ mod tests {
                 text: "t".into(),
             }],
             warnings: vec!["truncated: max_pages".into()],
+            scan_pages: vec![3],
             ocr_needed: true,
         };
         let w = WireExtracted::from(x.clone());

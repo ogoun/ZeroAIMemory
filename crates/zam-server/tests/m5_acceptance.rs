@@ -496,7 +496,7 @@ async fn hostile_files_contained() {
     for h in &set {
         upload(a, &tok, &node, h.file, &h.data).await;
     }
-    // картинка под именем PDF — не документ (`unsupported`), не неудача
+    // картинка под именем PDF — документ для OCR; без OCR извлечение завершено, распознавание недоступно
     upload(a, &tok, &node, "fake.pdf", b"\x89PNG\r\n\x1a\n0000000000").await;
     let got = wait_settled(a, user, &node, set.len() + 1).await;
     let mut report = Vec::new();
@@ -530,8 +530,22 @@ async fn hostile_files_contained() {
         );
     }
     eprintln!("враждебные файлы: {report:#?}");
-    let fake = got.iter().find(|d| d.filename == "fake.pdf").unwrap();
-    assert_eq!(fake.extract_state, ExtractState::Unsupported, "{fake:?}");
+    until("OCR fake.pdf недоступен", LIMIT, async || {
+        docs_of(a, user, &node).await.iter().any(|doc| {
+            doc.filename == "fake.pdf" && doc.ocr_state.as_deref() == Some("unavailable")
+        })
+    })
+    .await;
+    let settled = docs_of(a, user, &node).await;
+    let fake = settled.iter().find(|d| d.filename == "fake.pdf").unwrap();
+    assert_eq!(fake.extract_state, ExtractState::Done, "{fake:?}");
+    assert!(fake.ocr_needed, "{fake:?}");
+    assert_eq!(fake.ocr_state.as_deref(), Some("unavailable"), "{fake:?}");
+    assert_eq!(
+        fake.ocr_error.as_deref(),
+        Some("ocr_unavailable"),
+        "{fake:?}"
+    );
     // неудачи — в `failed_items` с причиной
     let s = index_status(a).await;
     let items = s["failed_items"].as_array().unwrap();

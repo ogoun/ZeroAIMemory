@@ -116,7 +116,7 @@ pub struct AppState {
     /// Разрешения на большие тела запросов (`POST /entries` с отчётом MCP, `/mcp`; M5.5).
     pub big_bodies: api::big_body::BigBodies,
     /// Версии компонентов `/health.components` (M7.4 §7.6 п. 4): версия внешнего Qdrant —
-    /// узнаётся фоном при старте ([`api::health::probe_external_qdrant`]).
+    /// узнаётся фоном при старте (`api::health::probe_external_qdrant`).
     pub components: Arc<api::health::Components>,
     /// Карта кода (M5.6 §7): пересчёты рангов (single-flight на решение), слоты и кэш входов
     /// ранжирования с фокусом.
@@ -189,7 +189,7 @@ impl AppState {
         self.preprocess_default.get()
     }
 
-    /// Новое умолчание справки (`PATCH /admin/settings`, [`DefaultFlag::set`]). Возвращает
+    /// Новое умолчание справки (`PATCH /admin/settings`, `DefaultFlag::set`). Возвращает
     /// прежнее значение.
     pub async fn set_preprocess_default(&self, to: bool) -> Result<bool, zam_store::StoreError> {
         self.preprocess_default
@@ -206,7 +206,7 @@ impl AppState {
         self.proxy_default.get()
     }
 
-    /// Новое умолчание посредника памяти (`PATCH /admin/settings`, [`DefaultFlag::set`]).
+    /// Новое умолчание посредника памяти (`PATCH /admin/settings`, `DefaultFlag::set`).
     /// Возвращает прежнее значение.
     pub async fn set_proxy_default(&self, to: bool) -> Result<bool, zam_store::StoreError> {
         self.proxy_default
@@ -370,7 +370,7 @@ pub async fn os_stop_signals() {
 
 /// Умолчание администратора — строка `settings` с bool и её значение в памяти: справка локальной
 /// модели (M8.10 §17.5), посредник памяти (M9.1 §6.1). Значение — для чтения без замка
-/// (`/recall`, `/agent-setup`), замок — для записи строки вместе со значением ([`Self::set`]).
+/// (`/recall`, `/agent-setup`), замок — для записи строки вместе со значением (`Self::set`).
 /// Общий тип вместо копии для посредника **[решение исполнителя M9.1]**.
 #[derive(Debug, Default)]
 pub struct DefaultFlag {
@@ -609,11 +609,24 @@ pub(crate) async fn finish(p: Prepared) -> anyhow::Result<(Router, AppState, Boo
     bootstrap::register_solutions(&system, &users).await;
     let index = Arc::new(IndexRuntime::start(&cfg, ml, early_sup, &system, &users).await);
     // вложения извлекаются и без модели (FTS): конвейер не зависит от воркера индекса
-    let docs = Arc::new(crate::docs::DocIndexer::start(
+    let mut ocr_reason =
+        (!cfg.ocr.enabled || cfg.ocr.workers == 0).then(|| "ocr_disabled".to_string());
+    let ocr = match crate::docs::ocr_runtime(&cfg) {
+        Ok(runtime) => runtime,
+        Err(e) => {
+            tracing::warn!(error = %e, "OCR недоступен; остальные документы разбираются");
+            ocr_reason = Some(e);
+            None
+        }
+    };
+    let docs = Arc::new(crate::docs::DocIndexer::start_with_ocr_reason(
         &cfg.docs,
         system.clone(),
         users.clone(),
         data_dir.blobs_dir(),
+        ocr,
+        ocr_reason,
+        cfg.limits.note_max_bytes as u64,
     ));
     let previews = Arc::new(crate::docs::Previews::new(
         &cfg.docs,

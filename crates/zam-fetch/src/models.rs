@@ -26,6 +26,7 @@ pub enum ModelRole {
     /// Эталон качества (fp32) для `cargo xtask eval --quality-gate`: эмбеддер, но не для
     /// пользователя — не входит в `zam-models`, `zam-server models fetch` его не ставит.
     Reference,
+    Ocr,
 }
 
 /// Устройство, для которого предназначен вариант модели.
@@ -67,6 +68,11 @@ pub struct ModelEntry {
     /// Загрузка только с явным согласием с лицензией (`--accept-nc-license`).
     #[serde(default)]
     pub requires_license_ack: bool,
+    #[serde(default)]
+    pub in_server: bool,
+    pub extends: Option<String>,
+    #[serde(default)]
+    pub license_files: Vec<String>,
     pub files: Vec<ModelFile>,
     pub spec: ManifestSpec,
 }
@@ -95,8 +101,24 @@ pub struct ManifestSpec {
     /// Файл sparse-головы из `files`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sparse_head: Option<String>,
+    #[serde(default, skip_serializing_if = "is_zero")]
     pub max_tokens_passage: usize,
+    #[serde(default, skip_serializing_if = "is_zero")]
     pub max_tokens_query: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub det_thresh: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub det_box_thresh: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub det_unclip: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub det_max_side: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rec_height: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rec_min_width: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rec_pad: Option<f64>,
     /// Активации квантуются динамически по всему тензору (`DynamicQuantizeLinear`):
     /// соседи по батчу меняют вектор, поэтому zam-ml прогоняет такие модели по одному тексту.
     #[serde(default, skip_serializing_if = "is_false")]
@@ -107,6 +129,10 @@ fn is_false(b: &bool) -> bool {
     !*b
 }
 
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
 /// Содержимое `<models_dir>/<id>/model.toml`, которое читает zam-ml.
 #[derive(Serialize)]
 struct ModelSpecFile<'a> {
@@ -115,6 +141,8 @@ struct ModelSpecFile<'a> {
     role: ModelRole,
     /// cpu | gpu | any: CPU-вариант zam-ml не запускает на GPU.
     device: ModelDevice,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    extends: Option<&'a str>,
     #[serde(flatten)]
     spec: &'a ManifestSpec,
 }
@@ -267,6 +295,12 @@ impl ModelEntry {
                 "эталон (role = \"reference\") не входит в zam-models: bundle = false".into(),
             );
         }
+        if self.in_server && (self.role != ModelRole::Ocr || self.bundle) {
+            return Err("in_server = true допустимо только у OCR с bundle = false".into());
+        }
+        if self.role != ModelRole::Ocr && (self.in_server || self.extends.is_some()) {
+            return Err("in_server и extends относятся только к role = ocr".into());
+        }
         if self.files.is_empty() {
             return Err("пустой список files".into());
         }
@@ -287,9 +321,24 @@ impl ModelEntry {
             }
             paths.push(&f.path);
         }
-        for need in ["model.onnx", "tokenizer.json"] {
-            if !paths.contains(&need) {
+        let required: &[&str] = if self.role == ModelRole::Ocr {
+            if self.extends.is_some() {
+                &["rec.onnx", "rec.yml"]
+            } else {
+                &["det.onnx", "rec.onnx", "rec.yml"]
+            }
+        } else {
+            &["model.onnx", "tokenizer.json"]
+        };
+        for need in required {
+            if !paths.contains(need) {
                 return Err(format!("в files нет обязательного файла {need}"));
+            }
+        }
+        for need in &self.license_files {
+            check_plain_name("license_files", need)?;
+            if !paths.contains(&need.as_str()) {
+                return Err(format!("license_files '{need}' не найден среди files"));
             }
         }
         let s = &self.spec;
@@ -298,7 +347,7 @@ impl ModelEntry {
         {
             return Err(format!("sparse_head '{h}' не найден среди files"));
         }
-        if s.max_tokens_passage == 0 || s.max_tokens_query == 0 {
+        if self.role != ModelRole::Ocr && (s.max_tokens_passage == 0 || s.max_tokens_query == 0) {
             return Err("max_tokens_passage и max_tokens_query должны быть больше нуля".into());
         }
         match self.role {
@@ -317,6 +366,27 @@ impl ModelEntry {
                     );
                 }
             }
+            ModelRole::Ocr => {
+                if self.extends.is_none()
+                    && [s.det_thresh, s.det_box_thresh, s.det_unclip, s.rec_pad]
+                        .into_iter()
+                        .any(|v| v.is_none())
+                {
+                    return Err(
+                        "у базового OCR нужны det_thresh, det_box_thresh, det_unclip и rec_pad"
+                            .into(),
+                    );
+                }
+                if self.extends.is_none()
+                    && (s.det_max_side.is_none()
+                        || s.rec_height.is_none()
+                        || s.rec_min_width.is_none())
+                {
+                    return Err(
+                        "у базового OCR нужны det_max_side, rec_height и rec_min_width".into(),
+                    );
+                }
+            }
         }
         Ok(())
     }
@@ -332,6 +402,7 @@ impl ModelEntry {
             id: &self.id,
             role: self.role,
             device: self.device,
+            extends: self.extends.as_deref(),
             spec: &self.spec,
         })
         .map_err(|e| FetchError::Invalid(format!("описатель модели {}: {e}", self.id)))?;
@@ -793,7 +864,10 @@ max_tokens_query = 8
                 "bge-m3-fp32",
                 "minilm-l6-int8",
                 "bge-reranker-v2-m3",
-                "jina-reranker-v2"
+                "jina-reranker-v2",
+                "ppocr-ru",
+                "ppocr-ru-medium",
+                "ppocr-ru-paddle"
             ]
         );
         let jina = m.get("jina-reranker-v2").unwrap();
@@ -812,6 +886,15 @@ max_tokens_query = 8
         assert_eq!(test[0].spec.dim, Some(384));
         assert_eq!(m.get("bge-m3-int8").unwrap().spec.dim, Some(1024));
         assert_eq!(m.get("bge-m3-fp16").unwrap().device, ModelDevice::Gpu);
+        let ocr = m.get("ppocr-ru").unwrap();
+        assert!(ocr.in_server && !ocr.bundle);
+        assert_eq!(ocr.role, ModelRole::Ocr);
+        assert_eq!(ocr.license_files, ["NOTICE"]);
+        assert_eq!(ocr.spec.rec_pad, Some(1.5));
+        assert_eq!(
+            m.get("ppocr-ru-medium").unwrap().extends.as_deref(),
+            Some("ppocr-ru")
+        );
         // fp32-эталон BAAI — только для eval: вне zam-models и набора по умолчанию
         let fp32 = m.get("bge-m3-fp32").unwrap();
         assert_eq!(fp32.role, ModelRole::Reference);

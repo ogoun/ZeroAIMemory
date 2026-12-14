@@ -39,7 +39,7 @@ const FEATURE_SUBTASKS: &str = "task_subtasks";
 /// вернул бы все задачи.
 const OLD_SERVER_SUBTASKS: &str =
     "сервер не поддерживает подзадачи (--parent, --top): обновите zam-server";
-/// Строк подзадач в карточке; дальше — «… и ещё N: zam task list --parent k:<id>».
+/// Строк подзадач в карточке; дальше — «… и ещё N: zam task list --parent `k:<id>`».
 const CARD_SUBTASKS_MAX: usize = 50;
 
 /// Прогресс сводки подзадач `{total, done, dropped}` — «done/(total − dropped)» (M7 §5.4 п. 2:
@@ -110,7 +110,7 @@ fn subtask_head(e: &Value, now: i64) -> String {
 /// Сводка и строки подзадач общей задачи (M7 §5.4 п. 4): «подзадачи: 8/13 (в работе 2, открыто
 /// 2, заблокировано 1, снято 1)» (все сняты — «подзадачи: снято N»), затем до
 /// [`CARD_SUBTASKS_MAX`] строк `k:<id> [статус] «заголовок»` в порядке шагов и «… и ещё N: zam
-/// task list --parent k:<id>». Сводки нет — пусто.
+/// task list --parent `k:<id>`». Сводки нет — пусто.
 fn subtask_list(e: &Value) -> String {
     let s = &e["subtasks"];
     let Some(total) = s["total"].as_u64() else {
@@ -378,6 +378,20 @@ pub fn status_body(
     b
 }
 
+fn status_line(e: &Value) -> String {
+    let mut out = format!(
+        "k:{} [{}] · rev{}",
+        e["id"].as_str().unwrap_or("?"),
+        e["status"].as_str().unwrap_or("?"),
+        e["rev"].as_i64().unwrap_or(0)
+    );
+    if let Some(next) = e["data"]["next_step"].as_str().filter(|s| !s.is_empty()) {
+        out.push_str(" · далее: ");
+        out.push_str(next);
+    }
+    out
+}
+
 /// `zam task status`.
 pub fn status(
     ctx: &Ctx,
@@ -386,6 +400,7 @@ pub fn status(
     next: Option<&str>,
     blocked_by: Option<&str>,
     reason: Option<&str>,
+    verbose: bool,
 ) -> Result<(), CliError> {
     let id = bare_id(id);
     let rev = get_task(ctx, id)?["rev"]
@@ -414,7 +429,8 @@ pub fn status(
     if ctx.json {
         return emit_json(&e);
     }
-    emit(format!("{}\n", line(&e)).as_bytes())
+    let text = if verbose { line(&e) } else { status_line(&e) };
+    emit(format!("{text}\n").as_bytes())
 }
 
 /// `zam task claim`.
@@ -471,6 +487,12 @@ mod tests {
             line(&e),
             "01A [blocked] «Миграция» · далее: дождаться ревью · блокер: ревью"
         );
+        assert_eq!(
+            status_line(&e),
+            "k:01A [blocked] · rev3 · далее: дождаться ревью"
+        );
+        let without_next = json!({"id": "01C", "rev": 8, "status": "done", "data": {}});
+        assert_eq!(status_line(&without_next), "k:01C [done] · rev8");
         let c = card(&e, 0);
         assert!(c.contains("rev3"), "{c}");
         assert!(

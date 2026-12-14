@@ -570,6 +570,9 @@
   /** Метка роли решения: своё (общее — с участниками) или чужое с режимом и владельцем. */
   function roleTags(s: Space): { text: string; title: string }[] {
     if (s.kind !== 'solution') return [];
+    if (s.role === 'team') {
+      return [{ text: s.team_role === 'moderate' ? 'модерируете' : s.team_role === 'write' ? 'предлагаете' : 'читаете', title: 'Ваша роль в общей памяти команды' }];
+    }
     if (s.role === 'member') {
       const owner = s.owner?.name ?? s.owner?.id ?? '?';
       const access = s.access ?? '?';

@@ -137,7 +137,7 @@ fn regex_cache() -> &'static Mutex<HashMap<String, Option<regex::Regex>>> {
 
 /// `error_regex` триггера совпал с текстом ошибки. Шаблон компилируется с тем же пределом
 /// размера, что при проверке триггера, один раз на процесс (кэш по тексту шаблона, до
-/// [`REGEX_CACHE_MAX`]); некорректный шаблон не совпадает ни с чем.
+/// `REGEX_CACHE_MAX`); некорректный шаблон не совпадает ни с чем.
 pub fn error_regex_matches(pattern: &str, text: &str) -> bool {
     let re = {
         let mut cache = regex_cache()
@@ -162,13 +162,13 @@ pub fn error_regex_matches(pattern: &str, text: &str) -> bool {
     re.is_some_and(|r| r.is_match(text))
 }
 
-/// Слова нормализованной ошибки для покрытия: буквенно-цифровые от [`MIN_TERM_CHARS`]
+/// Слова нормализованной ошибки для покрытия: буквенно-цифровые от `MIN_TERM_CHARS`
 /// символов, в нижнем регистре, без повторов, не больше 32 (как в запросе FTS).
 pub fn error_terms(normalized: &str) -> Vec<String> {
     terms_of(normalized.split(|c: char| !c.is_alphanumeric()))
 }
 
-/// Слова для покрытия из последовательности слов: от [`MIN_TERM_CHARS`] символов, в нижнем
+/// Слова для покрытия из последовательности слов: от `MIN_TERM_CHARS` символов, в нижнем
 /// регистре, без повторов, не больше [`MAX_TERMS`].
 fn terms_of<'a>(words: impl Iterator<Item = &'a str>) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();

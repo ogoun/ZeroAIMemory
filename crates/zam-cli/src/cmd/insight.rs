@@ -183,6 +183,7 @@ pub struct Fields<'a> {
 pub struct Log<'a> {
     pub fields: Fields<'a>,
     pub scope: Option<&'a str>,
+    pub share_reason: Option<&'a str>,
     pub force: bool,
     pub supersedes: Option<&'a str>,
     /// Ревизия замещаемой записи (`supersedes_rev`), с которой прочитан текст с метками
@@ -383,7 +384,19 @@ pub fn log(ctx: &Ctx, o: &Log) -> Result<(), CliError> {
     if super::log::BODY_REQUIRED_KINDS.contains(&kind) {
         super::log::require_body(text)?;
     }
-    let global = o.scope == Some("global");
+    let team = o.scope == Some("team");
+    let share_reason = if team {
+        Some(
+            o.share_reason
+                .filter(|r| !r.trim().is_empty())
+                .ok_or_else(|| {
+                    CliError::input("--scope team требует --share-reason (20–2000 символов)")
+                })?,
+        )
+    } else {
+        None
+    };
+    let global = matches!(o.scope, Some("global" | "team"));
     let space = if global {
         body["scope"] = json!("global");
         "knowledge".to_string()
@@ -411,7 +424,13 @@ pub fn log(ctx: &Ctx, o: &Log) -> Result<(), CliError> {
     if !o.fields.triggers.is_empty() || o.supersedes.is_some() {
         triggers_changed();
     }
-    with_certainty_note(&o.fields, &e, || emit_entry(ctx, &e, created))
+    with_certainty_note(&o.fields, &e, || {
+        if let Some(reason) = share_reason {
+            super::team::share_created(ctx, &e, created, reason)
+        } else {
+            emit_entry(ctx, &e, created)
+        }
+    })
 }
 
 /// Набор действующих триггеров изменился записью через `zam` (`log insight` с `--trigger` или

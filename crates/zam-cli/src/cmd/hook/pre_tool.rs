@@ -1,5 +1,7 @@
-//! `zam hook pre-tool` (`PreToolUse`, matcher `Write|Edit|Bash`; ≤ 5 мс сопоставление, ≤ 50 мс
-//! процесс; §10.3) — **только локально, без сети**:
+//! `zam hook pre-tool` (`PreToolUse`, matcher у Kimi Code — `Write|Edit|Bash|Read|Grep|Glob|
+//! Agent|Task`; ≤ 5 мс сопоставление, ≤ 50 мс процесс; §10.3) — **только локально, без сети**.
+//! После непустого пакета восстановления Kimi повторный общий обзор `Read`/`Grep`/`Glob`
+//! блокируется до первого `Write`/`Edit`/`Bash`; новый запрос человека снимает эту защиту:
 //!
 //! - `file_glob` — по `tool_input.file_path` (у NotebookEdit — `notebook_path`) относительно
 //!   корня (`/` как разделитель, `.` и `..` нормализуются; вне корня — не сопоставляется); на
@@ -131,6 +133,21 @@ pub fn run(env: &Env, inp: &Input, s: &Settings) -> Output {
     let tool = inp.str("tool_name").unwrap_or_default();
     let hints_on = s.on(Kind::PreTool);
     let parent = inp.session_id.as_deref();
+    if deferred::recovery_pending(env, parent) {
+        match tool {
+            "Read" | "Grep" | "Glob" => {
+                return Output::Block {
+                    reason: "Пакет восстановления уже выдан. Выполните его конкретный next_step через Write, Edit или Bash либо назовите препятствие; повторный общий обзор запрещён.".into(),
+                };
+            }
+            "Write" | "Edit" | "Bash" => {
+                if let Some(id) = parent {
+                    deferred::clear_recovery(env, id);
+                }
+            }
+            _ => {}
+        }
+    }
     if is_spawn_tool(tool) {
         queue_spawn(env, inp, s, parent);
     }
@@ -380,6 +397,7 @@ mod tests {
             agent_ms: None,
             stale: Vec::new(),
             raised: Vec::new(),
+            compact_prompt: None,
             start_hooks: None,
             inject: false,
             proxy_note: None,

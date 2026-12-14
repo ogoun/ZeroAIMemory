@@ -306,8 +306,14 @@ fn init_creates_solution_block_hooks_mcp() {
         "токен в выводе"
     );
 
-    // zam без флагов находит сервер (блок) и токен (домашний конфиг); полный протокол
+    // zam без флагов находит сервер (блок) и токен (домашний конфиг); по умолчанию — краткий
+    // протокол, полный — явным `--full`.
     let o = p.cmd().arg("guide").output().unwrap();
+    ok(&o);
+    assert!(out(&o).contains("краткий протокол"), "{}", out(&o));
+    assert!(out(&o).contains("zam guide --full"), "{}", out(&o));
+    assert!(!out(&o).contains("memory_cache_put"), "{}", out(&o));
+    let o = p.cmd().args(["guide", "--full"]).output().unwrap();
     ok(&o);
     assert!(out(&o).contains("memory_cache_put"), "{}", out(&o));
     let o = p.cmd().arg("status").output().unwrap();
@@ -2952,6 +2958,42 @@ fn init_compact_claude_and_codex() {
     assert_ne!(o.status.code(), Some(0), "{}", err(&o));
     assert!(err(&o).contains("порог сжатия"), "{}", err(&o));
     assert_eq!(p.snapshot(), before);
+}
+
+/// Пользовательская инструкция Codex сохраняется, пороги обновляются независимо от неё, а stdout
+/// объясняет, как вернуться на текст zam.
+#[test]
+fn init_compact_codex_custom_prompt_stays() {
+    let (url, tok) = start("compact-custom");
+    let p = Proj::new("compact-custom", &url, &tok);
+    std::fs::create_dir_all(p.repo.join(".codex")).unwrap();
+    std::fs::write(
+        p.repo.join(".codex/config.toml"),
+        "model_auto_compact_token_limit = 120000\n\
+         model_post_turn_compact_threshold_percent = 24\n\
+         compact_prompt = \"Моя инструкция\"\n",
+    )
+    .unwrap();
+    let o = p.init(&["--agent", "codex", "--compact", "200k", "--yes"], "");
+    ok(&o);
+    let doc: toml::Table = toml::from_str(&p.read(".codex/config.toml")).unwrap();
+    assert_eq!(doc["compact_prompt"].as_str(), Some("Моя инструкция"));
+    assert_eq!(
+        doc["model_auto_compact_token_limit"].as_integer(),
+        Some(200_000)
+    );
+    assert_eq!(
+        doc["model_post_turn_compact_threshold_percent"].as_integer(),
+        Some(40)
+    );
+    assert!(
+        out(&o).contains(
+            "compact_prompt — свой текст, оставлен; чтобы поставить текст zam, удалите ключ и \
+             повторите"
+        ),
+        "{}",
+        out(&o)
+    );
 }
 
 /// M8.9, волна правок стыков, W7.3: `zam init --agent kimi` и ссылки. `config.toml` — ссылка на

@@ -46,7 +46,7 @@ enum Cmd {
     /// Экспорт пространства в архив .zip (заметки .md, вложения, журналы, связи, история) или
     /// одной заметки в .md/.pdf: zam export <[space:]path | n:id> --format md|pdf -o <файл>
     Export {
-        /// Заметка: [space:]path или n:<id> — выгрузить её одну (без неё — архив пространства)
+        /// Заметка: [space:]path или n:`<id>` — выгрузить её одну (без неё — архив пространства)
         note: Option<String>,
         /// Формат заметки: md (текст как сохранён) или pdf; без флага — по расширению -o
         #[arg(long, value_parser = ["md", "pdf"], requires = "note")]
@@ -163,7 +163,7 @@ enum Cmd {
         /// Пачка: явный фокус — оглавление, ближайшие к запросу листы, «[пропущено: путь · ~N t]»
         #[arg(long, value_name = "ЗАПРОС")]
         focus: Option<String>,
-        /// Пачка: r<rev>:S-E — байты ревизии, адрес «[пропущено: range:r<rev>:S-E …]» фокуса
+        /// Пачка: r`<rev>`:S-E — байты ревизии, адрес «[пропущено: range:r`<rev>`:S-E …]» фокуса
         #[arg(long, value_name = "rREV:S-E")]
         range: Option<String>,
         #[command(flatten)]
@@ -215,6 +215,12 @@ enum Cmd {
         /// Во всех решениях
         #[arg(long)]
         all: bool,
+        /// Не включать общую память команды
+        #[arg(long, conflicts_with = "team_only")]
+        no_team: bool,
+        /// Искать только в общей памяти команды
+        #[arg(long, conflicts_with_all = ["no_team", "all"])]
+        team_only: bool,
         /// Режим выдачи
         #[arg(long, default_value = "brief", value_parser = ["brief", "chunks", "notes"])]
         mode: String,
@@ -259,6 +265,18 @@ enum Cmd {
     Attach {
         target: String,
         file: PathBuf,
+        /// Распознать документ и вывести Markdown вместо ссылки
+        #[arg(long)]
+        recognize: bool,
+        /// Сохранить исходный файл вложением
+        #[arg(long)]
+        keep_original: bool,
+        /// Добавить распознанный Markdown в заметку по готовности
+        #[arg(long)]
+        append: bool,
+        /// Не ждать распознавания, напечатать id задания
+        #[arg(long)]
+        no_wait: bool,
         #[command(flatten)]
         common: Common,
     },
@@ -267,6 +285,11 @@ enum Cmd {
     Docs {
         #[command(subcommand)]
         cmd: DocsCmd,
+    },
+    /// Задания распознавания документов, созданные `zam attach --recognize`
+    Recognize {
+        #[command(subcommand)]
+        cmd: RecognizeCmd,
     },
     /// Отчёт для пользователя: Markdown-файл с картинками и файлами по относительным ссылкам
     /// (журнал «Отчёты» в WebUI); неизменяем — повтор = новый отчёт; печатает ссылку
@@ -331,6 +354,13 @@ enum Cmd {
         #[command(subcommand)]
         cmd: RulesCmd,
     },
+    /// Общая память команды: состояние, предложение записи, свои предложения
+    Team {
+        #[command(subcommand)]
+        cmd: Option<TeamCmd>,
+        #[command(flatten)]
+        common: Common,
+    },
     /// Словарь домена: список терминов «имя — определение» или карточка по имени или псевдониму
     Glossary {
         /// Имя или псевдоним термина (без него — весь список)
@@ -383,7 +413,7 @@ enum Cmd {
     /// `rm EDGE-ID` — удалить явную связь
     #[command(alias = "memory_link")]
     Link {
-        /// SRC TYPE DST или rm EDGE-ID; SRC и DST — n:<id>, e:<id> (i:/c:/r:/t:/k:/q:)
+        /// SRC TYPE DST или rm EDGE-ID; SRC и DST — n:`<id>`, e:`<id>` (i:/c:/r:/t:/k:/q:)
         /// или [space:]path
         #[arg(required = true, num_args = 2..=3, value_names = ["SRC|rm", "TYPE|EDGE-ID", "DST"])]
         args: Vec<String>,
@@ -392,7 +422,7 @@ enum Cmd {
     },
     /// Связи узла или записи: исходящие (→) и обратные (←); file:<путь> — что известно о файле
     Links {
-        /// n:<id>, e:<id> (i:/c:/r:/t:/k:/q:), [space:]path или file:<путь>
+        /// n:`<id>`, e:`<id>` (i:/c:/r:/t:/k:/q:), [space:]path или file:<путь>
         target: String,
         #[command(flatten)]
         common: Common,
@@ -481,11 +511,14 @@ enum Cmd {
         #[command(flatten)]
         common: Common,
     },
-    /// Полный протокол работы агента с памятью (Markdown)
+    /// Краткий протокол работы агента с памятью (Markdown)
     Guide {
         /// Язык
         #[arg(long, default_value = "ru", value_parser = ["ru", "en"])]
         lang: String,
+        /// Полный протокол вместо краткого
+        #[arg(long)]
+        full: bool,
         #[command(flatten)]
         common: Common,
     },
@@ -534,7 +567,7 @@ enum Cmd {
         #[command(subcommand)]
         cmd: cmd::code::CodeCmd,
     },
-    /// Посредник памяти между агентами и API модели (127.0.0.1, порт [proxy] port — 7811)
+    /// Посредник памяти между агентами и API модели (127.0.0.1, порт `[proxy]` port — 7811)
     Proxy {
         #[command(subcommand)]
         cmd: cmd::proxy::ProxyCmd,
@@ -567,7 +600,7 @@ enum DocsCmd {
         /// Файлы (до 50)
         #[arg(required = true)]
         files: Vec<PathBuf>,
-        /// Папка назначения: [пространство:]путь (без префикса — решение или knowledge;
+        /// Папка назначения: `[пространство:]`путь (без префикса — решение или knowledge;
         /// `knowledge:` — корень)
         #[arg(long)]
         to: String,
@@ -585,10 +618,48 @@ enum DocsCmd {
     /// неподдерживаемые. Файл больше предела разбора не повторяется (сервер 0.0.35-m8.10+,
     /// признак docs_retry)
     Retry {
-        /// Документы: id или d:<id> (без них — все сбои пространства)
+        /// Документы: id или d:`<id>` (без них — все сбои пространства)
         ids: Vec<String>,
         /// Пространство: knowledge, solution, GUID или id (иначе решение из solution.toml или
         /// knowledge)
+        #[arg(long)]
+        space: Option<String>,
+        /// Повторять только неудавшиеся страницы OCR (сервер с признаком ocr)
+        #[arg(long)]
+        ocr: bool,
+        #[command(flatten)]
+        common: Common,
+    },
+}
+
+#[derive(Subcommand)]
+enum RecognizeCmd {
+    /// Список заданий пространства
+    List {
+        #[arg(long)]
+        space: Option<String>,
+        #[command(flatten)]
+        common: Common,
+    },
+    /// Состояние задания
+    Status {
+        id: String,
+        #[arg(long)]
+        space: Option<String>,
+        #[command(flatten)]
+        common: Common,
+    },
+    /// Отменить активное или убрать завершённое задание
+    Cancel {
+        id: String,
+        #[arg(long)]
+        space: Option<String>,
+        #[command(flatten)]
+        common: Common,
+    },
+    /// Повторить неудавшееся распознавание
+    Retry {
+        id: String,
         #[arg(long)]
         space: Option<String>,
         #[command(flatten)]
@@ -685,6 +756,12 @@ enum LogCmd {
         /// GUID решения (иначе agent_solution_id из solution.toml)
         #[arg(long)]
         solution: Option<String>,
+        /// global — только Knowledge, team — в Knowledge и предложить команде
+        #[arg(long, value_parser = ["solution", "global", "team"])]
+        scope: Option<String>,
+        /// Почему термин полезен команде (обязательно с --scope team)
+        #[arg(long)]
+        share_reason: Option<String>,
         /// Ключ идемпотентности
         #[arg(long)]
         key: Option<String>,
@@ -701,9 +778,12 @@ enum LogCmd {
         // (clippy `large_enum_variant`); clap разбирает `Box<T: Args>` как `T`
         #[command(flatten)]
         new: Box<InsightArgs>,
-        /// solution (по умолчанию) или global — в Knowledge, для всех проектов
-        #[arg(long, value_parser = ["solution", "global"])]
+        /// solution (по умолчанию), global — в Knowledge, team — в Knowledge и предложить команде
+        #[arg(long, value_parser = ["solution", "global", "team"])]
         scope: Option<String>,
+        /// Почему знание полезно команде (обязательно с --scope team)
+        #[arg(long)]
+        share_reason: Option<String>,
         /// Записать, даже если похожий insight уже есть
         #[arg(long)]
         force: bool,
@@ -858,7 +938,7 @@ enum TaskCmd {
         /// GUID решения (иначе agent_solution_id из solution.toml)
         #[arg(long)]
         solution: Option<String>,
-        /// Прямые подзадачи part_of задачи k:<id> в порядке шагов; без --status — все статусы
+        /// Прямые подзадачи part_of задачи k:`<id>` в порядке шагов; без --status — все статусы
         /// (сервер 0.0.15-m7.2 и новее)
         #[arg(long, value_name = "k:<id>", conflicts_with = "top")]
         parent: Option<String>,
@@ -872,7 +952,7 @@ enum TaskCmd {
     },
     /// Карточка задачи: статус, шаги, захват, времена, подзадачи, план
     Show {
-        /// k:<id>
+        /// k:`<id>`
         id: String,
         #[command(flatten)]
         common: Common,
@@ -922,7 +1002,7 @@ enum TaskCmd {
     },
     /// Сменить статус (переоткрытие done/dropped в open — с --reason)
     Status {
-        /// k:<id>
+        /// k:`<id>`
         id: String,
         #[arg(value_parser = ["open", "in_progress", "blocked", "done", "dropped"])]
         status: String,
@@ -935,12 +1015,15 @@ enum TaskCmd {
         /// Причина (обязательна при переоткрытии)
         #[arg(long)]
         reason: Option<String>,
+        /// Полная строка задачи вместо краткого подтверждения
+        #[arg(long)]
+        verbose: bool,
         #[command(flatten)]
         common: Common,
     },
     /// Захватить задачу сессией агента; занята — код 4
     Claim {
-        /// k:<id>
+        /// k:`<id>`
         id: String,
         /// Срок захвата, минут
         #[arg(long, default_value_t = 120, value_parser = clap::value_parser!(u32).range(1..=1440))]
@@ -950,7 +1033,7 @@ enum TaskCmd {
     },
     /// Снять захват (чужой — только человек в WebUI)
     Release {
-        /// k:<id>
+        /// k:`<id>`
         id: String,
         #[command(flatten)]
         common: Common,
@@ -1008,7 +1091,7 @@ enum QuestionCmd {
     },
     /// Ответить: вопрос становится answered, ответ — решением (human — axiom, agent — hypothesis)
     Answer {
-        /// q:<id>
+        /// q:`<id>`
         id: String,
         /// Ключ выбранного варианта
         #[arg(long)]
@@ -1092,7 +1175,7 @@ enum IdeaCmd {
             .args(["plan", "ret", "decline", "done"])
     ))]
     Review {
-        /// w:<id>
+        /// w:`<id>`
         id: String,
         /// В план: новая задача (--task-title, --task-body-file, --task-priority) или уже
         /// открытая задача плана (--task)
@@ -1119,10 +1202,10 @@ enum IdeaCmd {
         /// На что опирался разбор (повторяемый): k:, n:, i:, c:, w:, r:, file:PATH, commit:SHA
         #[arg(long)]
         basis: Vec<String>,
-        /// Похожая идея w:<id>, в том числе отклонённая (повторяемый)
+        /// Похожая идея w:`<id>`, в том числе отклонённая (повторяемый)
         #[arg(long)]
         similar: Vec<String>,
-        /// Уже открытая задача плана k:<id>, которая покрывает идею (только у --plan)
+        /// Уже открытая задача плана k:`<id>`, которая покрывает идею (только у --plan)
         #[arg(
             long,
             conflicts_with_all = [
@@ -1152,7 +1235,7 @@ enum IdeaCmd {
     /// Предложить идею человеку: вопрос «начать / отложить / отказаться»; у идеи со снятой
     /// задачей — «вернуть / отказаться»
     Propose {
-        /// w:<id>
+        /// w:`<id>`
         id: String,
         /// Почему сейчас (до 2000 символов); у идеи со снятой задачей обязателен
         #[arg(long)]
@@ -1165,7 +1248,7 @@ enum IdeaCmd {
     },
     /// Вернуть на разбор (решает человек): идея снова ждёт решения, причина обязательна
     Reopen {
-        /// w:<id>
+        /// w:`<id>`
         id: String,
         /// Почему вернуть (слова человека)
         #[arg(long)]
@@ -1181,7 +1264,7 @@ enum IdeaCmd {
     },
     /// Принять как свою: идея агента становится идеей человека — только по словам человека
     Adopt {
-        /// w:<id>
+        /// w:`<id>`
         id: String,
         /// Чьё решение: human — слова человека (агенту обязателен)
         #[arg(long, value_parser = ["human", "agent"])]
@@ -1194,7 +1277,7 @@ enum IdeaCmd {
     },
     /// Начать: идея становится задачей (решает человек); уже начата — код 4
     Accept {
-        /// w:<id>
+        /// w:`<id>`
         id: String,
         /// Чьё решение: human — слова человека (агенту обязателен)
         #[arg(long, value_parser = ["human", "agent"])]
@@ -1210,7 +1293,7 @@ enum IdeaCmd {
     },
     /// Отложить до даты (без --until — на [ideas] defer_days сервера)
     Defer {
-        /// w:<id>
+        /// w:`<id>`
         id: String,
         /// Не раньше даты YYYY-MM-DD (позже сегодняшней, UTC)
         #[arg(long)]
@@ -1226,7 +1309,7 @@ enum IdeaCmd {
     },
     /// Отказаться (свою идею агент снимает с --by agent)
     Decline {
-        /// w:<id>
+        /// w:`<id>`
         id: String,
         /// Причина (до 2000 символов)
         #[arg(long)]
@@ -1262,7 +1345,7 @@ enum WorkCmd {
         #[command(flatten)]
         common: Common,
     },
-    /// Итог работы из файла JSON {work: "j:<id>", items: […], skip?} той же сессией
+    /// Итог работы из файла JSON {work: "j:`<id>`", items: […], skip?} той же сессией
     Put {
         /// Файл итога (как data у memory_log kind=work)
         file: PathBuf,
@@ -1274,7 +1357,7 @@ enum WorkCmd {
     },
     /// Вернуть захваченную работу в очередь без итога
     Release {
-        /// j:<id> работы
+        /// j:`<id>` работы
         work: String,
         #[command(flatten)]
         common: Common,
@@ -1304,7 +1387,7 @@ enum RulesCmd {
     /// 200 токенов, без URL и блоков кода); принимает или отклоняет человек
     Candidate {
         /// Путь заметки Rules (rules:/<путь> или путь); с --project — solution:/rules/<путь>,
-        /// <GUID>:/rules/<путь> или путь под rules/
+        /// `<GUID>`:/rules/<путь> или путь под rules/
         path: String,
         /// Файл с текстом правила
         #[arg(long)]
@@ -1312,7 +1395,7 @@ enum RulesCmd {
         /// Почему это правило для всех проектов или для этого проекта (20–2000 символов)
         #[arg(long)]
         reason: String,
-        /// Ссылка основания (i:<id>, n:<id>, …); можно несколько раз
+        /// Ссылка основания (i:`<id>`, n:`<id>`, …); можно несколько раз
         #[arg(long)]
         basis: Vec<String>,
         /// Правило одного проекта: каталог rules/ решения (GUID пути или solution.toml)
@@ -1351,6 +1434,55 @@ fn rules(c: RulesCmd) -> Result<(), CliError> {
         ),
         RulesCmd::Candidates { status, common } => {
             r::candidates(&cmd::connect(&common)?, status.as_deref())
+        }
+    }
+}
+
+#[derive(Subcommand)]
+enum TeamCmd {
+    /// Предложить запись или заметку в общую память команды
+    Share {
+        /// Источник: i:`<id>`, t:`<id>` или n:`<id>`
+        source: String,
+        /// Почему знание полезно команде (20–2000 символов)
+        #[arg(long)]
+        reason: String,
+        /// Запись команды, которой источник противоречит (можно повторять)
+        #[arg(long)]
+        contradicts: Vec<String>,
+        /// Запись команды, которую источник замещает
+        #[arg(long)]
+        supersedes: Option<String>,
+        #[command(flatten)]
+        common: Common,
+    },
+    /// Свои предложения в общую память команды
+    Proposals {
+        #[arg(long)]
+        status: Option<String>,
+        #[command(flatten)]
+        common: Common,
+    },
+}
+
+fn team(c: Option<TeamCmd>, common: Common) -> Result<(), CliError> {
+    match c {
+        None => cmd::team::status(&cmd::connect(&common)?),
+        Some(TeamCmd::Share {
+            source,
+            reason,
+            contradicts,
+            supersedes,
+            common,
+        }) => cmd::team::share(
+            &cmd::connect(&common)?,
+            &source,
+            &reason,
+            &contradicts,
+            supersedes.as_deref(),
+        ),
+        Some(TeamCmd::Proposals { status, common }) => {
+            cmd::team::proposals(&cmd::connect(&common)?, status.as_deref())
         }
     }
 }
@@ -1529,7 +1661,7 @@ enum ReleaseCmd {
 
 #[derive(Subcommand)]
 enum ChangesCmd {
-    /// Сбросить буфер: записи changelog с выпуска — раздел [Unreleased] (Keep a Changelog) и
+    /// Сбросить буфер: записи changelog с выпуска — раздел `[Unreleased]` (Keep a Changelog) и
     /// документы к пересмотру
     ///
     /// В ключевой точке (выпуск, слияние ветки, конец этапа, просьба человека): текст записей
@@ -1589,7 +1721,7 @@ impl VaultOpts {
 #[allow(rustdoc::broken_intra_doc_links)]
 #[derive(Subcommand)]
 enum CacheCmd {
-    /// Сохранить выжимку (текст — из --file или stdin); печатает c_<id>
+    /// Сохранить выжимку (текст — из --file или stdin); печатает c_`<id>`
     Put {
         /// Запрос, на который отвечает выжимка
         #[arg(long)]
@@ -1610,7 +1742,7 @@ enum CacheCmd {
         #[command(flatten)]
         common: Common,
     },
-    /// Выжимки: c_<id>, состояние, дата, запрос
+    /// Выжимки: c_`<id>`, состояние, дата, запрос
     List {
         /// Подстрока запроса
         #[arg(long)]
@@ -1702,7 +1834,7 @@ enum CheckCmd {
 
 #[derive(Subcommand)]
 enum ProbesCmd {
-    /// Пробы строками: x:<id>, вид/часть, статус, вопрос, цели (--json — ответ сервера)
+    /// Пробы строками: x:`<id>`, вид/часть, статус, вопрос, цели (--json — ответ сервера)
     List {
         #[arg(long, value_parser = ["probe", "cache", "negative", "manual"])]
         kind: Option<String>,
@@ -1711,11 +1843,11 @@ enum ProbesCmd {
         #[command(flatten)]
         common: Common,
     },
-    /// Ручная проба — вопрос, который память должна находить; печатает x:<id>
+    /// Ручная проба — вопрос, который память должна находить; печатает x:`<id>`
     Add {
         /// Вопрос (как спросил бы человек)
         question: String,
-        /// Цель — ссылка живой записи (n:<id> заметки, i:<id> insight, t:<id> термина …);
+        /// Цель — ссылка живой записи (n:`<id>` заметки, i:`<id>` insight, t:`<id>` термина …);
         /// флаг повторяется
         #[arg(long = "target", required = true)]
         targets: Vec<String>,
@@ -1725,10 +1857,10 @@ enum ProbesCmd {
         #[command(flatten)]
         common: Common,
     },
-    /// Снять пробу x:<id> с причиной — только человек (WebUI «Проверка памяти»); агентский
+    /// Снять пробу x:`<id>` с причиной — только человек (WebUI «Проверка памяти»); агентский
     /// токен — 403
     Retire {
-        /// Проба x:<id>
+        /// Проба x:`<id>`
         id: String,
         /// Причина, 3–500 символов
         #[arg(long, required = true)]
@@ -1799,7 +1931,7 @@ enum SessionsCmd {
     /// Снимок сессии из журнала агента (запросы, файлы, команды, хвост конспекта — после
     /// маскировки секретов): для агентов без хуков и ручного снимка
     Snapshot {
-        /// Журнал агента (Claude Code — ~/.claude/projects/…/<uuid>.jsonl, Codex — rollout-*.jsonl,
+        /// Журнал агента (Claude Code — ~/.claude/projects/…/`<uuid>`.jsonl, Codex — rollout-*.jsonl,
         /// Kimi Code — ~/.kimi-code/sessions/…/agents/main/wire.jsonl)
         #[arg(long)]
         transcript: PathBuf,
@@ -2300,6 +2432,7 @@ fn task(c: TaskCmd) -> Result<(), CliError> {
             next,
             blocked_by,
             reason,
+            verbose,
             common,
         } => t::status(
             &cmd::connect(&common)?,
@@ -2308,6 +2441,7 @@ fn task(c: TaskCmd) -> Result<(), CliError> {
             next.as_deref(),
             blocked_by.as_deref(),
             reason.as_deref(),
+            verbose,
         ),
         TaskCmd::Claim { id, ttl, common } => t::claim(&cmd::connect(&common)?, &id, ttl),
         TaskCmd::Release { id, common } => t::release(&cmd::connect(&common)?, &id),
@@ -2746,7 +2880,7 @@ fn dispatch(c: Cmd) -> Result<(), CliError> {
                 budget,
             },
         ),
-        Cmd::Guide { lang, common } => cmd::guide::run(&cmd::connect(&common)?, &lang),
+        Cmd::Guide { lang, full, common } => cmd::guide::run(&cmd::connect(&common)?, &lang, full),
         Cmd::Mcp { common } => cmd::mcp::run(cmd::connect(&common)?),
         Cmd::Update {
             check,
@@ -2881,6 +3015,8 @@ fn dispatch(c: Cmd) -> Result<(), CliError> {
         Cmd::Search {
             query,
             all,
+            no_team,
+            team_only,
             mode,
             top_k,
             rerank,
@@ -2896,6 +3032,8 @@ fn dispatch(c: Cmd) -> Result<(), CliError> {
         } => {
             let o = cmd::search::Opts {
                 all,
+                no_team,
+                team_only,
                 mode: &mode,
                 top_k,
                 rerank,
@@ -2913,8 +3051,22 @@ fn dispatch(c: Cmd) -> Result<(), CliError> {
         Cmd::Attach {
             target,
             file,
+            recognize,
+            keep_original,
+            append,
+            no_wait,
             common,
-        } => cmd::attach::run(&cmd::connect(&common)?, &target, &file),
+        } => cmd::attach::run(
+            &cmd::connect(&common)?,
+            cmd::attach::AttachArgs {
+                target: &target,
+                file: &file,
+                recognize,
+                keep_original,
+                append,
+                no_wait,
+            },
+        ),
         Cmd::Docs {
             cmd:
                 DocsCmd::Import {
@@ -2934,14 +3086,38 @@ fn dispatch(c: Cmd) -> Result<(), CliError> {
             },
         ),
         Cmd::Docs {
-            cmd: DocsCmd::Retry { ids, space, common },
+            cmd:
+                DocsCmd::Retry {
+                    ids,
+                    space,
+                    ocr,
+                    common,
+                },
         } => cmd::docs::retry(
             &cmd::connect(&common)?,
             &cmd::docs::RetryArgs {
                 ids: &ids,
                 space: space.as_deref(),
+                ocr,
             },
         ),
+        Cmd::Recognize { cmd } => {
+            let (action, space, common) = match cmd {
+                RecognizeCmd::List { space, common } => {
+                    (cmd::attach::RecognizeAction::List, space, common)
+                }
+                RecognizeCmd::Status { id, space, common } => {
+                    (cmd::attach::RecognizeAction::Status(id), space, common)
+                }
+                RecognizeCmd::Cancel { id, space, common } => {
+                    (cmd::attach::RecognizeAction::Cancel(id), space, common)
+                }
+                RecognizeCmd::Retry { id, space, common } => {
+                    (cmd::attach::RecognizeAction::Retry(id), space, common)
+                }
+            };
+            cmd::attach::recognize(&cmd::connect(&common)?, space.as_deref(), action)
+        }
         Cmd::Report {
             file,
             title,
@@ -2998,6 +3174,8 @@ fn dispatch(c: Cmd) -> Result<(), CliError> {
                     body_file,
                     area,
                     solution,
+                    scope,
+                    share_reason,
                     key,
                     common,
                 },
@@ -3011,6 +3189,8 @@ fn dispatch(c: Cmd) -> Result<(), CliError> {
                 body_file: body_file.as_deref(),
                 area: area.as_deref(),
                 solution: solution.as_deref(),
+                scope: scope.as_deref(),
+                share_reason: share_reason.as_deref(),
                 key: key.as_deref(),
             };
             cmd::log::term(&cmd::connect(&common)?, &o)
@@ -3030,6 +3210,7 @@ fn dispatch(c: Cmd) -> Result<(), CliError> {
                     kind,
                     new,
                     scope,
+                    share_reason,
                     force,
                     supersedes,
                     supersedes_rev,
@@ -3040,6 +3221,7 @@ fn dispatch(c: Cmd) -> Result<(), CliError> {
             let o = cmd::insight::Log {
                 fields: new.fields(Some(&kind)),
                 scope: scope.as_deref(),
+                share_reason: share_reason.as_deref(),
                 force,
                 supersedes: supersedes.as_deref(),
                 supersedes_rev,
@@ -3053,6 +3235,7 @@ fn dispatch(c: Cmd) -> Result<(), CliError> {
         Cmd::Idea { cmd } => idea(cmd),
         Cmd::Work { cmd } => work(cmd),
         Cmd::Rules { cmd } => rules(cmd),
+        Cmd::Team { cmd, common } => team(cmd, common),
         Cmd::Cache { cmd } => cache(cmd),
         Cmd::Sessions { cmd } => sessions(cmd),
         Cmd::Check { cmd } => check(cmd),

@@ -19,7 +19,7 @@
 //!   процесса и засчитывается один раз, цели — только в области запроса;
 //! - **живость по процессу агента** (M8.10 §7 п. 6, признак `snapshot_local_live`):
 //!   `local_sessions: {live: [id…], gone: [id…]}` у `session_start` (любой `source`; у прочих
-//!   событий молча не действует) — свидетельство клиента той же машины ([`local_evidence`]; не
+//!   событий молча не действует) — свидетельство клиента той же машины (`local_evidence`; не
 //!   нужен ни раздел снимка, ни «Прошлая работа» — не читается): принимаются первые
 //!   [`LOCAL_SESSIONS_MAX`] (16) id (`live`, затем `gone`, повторы — по первому) сессий
 //!   пользователя запроса в решении запроса, прочее молча отбрасывается. `live` — сессия жива при
@@ -67,24 +67,24 @@
 //!   у `session_start` и `recovery` (у прочих событий — 400) — раздел Rules и строка карты кода —
 //!   разделы бюджета `budget_tokens` и предела `output_limit` на своём месте в порядке разделов
 //!   (задачи, ответы, идеи — раньше); не влезают — у правил с конца приоритета L1 → L0, затем
-//!   правила снимаются с конца со строкой «не показано — правил: N» ([`pack_rules_in_budget`]);
+//!   правила снимаются с конца со строкой «не показано — правил: N» (`pack_rules_in_budget`);
 //!   `rules_tokens: 0`. Без поля — резерв, как ниже. Раздел `### Правила проекта` — так же, вместе
 //!   с Rules, `project_rules_tokens: 0`;
 //! - **правила проекта** (M9.1, правила проекта §6, признак `project_rules`): раздел
-//!   [`SECTION_PROJECT_RULES`] со строкой [`PROJECT_RULES_NOTE`] под заголовком — сразу за
+//!   `SECTION_PROJECT_RULES` со строкой `PROJECT_RULES_NOTE` под заголовком — сразу за
 //!   `### Правила` в дайджесте, пакете восстановления (резерв сверх бюджета, как Rules) и `brief`
 //!   (строки L0 в бюджете). Правила — живые заметки каталога `rules/` решения запроса
 //!   ([`zam_store::project_rule_notes`]; участнику — из базы владельца); строка правила — путь без
 //!   `rules/`, `reason: project_rules`; пределы — те же `rules_max` и предел токенов раздела
-//!   пользователя, отдельно от Rules, сверх них — [`project_rules_hidden_line`]. Под пределом
-//!   канала правила обоих разделов сокращаются по общему приоритету ([`joint_ranks`]). Без правил
+//!   пользователя, отдельно от Rules, сверх них — `project_rules_hidden_line`. Под пределом
+//!   канала правила обоих разделов сокращаются по общему приоритету (`joint_ranks`). Без правил
 //!   проекта раздела нет. Каталог `rules/` в `### Решение` не входит;
 //! - **родитель в `brief`** (M7.6 §9.3 п. 3, CR-23): `parent_id` с явной сессией запроса, не
 //!   равной ему, — родитель строки сессии, если его ещё нет (пишет касание учёта,
-//!   [`brief_parent`]); записанный другой не меняется (DEBUG), ответ прежний;
+//!   `brief_parent`); записанный другой не меняется (DEBUG), ответ прежний;
 //! - **режим идей** (M7.6 §9.3 п. 6, CR-26): ответ `session_start` (и с `record: false`) — поле
 //!   `ideas: {mode}` (`review | propose`, режим владельца базы решения запроса —
-//!   [`solution_ideas_mode`]);
+//!   `solution_ideas_mode`);
 //! - **`session_start`** — дайджест: Rules — **резерв сверх бюджета** (M6 §8: все заметки до
 //!   [`RULES_MAX`], текст каждой до [`RULE_L1_TOKENS`], длиннее — с «…», не вытесняются),
 //!   остальное — не больше `budget_tokens` (по умолчанию `recall.digest_tokens` = 1500) по
@@ -153,12 +153,12 @@
 //!   Подробно — подмодуль `prompt`;
 //! - **идеи** (M5.7 §6; `[ideas] proactive` сервера и `ideas.proactive` пользователя): в
 //!   дайджесте `session_start` — раздел `### Идеи` сразу после строки открытых вопросов
-//!   ([`digest_ideas`]: строка-указание и до `ideas.digest_max` строк
+//!   (`digest_ideas`: строка-указание и до `ideas.digest_max` строк
 //!   `ZeroAIMemory: идея «…» [<priority>] — w:<id>`, `reason: idea`; только пространство
 //!   решения и только первый `session_start` сессии; нет в `recovery` и `brief`); к `prompt` —
 //!   до `ideas.prompt_max` строк отдельного лёгкого поиска идей после основного
-//!   ([`prompt_ideas`]; общие идеи Knowledge — [`knowledge_ideas_related`]; лёгкий поиск —
-//!   [`idea_light_search`], M6 §16: каналы FTS до `max(4 × top_k, 20)`, без сниппетов; слова
+//!   (`prompt_ideas`; общие идеи Knowledge — `knowledge_ideas_related`; лёгкий поиск —
+//!   `idea_light_search`, M6 §16: каналы FTS до `max(4 × top_k, 20)`, без сниппетов; слова
 //!   запроса на стоп-основу [`IDEA_STOP_STEMS`] идею не подтверждают). Кандидаты —
 //!   [`zam_store::idea_candidate`]: «от агента», `proposed`, `declined`, `done`, `deferred` до
 //!   `horizon` и `accepted` с живой задачей не предлагаются никогда; `accepted` со снятой или
@@ -172,7 +172,7 @@
 //!   `reason: idea_review`), за ней кандидаты предложения M5.7 (`deferred` с наступившим
 //!   `horizon`, `accepted` со снятой задачей) с указанием `action=propose` в строке; очереди нет —
 //!   раздел M5.7 из них одних. Подсказка к `prompt` у идеи решения `new` — «к задаче подходит
-//!   идея на разбор w:<id>» (`reason: idea_review`); у владельца базы решения ответ `prompt`
+//!   идея на разбор w:`<id>`» (`reason: idea_review`); у владельца базы решения ответ `prompt`
 //!   несёт и строку очереди разбора (M6.6 §3.5; одна на очередь — M7.1 §4.5 п. 1):
 //!   [`REVIEW_QUEUE_LINE`] — число идей очереди и заголовок первой, раз за эпоху сессии (раздел
 //!   очереди дайджеста той же эпохи — тоже показ; отметка — `session_seen` с частью
@@ -190,7 +190,7 @@
 //!   [`IDEA_REVIEW_LIMIT_MAX`], по умолчанию [`IDEA_REVIEW_LIMIT`]) идей очереди — заголовок,
 //!   приоритет, тело, история (прежние разборы и доводы человека), до
 //!   [`IDEA_REVIEW_SIMILAR_MAX`] похожих записей решения и строка шагов разбора
-//!   ([`review_pack`]); бюджет — `budget_tokens` или [`IDEA_REVIEW_BUDGET`], срок по умолчанию —
+//!   (`review_pack`); бюджет — `budget_tokens` или [`IDEA_REVIEW_BUDGET`], срок по умолчанию —
 //!   `max(recall.max_timeout_ms, recall.timeout_ms)`; в конце — «Показано идей на разбор: k из
 //!   N.» и, если идеи не вошли в бюджет, строка «не показано — идей на разбор: M (…)»; режим
 //!   `propose`, нет права записи, нет решения или пустая очередь — одна строка-уведомление
@@ -272,7 +272,7 @@
 //!   (термины словаря в `task`, до 5, с определением), `### Ловушки` (действующие
 //!   `gotcha`/`failure`, до 3: сначала решения, затем Knowledge, у которых совпал триггер
 //!   `file_glob` с путём `task` или раздела «Код» либо `keyword` с текстом `task` — M7.5 §8.9
-//!   п. 2, [`trigger_traps`]; затем — по поиску `task`), `### Файлы` (записи со ссылками на пути из
+//!   п. 2, `trigger_traps`; затем — по поиску `task`), `### Файлы` (записи со ссылками на пути из
 //!   `task` — индекс `file_refs` решения, до 3), `### Код` (M5.6 §10: символы карты с именами
 //!   или `qual` из `task` — точные `qual` первыми, затем символы путей из `task`, до
 //!   [`BRIEF_CODE_MAX`], строка `<путь>:<line> <kind> <sig или qual>`, бюджет раздела —
@@ -301,16 +301,18 @@
 //!   §10.3);
 //! - **пакет внутренней работы `work`** (M7.3 §6.3 п. 3; MCP `memory_recall event=work`, `zam
 //!   work next`; поля `kind?`, `budget_tokens?` 1..=20000) — свой путь
-//!   ([`super::works::package`]): захват работы агента явной сессией и Markdown пакета, без
+//!   (`super::works::package`): захват работы агента явной сессией и Markdown пакета, без
 //!   подсказок, A/B и показов в `usage`; учёт — событие `work`. Строка работ дайджеста
-//!   ([`works_line`]) — на первом `session_start` сессии, после строки идей.
+//!   (`works_line`) — на первом `session_start` сессии, после строки идей.
 //!
 //! - **локальный препроцессинг** (M8.4, признак `preprocess`; подмодуль `deep`) — `deep: true`
 //!   у `prompt` (у прочих событий — 400): при действующей настройке пользователя `preprocess.*`
 //!   — справка из дословных выдержек вместо подсказок (отбор без модели и вердикт локальной
 //!   модели; не ответила или не уложилась — детерминированный выбор; порог не пройден — обычные
-//!   подсказки), поле ответа `preprocess {outcome, steps, sources, selected, model_ms,
-//!   model_tokens, seed_ms, trace?}` (`outcome`: `ok | fallback | timeout | model_error | empty |
+//!   подсказки). С признаком `preprocess_v2` умолчание — профиль V2 с ролями выдержек, оценкой
+//!   достаточности и одним уточняющим кругом; `variant: "m8.4" | "v2"` — только с `deep` и
+//!   `trace`. Поле ответа `preprocess {outcome, steps, sources, selected, model_ms,
+//!   model_tokens, seed_ms, label, round, attention, more, trace?}` (`outcome`: `ok | fallback | timeout | model_error | empty |
 //!   off | skipped`; `trace` — при `trace: true`, только вместе с `deep`, иначе 400), срок —
 //!   `preprocess.budget_ms` (не `recall.max_timeout_ms`) от приёма запроса, а с полем `timeout_ms`
 //!   — меньший из него и срока препроцессинга (M8.9, волна правок стыков, W1: хук шлёт остаток
@@ -336,9 +338,6 @@
 //! подмодуле `ideas` (M6.6 §11.1); подсказки к запросу `prompt` — разделы ответа, правила тишины
 //! и подсказка-задача — в подмодуле `prompt` (M6.6 §3).
 //!
-//! [`knowledge_ideas_related`]: ideas::knowledge_ideas_related
-//! [`idea_light_search`]: ideas::idea_light_search
-//! [`prompt_ideas`]: ideas::prompt_ideas
 pub(crate) mod deep;
 // показ по факту доставки: токен `defer_seen` и подтверждения `ack` (M8.10 §4.2)
 pub mod defer_ack;
@@ -382,6 +381,7 @@ use zam_store::{
 };
 
 use super::json_body;
+use super::scope::Role;
 use super::search::targets::{ScopeReq, SearchTarget, dedup_keep_order, resolve_targets};
 use super::search::{Health, LightSearch, SOLUTION_HEADER};
 use super::sessions::{McpOrigin, RequestSession, explicit_only, seen_session};
@@ -609,7 +609,7 @@ const SECTION_TRAPS: &str = "### Ловушки";
 const SECTION_FILES: &str = "### Файлы";
 /// Раздел пакета под задачу с символами карты кода (M5.6 §10).
 const SECTION_CODE: &str = "### Код";
-/// Символов карты в разделе [`SECTION_CODE`].
+/// Символов карты в разделе `SECTION_CODE`.
 pub const BRIEF_CODE_MAX: usize = 5;
 
 /// `source` хука `SessionStart`, после которого строится пакет восстановления.
@@ -680,6 +680,8 @@ pub struct RecallReq {
     /// Трасса отбора препроцессинга `preprocess.trace` (M8.4, офлайн-проверка потерь по
     /// стадиям): только вместе с `deep` (иначе — 400).
     trace: Option<bool>,
+    /// Вариант отбора для сопоставимого замера: `m8.4 | v2`; только с `trace` (иначе — 400).
+    variant: Option<String>,
     /// Показ по факту доставки (M8.10 §4.2): только `post_tool` с сессией — `session_seen` и
     /// `usage` не пишутся при выдаче, ответ несёт `defer_seen`; у прочих событий и без сессии
     /// молча не действует (Ruling F17).
@@ -1244,6 +1246,140 @@ fn entry_spaces(t: &SearchTarget) -> Vec<Id> {
         .collect()
 }
 
+fn team_cand(targets: &[SearchTarget], c: &Cand) -> bool {
+    matches!(targets[c.target].role, Role::Team(_))
+}
+
+fn level_priority(targets: &[SearchTarget], c: &Cand) -> u8 {
+    if team_cand(targets, c) {
+        2
+    } else if targets[c.target]
+        .spaces
+        .iter()
+        .any(|s| s.kind == SpaceKind::Solution)
+    {
+        1
+    } else {
+        3
+    }
+}
+
+async fn shadow_team(
+    targets: &[SearchTarget],
+    sections: &mut [(Option<&'static str>, Vec<Cand>)],
+) -> Result<(), ApiError> {
+    let mut origins = HashMap::new();
+    for (index, target) in targets.iter().enumerate() {
+        if !matches!(target.role, Role::Team(_)) {
+            continue;
+        }
+        let keys = sections
+            .iter()
+            .flat_map(|(_, cands)| cands)
+            .filter(|c| c.target == index)
+            .map(|c| {
+                (
+                    match c.tref.kind {
+                        TargetKind::Node => "node",
+                        _ => "entry",
+                    }
+                    .to_string(),
+                    c.tref.id,
+                )
+            })
+            .collect();
+        for (key, origin) in super::team::source_origins(&target.db, keys).await? {
+            origins.insert((index, key.1), origin);
+        }
+    }
+    if origins.is_empty() {
+        return Ok(());
+    }
+    let origin = |c: &Cand| {
+        let kind = match c.tref.kind {
+            TargetKind::Node => "node",
+            _ => "entry",
+        }
+        .to_string();
+        if team_cand(targets, c) {
+            origins
+                .get(&(c.target, c.tref.id))
+                .cloned()
+                .map(|(owner, _, id)| (owner, kind.clone(), id))
+                .unwrap_or((targets[c.target].owner, kind, c.tref.id))
+        } else {
+            (targets[c.target].owner, kind, c.tref.id)
+        }
+    };
+    let mut best: HashMap<(Id, String, Id), u8> = HashMap::new();
+    for c in sections.iter().flat_map(|(_, cands)| cands) {
+        let priority = level_priority(targets, c);
+        best.entry(origin(c))
+            .and_modify(|old| *old = (*old).min(priority))
+            .or_insert(priority);
+    }
+    for (_, cands) in sections.iter_mut() {
+        cands.retain(|c| best.get(&origin(c)) == Some(&level_priority(targets, c)));
+    }
+    shadow_team_blocks(sections, &|c| level_priority(targets, c), &|c| {
+        team_cand(targets, c)
+    });
+    Ok(())
+}
+
+fn shadow_team_blocks(
+    sections: &mut [(Option<&'static str>, Vec<Cand>)],
+    level: &dyn Fn(&Cand) -> u8,
+    team: &dyn Fn(&Cand) -> bool,
+) {
+    let block_key = |c: &Cand| format!("{}:{}", c.kind, c.block.replace(&c.reference, ""));
+    let team_blocks: HashSet<String> = sections
+        .iter()
+        .flat_map(|(_, cands)| cands)
+        .filter(|c| team(c))
+        .map(block_key)
+        .collect();
+    let mut best_blocks: HashMap<String, u8> = HashMap::new();
+    for c in sections.iter().flat_map(|(_, cands)| cands) {
+        let key = block_key(c);
+        if team_blocks.contains(&key) {
+            let priority = level(c);
+            best_blocks
+                .entry(key)
+                .and_modify(|old| *old = (*old).min(priority))
+                .or_insert(priority);
+        }
+    }
+    for (_, cands) in sections {
+        cands.retain(|c| {
+            best_blocks
+                .get(&block_key(c))
+                .is_none_or(|best| *best == level(c))
+        });
+    }
+}
+
+fn prepare_team(targets: &[SearchTarget], sections: &mut [(Option<&'static str>, Vec<Cand>)]) {
+    for (_, cands) in sections {
+        for c in cands.iter_mut() {
+            if team_cand(targets, c) {
+                c.block = c
+                    .block
+                    .replacen(HINT_PREFIX, &format!("{HINT_PREFIX}[команда] "), 1);
+            }
+        }
+        cands.sort_by_key(|c| level_priority(targets, c));
+    }
+}
+
+fn team_cap(total: usize, share: f64) -> usize {
+    if share <= 0.0 {
+        0
+    } else {
+        ((total as f64 * share).round() as usize).max(1).min(total)
+    }
+}
+
 /// Пространство решения в области: `(цель, пространство)`.
 fn solution_space(targets: &[SearchTarget]) -> Option<(usize, Id)> {
     targets.iter().enumerate().find_map(|(i, t)| {
@@ -1278,6 +1414,14 @@ fn scoped_solution(
 }
 
 /// Пространство вида `kind` личной базы (цель без чужого решения).
+fn team_space(targets: &[SearchTarget]) -> Option<(usize, Id)> {
+    targets.iter().enumerate().find_map(|(i, target)| {
+        matches!(target.role, Role::Team(_))
+            .then(|| target.spaces.first().map(|space| (i, space.id)))
+            .flatten()
+    })
+}
+
 fn personal_space(targets: &[SearchTarget], kind: SpaceKind) -> Option<(usize, Id)> {
     targets.iter().enumerate().find_map(|(i, t)| {
         if t.solution.is_some() {
@@ -1501,7 +1645,7 @@ fn utc_minutes(t: jiff::Timestamp) -> String {
 pub const STALE_TASK_LINES_MAX: usize = 2;
 
 /// Строка-действие о застое задачи сессии (M8.7 §3.3): заголовок — без секретов и до
-/// [`TASK_TITLE_CHARS`] символов, время шага — [`utc_minutes`].
+/// `TASK_TITLE_CHARS` символов, время шага — `utc_minutes`.
 pub fn stale_task_line(id: Id, title: &str, step_at: jiff::Timestamp) -> String {
     format!(
         "ZeroAIMemory: ⚠ задача k:{id} «{}» — шаг не обновлялся с {} UTC, а сессия работала \
@@ -1929,6 +2073,8 @@ async fn digest(
     let sol = solution_space(targets);
     let mut insight_spaces: Vec<(usize, Id)> = sol.into_iter().collect();
     insight_spaces.extend(personal_space(targets, SpaceKind::Knowledge));
+    let mut trap_spaces = insight_spaces.clone();
+    trap_spaces.extend(team_space(targets));
     let session = req.session_id.clone().or_else(|| {
         crate::attrib::header_value(headers, SESSION_HEADER)
             .ok()
@@ -2147,7 +2293,7 @@ async fn digest(
 
     // действующие gotcha/failure, revisit — решение и Knowledge; changelog — решение
     let entries = st.cfg.recall.digest_entries;
-    let traps = trap_cands(health, deadline, &insight_spaces, sol, entries).await?;
+    let traps = trap_cands(health, deadline, &trap_spaces, sol, entries).await?;
     sections.push((Some("### Ловушки и сбои"), traps));
     let revisit = entries_of(health, deadline, &insight_spaces, |s| EntryFilter {
         statuses: vec![EntryStatus::Revisit],
@@ -2719,6 +2865,8 @@ async fn brief(
     let sol = solution_space(targets);
     let mut insight_spaces: Vec<(usize, Id)> = sol.into_iter().collect();
     insight_spaces.extend(personal_space(targets, SpaceKind::Knowledge));
+    let mut trap_spaces = insight_spaces.clone();
+    trap_spaces.extend(team_space(targets));
     let mut sections: Vec<(Option<&'static str>, Vec<Cand>)> = Vec::new();
     sections.push((
         Some(SECTION_RULES),
@@ -2731,7 +2879,7 @@ async fn brief(
     ));
     let Some(task) = task else {
         // ловушки мини-дайджеста — то же правило под его [`BRIEF_ENTRIES_MAX`] мест
-        let traps = trap_cands(health, deadline, &insight_spaces, sol, BRIEF_ENTRIES_MAX).await?;
+        let traps = trap_cands(health, deadline, &trap_spaces, sol, BRIEF_ENTRIES_MAX).await?;
         sections.push((Some(SECTION_TRAPS), traps));
         let session = req
             .parent_id
@@ -2766,8 +2914,7 @@ async fn brief(
         Vec::new()
     };
     let code_paths: Vec<String> = code.iter().map(|(_, path)| path.clone()).collect();
-    let mut traps =
-        trigger_traps(health, deadline, &insight_spaces, sol, task, &code_paths).await?;
+    let mut traps = trigger_traps(health, deadline, &trap_spaces, sol, task, &code_paths).await?;
     let (decisions, found) = brief_search(st, p, headers, req, task, health, deadline).await?;
     // без повторов и в пределе раздела — при отборе ([`section_limit`], `dup`)
     traps.extend(found);
@@ -3487,7 +3634,7 @@ fn project_rules_head() -> String {
 /// Заголовок раздела корней решения дайджеста и пакета восстановления.
 const SECTION_SOLUTION: &str = "### Решение";
 
-/// Строка раздела [`SECTION_SOLUTION`] о `n` корнях сверх [`SOLUTION_ROOT_MAX`] (M7.5 §8.9 п. 1):
+/// Строка раздела `SECTION_SOLUTION` о `n` корнях сверх [`SOLUTION_ROOT_MAX`] (M7.5 §8.9 п. 1):
 /// последний блок раздела, в его бюджете; дайджест пишет её по-русски, как прочие служебные строки
 /// (`en` — для текстов на английском, тот же смысл).
 pub fn solution_roots_more(n: usize, lang: crate::agent_setup::Lang) -> String {
@@ -3796,10 +3943,10 @@ fn search_degraded(search: &Value) -> bool {
 /// Внутренний `POST /search` подсказок (тело `body`): без сессии (показанное учитывает сам
 /// `/recall`), `area` — в `X-Zam-Area`, если его нет. Срок вышел — `None`; сбой поиска —
 /// `None` и `warnings: ["recall search failed"]`; предупреждения поиска переходят в ответ.
-/// `light` — облегчение поиска ([`LightSearch`]; только подсказки-идеи, [`idea_light_search`]),
+/// `light` — облегчение поиска ([`LightSearch`]; только подсказки-идеи, `idea_light_search`),
 /// `None` — обычный поиск.
 ///
-/// [`idea_light_search`]: ideas::idea_light_search
+/// `idea_light_search`: ideas::idea_light_search
 #[allow(clippy::too_many_arguments)]
 async fn inner_search(
     st: &AppState,
@@ -4236,6 +4383,35 @@ async fn shown(
             tracing::warn!(
                 error = %e,
                 "recall: показанное сессии не прочитано, без фильтра повторов"
+            );
+            HashSet::new()
+        }
+    }
+}
+
+/// При повторном resume скрывает только записи, показанные в той же или новее ревизии в любой
+/// прежней эпохе. Сбой чтения — WARN и полный пакет восстановления.
+async fn shown_before_resume(
+    s: Option<&RequestSession>,
+    targets: &[SearchTarget],
+    cands: &[&Cand],
+) -> HashSet<SeenKey> {
+    let Some(s) = s else {
+        return HashSet::new();
+    };
+    let keys: Vec<SeenKey> = cands.iter().map(|c| seen_key(targets, c)).collect();
+    match seen_revs_any_epoch(&s.db, &s.touch.id, &keys).await {
+        Ok(revs) => cands
+            .iter()
+            .filter_map(|c| {
+                let key = seen_key(targets, c);
+                (revs.get(&key).is_some_and(|shown| *shown >= c.rev)).then_some(key)
+            })
+            .collect(),
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                "recall: ревизии прежних показов не прочитаны, полный пакет resume"
             );
             HashSet::new()
         }
@@ -4871,6 +5047,16 @@ pub(crate) async fn recall_with(
     if req.trace == Some(true) && req.deep != Some(true) {
         return Err(ApiError::BadRequest("trace: только вместе с deep".into()));
     }
+    if let Some(variant) = req.variant.as_deref() {
+        if crate::preprocess::Profile::parse(variant).is_none() {
+            return Err(ApiError::BadRequest("variant: m8.4 или v2".into()));
+        }
+        if req.trace != Some(true) {
+            return Err(ApiError::BadRequest(
+                "variant: только вместе с trace".into(),
+            ));
+        }
+    }
     if req.event == Event::IdeaReview
         && req
             .limit
@@ -5166,7 +5352,7 @@ pub(crate) async fn recall_with(
     let mut queue_line: Option<QueueLine> = None;
     // строка внутренних работ дайджеста и её первая работа — отметка показа (M7.3 §6.3 п. 5)
     let mut works_mark: Option<(String, Id)> = None;
-    let (mut lines, sections, repeatable) = match req.event {
+    let (mut lines, mut sections, repeatable) = match req.event {
         _ if !enabled => (Lines::default(), Vec::new(), true),
         // дайджест повторяется: после `/compact` и `resume` Claude Code шлёт тот же
         // `session_id`, а контекст агента уже потерян (показ всё равно отмечается)
@@ -5249,6 +5435,14 @@ pub(crate) async fn recall_with(
         // пакет работы отдан выше ([`super::works::package`])
         Event::Work => (Lines::default(), Vec::new(), true),
     };
+    if recovery {
+        for (_, cands) in &mut sections {
+            cands.retain(|c| !team_cand(&targets, c));
+        }
+    } else {
+        shadow_team(&targets, &mut sections).await?;
+        prepare_team(&targets, &mut sections);
+    }
     // локальный препроцессинг (M8.4): после обычных подсказок — они ответ при неудаче; срок
     // запроса — срок препроцессинга
     let deep_out = if req.event == Event::Prompt && req.deep == Some(true) {
@@ -5286,8 +5480,16 @@ pub(crate) async fn recall_with(
     // вопрос показывается сессии один раз и в повторяемом дайджесте, а в пакете восстановления —
     // снова (контекст потерян, §9.2)
     let all: Vec<&Cand> = sections.iter().flat_map(|(_, c)| c).collect();
-    let seen = if recovery || brief_event || epoch_failed {
+    let incremental_resume = recovery
+        && req.event == Event::SessionStart
+        && req.source.as_deref().is_some_and(|s| s.trim() == "resume")
+        && session.is_some()
+        && pre_epoch.is_some_and(|epoch| epoch > 0)
+        && !epoch_failed;
+    let seen = if (recovery && !incremental_resume) || brief_event || epoch_failed {
         HashSet::new()
+    } else if incremental_resume {
+        shown_before_resume(session.as_ref(), &targets, &all).await
     } else if repeatable {
         let once: Vec<&Cand> = all
             .iter()
@@ -5314,10 +5516,24 @@ pub(crate) async fn recall_with(
             let per = section_limit(
                 req.event, *title, cands, limit, ideas_max, entries, rules_max,
             );
+            let mut team_left = team_cap(per, st.cfg.team.share);
+            let mut team_tokens = (budget as f64 * st.cfg.team.share).floor() as usize;
             let chosen: Vec<&Cand> = cands
                 .iter()
                 .filter(|c| health.alive[c.target])
                 .filter(|c| !seen.contains(&seen_key(&targets, c)))
+                .filter(|c| {
+                    if !team_cand(&targets, c) {
+                        return true;
+                    }
+                    let tokens = count_tokens(&c.block);
+                    if team_left == 0 || tokens > team_tokens {
+                        return false;
+                    }
+                    team_left -= 1;
+                    team_tokens -= tokens;
+                    true
+                })
                 .filter(|c| dup.insert(c.tref))
                 .take(per)
                 .collect();
@@ -5639,7 +5855,7 @@ pub(crate) async fn recall_with(
             .solution
             .as_deref()
             .and_then(|g| g.trim().parse::<zam_core::SolutionGuid>().ok())
-            && let Some(v) = super::proxy_settings::hooks_json(&st, user, &g).await
+            && let Some(v) = super::proxy_settings::hooks_json(&st, &g).await
         {
             out["hooks"]["proxy"] = v;
         }
@@ -5681,6 +5897,34 @@ mod tests {
             block: format!("ZeroAIMemory: {title}"),
             age_days: None,
         }
+    }
+
+    #[test]
+    fn team_block_shadow_prefers_project_only_for_identical_content() {
+        let pair = |team_body: &str| {
+            let mut project = cand("дубль");
+            project.target = 0;
+            project.reference = "i:project".into();
+            project.kind = "decision";
+            project.block = "ZeroAIMemory: дубль i:project\n  Одинаковый текст.".into();
+            let mut team = cand("дубль");
+            team.target = 1;
+            team.reference = "i:team".into();
+            team.kind = "decision";
+            team.block = format!("ZeroAIMemory: дубль i:team\n  {team_body}");
+            vec![(None, vec![project, team])]
+        };
+        let level = |c: &Cand| if c.target == 0 { 1 } else { 2 };
+        let team = |c: &Cand| c.target == 1;
+
+        let mut sections = pair("Одинаковый текст.");
+        shadow_team_blocks(&mut sections, &level, &team);
+        let refs: Vec<&str> = sections[0].1.iter().map(|c| c.reference.as_str()).collect();
+        assert_eq!(refs, ["i:project"]);
+
+        let mut sections = pair("Другой текст команды.");
+        shadow_team_blocks(&mut sections, &level, &team);
+        assert_eq!(sections[0].1.len(), 2);
     }
 
     /// Ревью задачи 9: в пакете восстановления без раздела после трёх первых уведомления и

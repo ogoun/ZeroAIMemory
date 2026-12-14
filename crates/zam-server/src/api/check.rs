@@ -7,7 +7,7 @@
 //!   date, trigger, status, verdict, hit_search, hit_prompt (test), negatives_shown, p95],
 //!   failing: [до 20: probe, question, target, rank, advice, advice_text, neighbor?],
 //!   fail_counts?: {total, by_kind: {<вид>: {<совет>: N}}}, advice: [{code, text}], probes:
-//!   {active, by_kind, by_split}, check: {server, user, reason}}` ([`check_json`]: `reason` —
+//!   {active, by_kind, by_split}, check: {server, user, reason}}` (`check_json`: `reason` —
 //!   `disabled` | `check_off` | `null`; `fail_counts` — все провалы последнего прогона, зеркало
 //!   `last.metrics.fail_counts`, M8.10 §8, признак `check_fail_counts`; у прогона до обновления
 //!   поля нет); вердикт —

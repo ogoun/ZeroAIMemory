@@ -294,7 +294,7 @@ pub async fn add_memory_write(db: &Db, s: &SessionTouch) -> Result<(), StoreErro
 /// `resume`): обращение, как [`touch_session`], и в той же транзакции снятие отметки конца —
 /// сессию, завершённую `SessionEnd`, продолжили (M6 §8а). `true` — отметка была и снята.
 ///
-/// Только здесь, а не в общем [`upsert`]: поздние обращения после `SessionEnd` (хвостовой запрос,
+/// Только здесь, а не в общем `upsert`: поздние обращения после `SessionEnd` (хвостовой запрос,
 /// учёт токенов, `PUT` снимка) завершённую сессию не «оживляют».
 pub async fn register_session(db: &Db, s: &SessionTouch) -> Result<bool, StoreError> {
     check_touch(s)?;
@@ -956,7 +956,7 @@ const SESSION_CHILDREN: [&str; 4] = [
 ];
 
 /// Удаляет сессии без обращений с `cutoff` (`last_seen_at < cutoff`) и выданное им (шаги,
-/// отметки, учёт, снимок — [`SESSION_CHILDREN`]); число удалённых сессий.
+/// отметки, учёт, снимок — `SESSION_CHILDREN`); число удалённых сессий.
 pub async fn gc_sessions(db: &Db, cutoff: Timestamp) -> Result<u64, StoreError> {
     let cutoff = fmt_ts(cutoff);
     db.write(move |t| {

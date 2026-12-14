@@ -45,6 +45,8 @@ pub enum WorkKind {
     /// Объяснение предложения человеку — кнопка «Объяснить» в «Предложениях» (M7.7 §13.4): одна
     /// работа на предложение, только по запросу человека — ни ночи, ни ручного запуска вида.
     Explain,
+    /// Предложения полезных личных знаний в общую память команды.
+    Team,
     /// Тестовый вид: пакет и итог без смысла вида (только `test-hooks`).
     #[cfg(feature = "test-hooks")]
     Echo,
@@ -58,6 +60,7 @@ impl WorkKind {
         WorkKind::Rules,
         WorkKind::Tidy,
         WorkKind::Explain,
+        WorkKind::Team,
     ];
     /// Все виды: виды ночи (пробы, кандидаты в Rules, уборка; §6.3 п. 2), объяснения и тестовый
     /// `echo`.
@@ -67,18 +70,25 @@ impl WorkKind {
         WorkKind::Rules,
         WorkKind::Tidy,
         WorkKind::Explain,
+        WorkKind::Team,
         WorkKind::Echo,
     ];
     /// Виды ночи и ручного запуска (`POST /works/run`) — в порядке ночи; без объяснений (их ставит
     /// только кнопка «Объяснить»).
     #[cfg(not(feature = "test-hooks"))]
-    pub const NIGHTLY: &'static [WorkKind] = &[WorkKind::Probes, WorkKind::Rules, WorkKind::Tidy];
+    pub const NIGHTLY: &'static [WorkKind] = &[
+        WorkKind::Probes,
+        WorkKind::Rules,
+        WorkKind::Tidy,
+        WorkKind::Team,
+    ];
     /// Виды ночи и ручного запуска и тестовый `echo`.
     #[cfg(feature = "test-hooks")]
     pub const NIGHTLY: &'static [WorkKind] = &[
         WorkKind::Probes,
         WorkKind::Rules,
         WorkKind::Tidy,
+        WorkKind::Team,
         WorkKind::Echo,
     ];
 
@@ -88,6 +98,7 @@ impl WorkKind {
             WorkKind::Rules => "rules",
             WorkKind::Tidy => "tidy",
             WorkKind::Explain => "explain",
+            WorkKind::Team => "team",
             #[cfg(feature = "test-hooks")]
             WorkKind::Echo => "echo",
         }
@@ -113,15 +124,26 @@ pub enum ProposalType {
     /// Кандидат уборки: `payload {candidate, signals, records, op}` (M7.5 §8.7 п. 2,
     /// [`crate::tidy`]).
     Tidy,
+    /// Предложение записи в общую память команды.
+    Team,
+    /// Рассмотрение похожих и противоречащих записей команды.
+    TeamReview,
 }
 
 impl ProposalType {
-    pub const ALL: &'static [ProposalType] = &[ProposalType::Rule, ProposalType::Tidy];
+    pub const ALL: &'static [ProposalType] = &[
+        ProposalType::Rule,
+        ProposalType::Tidy,
+        ProposalType::Team,
+        ProposalType::TeamReview,
+    ];
 
     pub fn as_str(self) -> &'static str {
         match self {
             ProposalType::Rule => "rule",
             ProposalType::Tidy => "tidy",
+            ProposalType::Team => "team",
+            ProposalType::TeamReview => "team_review",
         }
     }
 
@@ -617,6 +639,17 @@ pub enum ItemWrite {
         author: String,
         session: Option<String>,
     },
+    /// Предложение записи в общую память команды или отказ исполнителя от такого предложения.
+    Team {
+        target: String,
+        rev: i64,
+        reason: String,
+        author_kind: crate::proposals::ProposalAuthor,
+        author: String,
+        session: Option<String>,
+        status: crate::proposals::ProposalStatus,
+        supersedes: Option<String>,
+    },
     /// Объяснение предложения — элемент работы вида `explain` (M7.7 §13.4): поле
     /// `payload.explanation` предложения `proposal` (прежнее заменяется; предложение в любом
     /// статусе). Предложения нет — строки нет (предупреждение итога).
@@ -823,6 +856,52 @@ fn apply_write(
                     tracing::warn!(work = %w.id, target = %first, "уборка: открытых предложений — предел, не записан");
                     Some(format!(
                         "{first}: открытых предложений уборки — {} — кандидат не записан",
+                        pr::PROPOSALS_OPEN_MAX
+                    ))
+                }
+            })
+        }
+        ItemWrite::Team {
+            ref target,
+            rev,
+            ref reason,
+            author_kind,
+            ref author,
+            ref session,
+            status,
+            ref supersedes,
+        } => {
+            use crate::proposals::{self as pr, InsertOutcome, NewProposal};
+            let p = NewProposal {
+                space: w.space_id,
+                ptype: ProposalType::Team,
+                status,
+                targets: vec![pr::SourceRef {
+                    target: target.clone(),
+                    rev,
+                }],
+                payload: serde_json::json!({"supersedes": supersedes}),
+                reason: Some(reason.clone()),
+                basis: vec![target.clone()],
+                dedup_key: Some(pr::key_source_rev(ProposalType::Team, target, rev)),
+                author_kind,
+                author: Some(author.clone()),
+                work_id: Some(w.id),
+                session_id: session.clone(),
+            };
+            Ok(match pr::insert_tx(t, &p)? {
+                InsertOutcome::Inserted(_) => None,
+                InsertOutcome::Existing(_) if status == pr::ProposalStatus::Skipped => None,
+                InsertOutcome::Existing(id) => {
+                    tracing::warn!(work = %w.id, %target, proposal = %id, "общая память команды: у источника уже есть предложение этой ревизии — не записано");
+                    Some(format!(
+                        "{target}: у источника уже есть предложение o:{id} этой ревизии — не записано"
+                    ))
+                }
+                InsertOutcome::Full => {
+                    tracing::warn!(work = %w.id, %target, "общая память команды: открытых предложений — предел, не записано");
+                    Some(format!(
+                        "{target}: открытых предложений команде — {} — не записано",
                         pr::PROPOSALS_OPEN_MAX
                     ))
                 }

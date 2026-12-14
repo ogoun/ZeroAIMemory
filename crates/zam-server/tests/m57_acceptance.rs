@@ -1678,9 +1678,8 @@ async fn acceptance_migration_from_m56_db() {
         ]
         .contains(&o.1.as_str())
     };
-    // и следом 0027 (M7.3): семь новых таблиц и их индексы, и 0028 (M9.1): четыре новые таблицы и
-    // их индексы, индекс `sessions_open_root` — в базе 0023 их не было, эталон —
-    // `migrate_rebuild::objects_0027` и `objects_0028`; прочие прежние объекты от них не меняются
+    // и следом 0027 (M7.3), 0028 (M9.1) и 0029–0030 (M9.4): новые и изменённые ими объекты
+    // не входят в сравнение прежней схемы; их эталоны проверяют тесты `migrate_rebuild`
     // (столбец 0028 у `sessions` — вместе с прочими изменениями `sessions`, фильтр `m6`)
     let new_0027 = common::objects_0027(&db).await;
     assert_eq!(
@@ -1694,14 +1693,21 @@ async fn acceptance_migration_from_m56_db() {
         4,
         "{new_0028:?}"
     );
+    let new_0029 = common::objects_0029(&db).await;
     let m73 = |o: &&Obj| {
         new_0027
             .iter()
             .chain(&new_0028)
+            .chain(&new_0029)
             .any(|(t, n)| *t == o.0 && *n == o.1)
     };
     assert!(
-        !before.0.iter().any(|o| m73(&o)),
+        !before.0.iter().any(|o| {
+            new_0027
+                .iter()
+                .chain(&new_0028)
+                .any(|(t, n)| *t == o.0 && *n == o.1)
+        }),
         "в базе 0023 объектов 0027 и 0028 нет"
     );
     assert_eq!(
@@ -1713,9 +1719,9 @@ async fn acceptance_migration_from_m56_db() {
         before
             .0
             .iter()
-            .filter(|o| !is_entries(o) && !m6(o))
+            .filter(|o| !is_entries(o) && !m6(o) && !m73(o))
             .collect::<Vec<_>>(),
-        "объекты схемы, кроме entries, таблиц 0025, 0027 и 0028"
+        "объекты схемы, кроме entries и новых или изменённых объектов 0025, 0027–0030"
     );
     let entries_sql = &after.0.iter().find(is_entries).unwrap().2;
     assert!(entries_sql.contains("'idea'"), "{entries_sql}");

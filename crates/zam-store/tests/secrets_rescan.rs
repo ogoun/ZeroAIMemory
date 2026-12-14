@@ -795,7 +795,7 @@ async fn rules_version_bump_rescans_old_db_once() {
 
 /// Задача 3 M7.1: правила сканера 3 (русские слова-ключи, значение только из hex) — база,
 /// проверенная правилами 2 (`secrets_scanned_v2/v3 = '2'`), с заметкой и записью «токен: <hex>»
-/// при открытии перемаскирована: в чанках `‹secret›` вместо значения, флаги — 3.
+/// при открытии перемаскирована: в чанках `‹secret›` вместо значения, флаги — текущая `RULES_VERSION`.
 #[tokio::test]
 async fn remask_on_rules_v3() {
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("secrets-rules-v3");
@@ -901,8 +901,9 @@ async fn remask_on_rules_v3() {
             .unwrap();
         assert!(marked > 0, "{kind}: ‹secret› в чанках");
     }
+    let version = zam_markdown::secrets::RULES_VERSION.to_string();
     for flag in [FLAG, FLAG_V3] {
-        assert_eq!(meta_value(&db, flag).await, "3", "{flag}");
+        assert_eq!(meta_value(&db, flag).await, version, "{flag}");
     }
 }
 

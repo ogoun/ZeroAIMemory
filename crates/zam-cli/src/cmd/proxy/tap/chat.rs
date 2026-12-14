@@ -11,7 +11,8 @@
 //!   `cached_tokens` (вверху `usage` или в `prompt_tokens_details`); `completion_tokens`,
 //!   `completion_tokens_details.reasoning_tokens`. Записи в кэш у протокола нет — 0.
 //! - **Конец потока** — `[DONE]` или причина остановки вместе с расходом (поставщик без
-//!   `[DONE]`); иначе разбор не завершён. Кусок с объектом `error` — причина `error`.
+//!   `[DONE]`) **[решение исполнителя M9.1]**; иначе разбор не завершён. Кусок с объектом `error`
+//!   — причина `error`.
 //! - **JSON:** `choices[].message` (`content`, `tool_calls`), `finish_reason`, `usage`.
 use std::collections::BTreeMap;
 
@@ -214,6 +215,19 @@ mod tests {
         let r = feed(Agent::Kimi, SSE, moonshot.as_bytes(), 4, true);
         assert_eq!(r.usage, want);
         assert!(!r.partial);
+    }
+
+    /// Поставщик без `[DONE]`: причина остановки и расход уже есть, поэтому поток завершён и не
+    /// считается оборванным; итог совпадает с обычной фикстурой.
+    #[test]
+    fn chat_without_done_marker_complete() {
+        let without = FINAL.replace("data: [DONE]\n\n", "");
+        assert_ne!(without, FINAL);
+        let r = feed(Agent::Kimi, SSE, without.as_bytes(), 8, true);
+        assert!(!r.partial);
+        assert_eq!(r.stop.as_deref(), Some("stop"));
+        assert_eq!(r.text.as_deref(), Some("Итого 16."));
+        assert_eq!(r.usage.output, 500);
     }
 
     /// §7.4: `delta.tool_calls` по `index` собираются в один вызов (id и имя — из первого куска,

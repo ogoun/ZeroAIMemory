@@ -31,7 +31,7 @@
 //! - решение `decision` (M4.5, §5.1): `data.decision` (ADR-поля, [`DecisionData`]) проверяется,
 //!   неизвестный ключ — 422; запись агента (токен: создание, замещение) сверяется с действующими
 //!   аксиомами-решениями той же области (пространство записи и Knowledge) —
-//!   `warnings: ["decision_near_axiom: i:<id> «…»"]` ([`decision_warnings`]), без отказа записи;
+//!   `warnings: ["decision_near_axiom: i:<id> «…»"]` (`decision_warnings`), без отказа записи;
 //! - `command_regex`, совпадающий с любой командой частой программы (`python`, `git`, …), —
 //!   `warnings: ["trigger_too_broad: <шаблон> — …"]` ([`trigger_warnings`], M8.10 §17.6в п. 4),
 //!   без отказа записи; так же при замещении и `PATCH` триггеров;
@@ -141,7 +141,7 @@ pub struct InsightReq {
 /// объекты; `experiment.result` — `confirmed | refuted | inconclusive`; у `decision` —
 /// `decision` по правилам [`DecisionData`].
 ///
-/// Поля ADR на верхнем уровне `data` решения ([`DECISION_TOP_LEVEL`]) сервер не читает —
+/// Поля ADR на верхнем уровне `data` решения (`DECISION_TOP_LEVEL`) сервер не читает —
 /// 422, даже если `data.decision` есть (создание и `supersede`; ревью задачи 13a M6, I1, m2).
 /// Правку `PATCH` проверяет [`check_insight_data_patch`].
 pub fn check_insight_data(data: &Value) -> Result<(), ApiError> {
@@ -230,7 +230,7 @@ const DECISION_KEYS: [&str; 7] = [
 const NEAR_AXIOMS_MAX: usize = 3;
 
 /// ADR-поля решения (`data.decision` у insight `decision`, спецификация M4.5 §5.1); все
-/// необязательны, строки — до [`DECISION_TEXT_MAX`] символов, вариантов — до 8.
+/// необязательны, строки — до `DECISION_TEXT_MAX` символов, вариантов — до 8.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DecisionData {
     pub context: Option<String>,
@@ -1245,7 +1245,7 @@ fn inherit_kind(data: &mut Value, old: &Value) -> Vec<String> {
 /// `POST /entries/{id}/supersede {новая запись}` → 201 `{entry, superseded}` (повтор по
 /// `Idempotency-Key` — 200); старая — `superseded`, новая — со ссылкой на неё; ничего не
 /// удаляется. Уже `superseded`/`retracted` → 409. Аудит `entry.supersede`. Insight без `data.kind`
-/// — вид прежней записи ([`inherit_kind`], M8.10 §17.6).
+/// — вид прежней записи (`inherit_kind`, M8.10 §17.6).
 pub async fn supersede(
     State(st): State<AppState>,
     p: Principal,

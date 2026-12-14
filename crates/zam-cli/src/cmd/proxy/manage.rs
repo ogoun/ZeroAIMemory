@@ -287,7 +287,11 @@ fn state_line(state: &State, agents: &str) -> String {
         State::Running => format!("Посредник памяти: работает (агенты: {agents})"),
         State::NotResponding(why) => format!("Посредник памяти: работает, но не ответил: {why}"),
         State::Unverified(pid, why) => {
-            format!("Посредник памяти: не опознан (pid {pid} из run.json: {why})")
+            format!(
+                "Посредник памяти: не опознан (pid {pid} из run.json: {why}); процесс не тронут — \
+                 проверьте ~/.zeroaimemory/logs/proxy.log и завершите остаток прошлого запуска \
+                 вручную, затем выполните zam proxy run"
+            )
         }
         State::NotRunning => "Посредник памяти: не запущен".to_string(),
         State::Disabled => "Посредник памяти: выключен".to_string(),
@@ -313,7 +317,7 @@ fn ask_status(paths: &ProxyPaths, run: &RunInfo) -> Result<Value, String> {
 /// Итог запроса `/_zam/status` к порту `port`: тело с `"zam":"proxy"` или причина, почему
 /// `serve` не ответил (решение контроллера M9.1): занят (503), ключ не принят (403), другой
 /// статус, ответ не разобран, нет ответа за [`supervise::CONTROL_TIMEOUT`], порт не принимает
-/// соединения, иной сбой соединения (вид ошибки, без её текста).
+/// соединения, закрытие или сброс до полного ответа, ответ без подписи, иной сбой соединения.
 fn no_answer(reply: std::io::Result<(u16, Vec<u8>)>, port: u16) -> Result<Value, String> {
     use std::io::ErrorKind as K;
     match reply {
@@ -329,7 +333,10 @@ fn no_answer(reply: std::io::Result<(u16, Vec<u8>)>, port: u16) -> Result<Value,
                 format!("нет ответа за {} с", supervise::CONTROL_TIMEOUT.as_secs())
             }
             K::ConnectionRefused => format!("порт 127.0.0.1:{port} не принимает соединения"),
-            k => format!("сбой соединения ({k})"),
+            K::UnexpectedEof => "соединение закрыто до полного ответа".to_string(),
+            K::ConnectionReset => "соединение сброшено до полного ответа".to_string(),
+            K::InvalidData => "ответ без действительной подписи посредника".to_string(),
+            _ => "иной сбой соединения".to_string(),
         }),
     }
 }
@@ -762,8 +769,9 @@ mod tests {
         );
         assert_eq!(
             u.line(),
-            "Посредник памяти: не опознан (pid 42 из run.json: имя процесса не читается) — \
-             подробнее: zam proxy status"
+            "Посредник памяти: не опознан (pid 42 из run.json: имя процесса не читается); процесс \
+             не тронут — проверьте ~/.zeroaimemory/logs/proxy.log и завершите остаток прошлого \
+             запуска вручную, затем выполните zam proxy run — подробнее: zam proxy status"
         );
         // у не опознанного агентов нет — всё равно «не опознан», не «выключен»
         let u0 = obs(&[], Serve::Unverified(run_info(), "x".into()));
@@ -778,7 +786,7 @@ mod tests {
         assert_eq!(ok.unwrap()["pid"], 1);
         /// Ответ `/_zam/status`: код и тело или сбой соединения.
         type Reply = std::io::Result<(u16, Vec<u8>)>;
-        let cases: [(Reply, &str); 7] = [
+        let cases: [(Reply, &str); 10] = [
             (Ok((200, b"not json".to_vec())), "ответ не разобран"),
             (
                 Ok((200, br#"{"zam":"other"}"#.to_vec())),
@@ -790,17 +798,29 @@ mod tests {
                 "ключ управления не принят (ответ 403)",
             ),
             (Ok((500, Vec::new())), "ответ 500"),
-            (Err(Error::from(ErrorKind::TimedOut)), "нет ответа за 2 с"),
+            (Err(Error::from(ErrorKind::TimedOut)), "нет ответа за 3 с"),
             (
                 Err(Error::from(ErrorKind::ConnectionRefused)),
                 "порт 127.0.0.1:7811 не принимает соединения",
+            ),
+            (
+                Err(Error::from(ErrorKind::UnexpectedEof)),
+                "соединение закрыто до полного ответа",
+            ),
+            (
+                Err(Error::from(ErrorKind::ConnectionReset)),
+                "соединение сброшено до полного ответа",
+            ),
+            (
+                Err(Error::from(ErrorKind::InvalidData)),
+                "ответ без действительной подписи посредника",
             ),
         ];
         for (reply, want) in cases {
             assert_eq!(no_answer(reply, 7811).unwrap_err(), want);
         }
         let other = no_answer(Err(Error::other("секрет в тексте")), 7811).unwrap_err();
-        assert!(other.starts_with("сбой соединения ("), "{other}");
+        assert_eq!(other, "иной сбой соединения");
         assert!(!other.contains("секрет"), "{other}");
     }
 
@@ -995,7 +1015,9 @@ mod tests {
         assert_eq!(u["pid"], 42);
         let text = report_text(&u, &u_obs).join("\n");
         assert!(
-            text.starts_with("Посредник памяти: не опознан (pid 42 из run.json: тики)\n"),
+            text.starts_with(
+                "Посредник памяти: не опознан (pid 42 из run.json: тики); процесс не тронут"
+            ),
             "{text}"
         );
     }

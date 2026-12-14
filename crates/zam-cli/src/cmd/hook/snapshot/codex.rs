@@ -12,12 +12,14 @@
 //!   `content[]` вида `text`). `response_item` с `role: "user"` не берутся: в них
 //!   `<environment_context>` и `<user_instructions>` (правила проекта не копируются, §2). Части
 //!   запроса — вставки Codex целиком снимает [`user_text`] по правилу самого Codex
-//!   ([`is_insert`]; общий с посредником памяти, M9.1);
+//!   (`is_insert`; общий с посредником памяти, M9.1);
 //! - команда — `response_item` `function_call` с именем `shell`/`shell_command`/`exec_command`
 //!   (`arguments` — JSON-строка: `command` строкой или массивом, `cmd`) или `local_shell_call`
 //!   (`action.command`); исход — `function_call_output` с тем же `call_id` (`metadata.exit_code`
 //!   или «Exit code: N»). Codex 0.174 — `item_completed` `CommandExecution`: `command` —
-//!   `[оболочка, ключ, команда]`, исход — `exit_code` (без него — `status: "failed"`); вызовы
+//!   `[оболочка, ключ, команда]`, исход — `exit_code` (без него — `status: "failed"|"declined"`).
+//!   Строка с `aggregated_output` больше общего предела разбирается специальным представлением
+//!   без полного JSON-дерева; вывод ограничен 64 КиБ для итога субагента. Вызовы
 //!   `custom_tool_call` `exec` («режим кода») — сценарии, а не команды: их команды приходят теми
 //!   же `CommandExecution`. `CommandExecution` с `id` уже учтённого вызова оболочки (журнал с
 //!   обоими видами) только дополняет его исход;
@@ -41,15 +43,17 @@
 //!
 //! Режим субагента (M8.8, журнал субагента — свой файл `rollout-*.jsonl`, путь из
 //! `agent_transcript_path` входа `SubagentStop`): сборщик итога ([`Collector`]) — каждый
-//! `function_call`/`custom_tool_call`/`local_shell_call` — действие; файлы Codex читает командами
+//! `function_call`/`custom_tool_call`/`local_shell_call` и `CommandExecution` — действие; файлы
+//! Codex читает командами
 //! оболочки (`cat`, `sed -n`, `nl`…) или `read_file` (`path`/`file_path`); ответ инструмента
 //! записи в память — `function_call_output` (`output` строкой или JSON) или `mcp_tool_call_end`
 //! (`result`); последний ответ модели — `event_msg` `agent_message` и `response_item` `message`
 //! с `role: assistant` (`output_text`).
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use serde::Deserialize;
+use serde::de::Visitor;
+use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 use zam_core::snapshot::tools::{ToolKind, command_text, exit_failed, is_patch_command, tool_kind};
 use zam_core::snapshot::{SnapCommand, SnapshotData};
@@ -86,96 +90,9 @@ pub const PREFILTER_SUB: [&str; 11] = [
     "\"mcp_tool_call_end\"",
 ];
 
-/// Вставки Codex в сообщения пользователя: начало и конец части целиком **[решение контроллера
-/// M9.1]**. Правило и перечень — Codex 0.174.0, `codex-rs/thread-store/src/local/
-/// rollout_migration/rollback.rs`, `is_known_contextual_user_text` (сохраняемые формы:
-/// правила `AGENTS.md`, окружение, навык, команда `!` пользователя, прерванный ход, итог
-/// субагента, подсказки плагинов, цель); плюс прежняя форма правил `<user_instructions>`
-/// (Codex до правил `AGENTS.md`, снимок M6).
-const INSERT_PAIRS: [(&str, &str); 9] = [
-    ("# AGENTS.md instructions", "</INSTRUCTIONS>"),
-    ("<environment_context>", "</environment_context>"),
-    ("<skill>", "</skill>"),
-    ("<user_shell_command>", "</user_shell_command>"),
-    ("<turn_aborted>", "</turn_aborted>"),
-    ("<subagent_notification>", "</subagent_notification>"),
-    ("<recommended_plugins>", "</recommended_plugins>"),
-    ("<goal_context>", "</goal_context>"),
-    ("<user_instructions>", "</user_instructions>"),
-];
-
-/// Предупреждения Codex с ролью `user` (тот же источник): по началу части.
-const WARN_HEADS: [&str; 2] = [
-    "Warning: The maximum number of unified exec processes you can keep open is",
-    "Warning: Your account was flagged for potentially high-risk cyber activity",
-];
-
-/// Предупреждение об `apply_patch` через `exec_command` (тот же источник): начало и конец части.
-const WARN_APPLY_PATCH: (&str, &str) = (
-    "Warning: apply_patch was requested via ",
-    "Use the apply_patch tool instead of exec_command.",
-);
-
-/// Начало сводки сжатия Codex (`SUMMARY_PREFIX`, `codex-rs/prompts/src/compact.rs`; так же
-/// узнаёт её `core/tests/common/context_snapshot/normalize.rs`): часть, начинающаяся с него, —
-/// сводка.
-const SUMMARY_HEAD: &str = "Another language model started to solve this problem";
-
-/// Продолжение от хука Codex (`codex-rs/protocol/src/items.rs`, `parse_hook_prompt_fragment`):
-/// `<hook_prompt hook_run_id="…">…</hook_prompt>` с непустым `hook_run_id`.
-fn is_hook_prompt(t: &str) -> bool {
-    let Some(rest) = t.strip_prefix("<hook_prompt") else {
-        return false;
-    };
-    let Some((attrs, _)) = rest.split_once('>') else {
-        return false;
-    };
-    attrs.starts_with(char::is_whitespace)
-        && t.ends_with("</hook_prompt>")
-        && attrs
-            .split_once("hook_run_id=")
-            .and_then(|(_, v)| v.trim_start().strip_prefix(['"', '\'']))
-            .is_some_and(|v| {
-                v.split(['"', '\''])
-                    .next()
-                    .is_some_and(|id| !id.trim().is_empty())
-            })
-}
-
-/// Часть `text` сообщения пользователя Codex — вставка Codex целиком (модуль; единый источник для
-/// снимка сессии и посредника памяти `cmd::proxy::history`, M9.1): после снятия пробелов по
-/// краям начинается открывающей меткой и кончается закрывающей ([`INSERT_PAIRS`],
-/// `<external_<ключ>>…</external_<ключ>>`, `<codex_internal_context…>`, продолжение от хука),
-/// предупреждение Codex ([`WARN_HEADS`], [`WARN_APPLY_PATCH`]) или сводка сжатия
-/// ([`SUMMARY_HEAD`]). Упоминание метки внутри текста человека — не вставка.
-pub fn is_insert(text: &str) -> bool {
-    let t = text.trim();
-    is_hook_prompt(t)
-        || INSERT_PAIRS
-            .iter()
-            .any(|(start, end)| t.starts_with(start) && t.ends_with(end))
-        || (t.starts_with("<external_")
-            && t.split_once('>')
-                .and_then(|(start, _)| start.strip_prefix("<external_"))
-                .is_some_and(|key| t.ends_with(&format!("</external_{key}>"))))
-        || (t.starts_with("<codex_internal_context") && t.ends_with("</codex_internal_context>"))
-        || WARN_HEADS.iter().any(|h| t.starts_with(h))
-        || (t.starts_with(WARN_APPLY_PATCH.0) && t.ends_with(WARN_APPLY_PATCH.1))
-        || t.starts_with(SUMMARY_HEAD)
-}
-
-/// Текст сообщения пользователя Codex из частей `parts` (строка сообщения — одна часть): части-
-/// вставки ([`is_insert`]) сняты целиком, остальные — через перевод строки, пробелы по краям
-/// сняты. Только вставки — пусто.
-pub fn user_text<'a>(parts: impl IntoIterator<Item = &'a str>) -> String {
-    parts
-        .into_iter()
-        .filter(|p| !is_insert(p))
-        .collect::<Vec<_>>()
-        .join("\n")
-        .trim()
-        .to_string()
-}
+#[cfg(test)]
+use zam_core::snapshot::prompt::codex_is_insert as is_insert;
+pub use zam_core::snapshot::prompt::codex_user_text as user_text;
 
 /// Агент таблицы инструментов (`zam_core::snapshot::tools`).
 const AGENT: &str = "codex";
@@ -205,6 +122,57 @@ struct Payload {
     result: Option<Value>,
     /// `item_completed` Codex 0.174: `UserMessage`, `CommandExecution`, `FileChange` и прочие.
     item: Option<Value>,
+}
+
+/// Длинная `CommandExecution`: `aggregated_output` не материализуется целиком, нужны только его
+/// первые 64 КиБ для итога субагента. Остальные длинные записи по-прежнему пропускаются.
+#[derive(Deserialize)]
+struct LongLine {
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    payload: Option<LongPayload>,
+}
+
+#[derive(Deserialize)]
+struct LongPayload {
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    item: Option<LongItem>,
+}
+
+#[derive(Deserialize)]
+struct LongItem {
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    id: Option<Value>,
+    command: Option<Value>,
+    exit_code: Option<Value>,
+    status: Option<Value>,
+    aggregated_output: Option<CappedString>,
+}
+
+struct CappedString(String);
+
+impl<'de> Deserialize<'de> for CappedString {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Cap;
+        impl Visitor<'_> for Cap {
+            type Value = CappedString;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("строка вывода CommandExecution")
+            }
+
+            fn visit_str<E>(self, s: &str) -> Result<Self::Value, E> {
+                let mut end = s.len().min(super::subagent::OUTPUT_SCAN_MAX);
+                while !s.is_char_boundary(end) {
+                    end -= 1;
+                }
+                Ok(CappedString(s[..end].to_string()))
+            }
+        }
+        d.deserialize_str(Cap)
+    }
 }
 
 /// Откуда взят запрос: прежний `user_message` или `UserMessage` Codex 0.174.
@@ -335,16 +303,24 @@ impl CodexAdapter {
                     .and_then(Value::as_i64)
                     .map(|c| c != 0)
                     .or_else(|| match item.get("status").and_then(Value::as_str) {
-                        Some("failed") => Some(true),
+                        Some("failed" | "declined") => Some(true),
                         Some("completed") => Some(false),
                         _ => None,
                     });
-                let known = item
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .and_then(|id| self.shell_ids.get(id).copied());
+                let id = item.get("id").and_then(Value::as_str);
+                let known = id.and_then(|id| self.shell_ids.get(id).copied());
                 if let Some(i) = known {
                     // тот же вызов уже учтён прежним видом — только исход, если его ещё нет
+                    if let (Some(c), Some(id)) = (self.sub.as_mut(), id)
+                        && c.wants(id)
+                    {
+                        let out = item.get("aggregated_output");
+                        c.output(
+                            id,
+                            &out.map(value_text).unwrap_or_default(),
+                            failed == Some(true),
+                        );
+                    }
                     let c = &mut self.data.commands[i];
                     if c.failed.is_none() {
                         c.failed = failed;
@@ -357,6 +333,19 @@ impl CodexAdapter {
                 if cmd.trim().is_empty() {
                     return;
                 }
+                if self.sub.is_some() {
+                    self.sub_call(id, "exec_command", item, Some(&cmd));
+                }
+                if let (Some(c), Some(id)) = (self.sub.as_mut(), id)
+                    && c.wants(id)
+                {
+                    let out = item.get("aggregated_output");
+                    c.output(
+                        id,
+                        &out.map(value_text).unwrap_or_default(),
+                        failed == Some(true),
+                    );
+                }
                 if is_patch_command(&cmd) {
                     self.files(&cmd);
                     return;
@@ -365,29 +354,20 @@ impl CodexAdapter {
             }
             Some("FileChange") => {
                 let mut paths: Vec<String> = Vec::new();
+                let mut seen: HashSet<String> = HashSet::new();
                 let mut add = |p: Option<&str>| {
                     if let Some(p) = p.map(str::trim).filter(|p| !p.is_empty())
-                        && !paths.iter().any(|x| x == p)
+                        && seen.insert(p.to_string())
                     {
                         paths.push(p.to_string());
                     }
                 };
-                match item.get("changes") {
-                    // `{<путь>: {type, unified_diff, move_path}}`
-                    Some(Value::Object(m)) => {
-                        for (path, ch) in m {
-                            add(Some(path));
-                            add(ch.get("move_path").and_then(Value::as_str));
-                        }
+                // `{<путь>: {type, unified_diff, move_path}}`; других видов в живом журнале нет.
+                if let Some(Value::Object(m)) = item.get("changes") {
+                    for (path, ch) in m {
+                        add(Some(path));
+                        add(ch.get("move_path").and_then(Value::as_str));
                     }
-                    // запасной вид — массив `[{path, move_path?}]`
-                    Some(Value::Array(a)) => {
-                        for ch in a {
-                            add(ch.get("path").and_then(Value::as_str));
-                            add(ch.get("move_path").and_then(Value::as_str));
-                        }
-                    }
-                    _ => {}
                 }
                 self.paths(paths);
             }
@@ -467,6 +447,34 @@ impl CodexAdapter {
 }
 
 impl TranscriptAdapter for CodexAdapter {
+    fn accept_long_line(&mut self, line: &str) -> bool {
+        let l: LongLine = match serde_json::from_str(line) {
+            Ok(l) => l,
+            Err(_) => return false,
+        };
+        if l.kind.as_deref() != Some("event_msg") {
+            return false;
+        }
+        let Some(p) = l.payload else { return false };
+        if p.kind.as_deref() != Some("item_completed") {
+            return false;
+        }
+        let Some(item) = p.item else { return false };
+        if item.kind.as_deref() != Some("CommandExecution") || item.command.is_none() {
+            return false;
+        }
+        let item = serde_json::json!({
+            "type": "CommandExecution",
+            "id": item.id,
+            "command": item.command,
+            "exit_code": item.exit_code,
+            "status": item.status,
+            "aggregated_output": item.aggregated_output.map(|s| s.0),
+        });
+        self.item(&item);
+        true
+    }
+
     fn accept_line(&mut self, line: &str) {
         let l: Line = match serde_json::from_str(line) {
             Ok(l) => l,
@@ -656,7 +664,7 @@ fn string_end(b: &[u8], start: usize) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use std::collections::{BTreeMap, HashSet};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use zam_core::snapshot::SnapTrigger;
 
@@ -684,6 +692,9 @@ mod tests {
         cwd: Option<String>,
         cli_version: Option<String>,
         prompts: usize,
+        /// Ожидаемые запросы после снятия повтора двух видов журнала; текст наружу не печатается.
+        prompt_texts: Vec<String>,
+        last_prompt: Option<(PromptFrom, String)>,
         compacted: usize,
         commands: usize,
         command_ids: HashSet<String>,
@@ -701,6 +712,21 @@ mod tests {
     }
 
     impl Raw {
+        fn prompt(&mut self, m: String, from: PromptFrom) {
+            if m.is_empty() {
+                return;
+            }
+            if let Some((prev, last)) = &self.last_prompt
+                && *prev != from
+                && *last == m
+            {
+                self.last_prompt = None;
+                return;
+            }
+            self.last_prompt = Some((from, m.clone()));
+            self.prompt_texts.push(m);
+        }
+
         fn call(&mut self, p: &Value, cmd: Option<String>) {
             match cmd {
                 Some(c) if is_patch_command(&c) => self.patches += 1,
@@ -750,6 +776,7 @@ mod tests {
                         .collect();
                     let text = user_text(text);
                     r.item_prompts += usize::from(!text.is_empty());
+                    r.prompt(text, PromptFrom::Item);
                 }
                 // исход — `exit_code`, без него — `status` `failed`/`completed`
                 Some("CommandExecution") => {
@@ -757,7 +784,7 @@ mod tests {
                     let code = p.pointer("/item/exit_code").is_some_and(Value::is_i64);
                     let status = matches!(
                         p.pointer("/item/status").and_then(Value::as_str),
-                        Some("failed" | "completed")
+                        Some("failed" | "declined" | "completed")
                     );
                     r.item_exit_codes += usize::from(code || status);
                 }
@@ -771,8 +798,9 @@ mod tests {
                     r.cli_version = s("cli_version");
                 }
                 ("event_msg", Some("user_message")) => {
-                    let m = s("message").unwrap_or_default();
-                    r.prompts += usize::from(!user_text([m.as_str()]).is_empty());
+                    let m = user_text([s("message").unwrap_or_default().as_str()]);
+                    r.prompts += usize::from(!m.is_empty());
+                    r.prompt(m, PromptFrom::Event);
                 }
                 ("event_msg", Some("exec_command_end")) => {
                     r.exec_end_codes += usize::from(p.get("exit_code").is_some());
@@ -818,6 +846,18 @@ mod tests {
     }
 
     #[test]
+    fn agent_message_board_is_insert_only_as_whole_part() {
+        let notice =
+            "<agent_message_board_notification>новое сообщение</agent_message_board_notification>";
+        assert!(is_insert(notice));
+        assert_eq!(user_text([notice, "вопрос человека"]), "вопрос человека");
+        assert_eq!(user_text([notice]), "");
+        assert!(!is_insert(
+            "Разбери <agent_message_board_notification> в журнале"
+        ));
+    }
+
+    #[test]
     #[ignore = "живой журнал Codex: путь — в ZAM_LIVE_CODEX_JOURNAL"]
     fn live_journal() {
         let Some(path) = std::env::var_os(LIVE_ENV).map(PathBuf::from) else {
@@ -858,13 +898,15 @@ mod tests {
             session: String::new(),
             trigger: SnapTrigger::Manual,
             tail_kb: TAIL_KB,
-            deadline: Duration::from_secs(30),
+            deadline: Duration::from_millis(250),
             max_bytes: MAX_BYTES,
             summary: None,
             min_len: None,
             subagent: None,
         };
+        let parse_started = Instant::now();
         let snap = take(&path, &opts).expect("take: снимок журнала не построен");
+        let parse_ms = parse_started.elapsed().as_millis();
 
         println!(
             "Codex {}: строк {} (не JSON {}), байт {}\nвиды строк:\n{}\nинструменты:\n{}",
@@ -906,7 +948,7 @@ mod tests {
             hint.is_some() && hint == raw.session
         );
         println!(
-            "снимок хука (хвост {TAIL_KB} КиБ): {:?}, запросов {}, команд {} (с исходом {}), \
+            "снимок хука (хвост {TAIL_KB} КиБ, разбор {parse_ms} мс): {:?}, запросов {}, команд {} (с исходом {}), \
              файлов {}, конспект {}, пропущено {}, начало {:?}, конец {:?}",
             snap.status,
             snap.data.prompts.len(),
@@ -925,7 +967,7 @@ mod tests {
 
         // ожидаемое — по тому виду строк, что есть в журнале: прежний (`user_message`, вызовы
         // оболочки с ответом) или `item_completed` Codex 0.174; если есть оба — по большему
-        let prompts = raw.prompts.max(raw.item_prompts);
+        let prompts = raw.prompt_texts.len();
         let commands = raw.commands.max(raw.item_commands);
         let exits = with_output.max(raw.item_exit_codes);
         let mut bad: Vec<String> = Vec::new();
@@ -944,8 +986,8 @@ mod tests {
         );
         check(skipped == 0, format!("адаптер пропустил строк: {skipped}"));
         check(
-            data.prompts.len() == prompts,
-            format!("запросов: адаптер {}, журнал {prompts}", data.prompts.len()),
+            data.prompts == raw.prompt_texts,
+            "текст и порядок запросов адаптера отличаются от журнала".into(),
         );
         check(
             data.commands.len() == commands,

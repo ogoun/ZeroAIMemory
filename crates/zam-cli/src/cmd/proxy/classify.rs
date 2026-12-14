@@ -10,7 +10,8 @@
 //!     нет **[решение контроллера M9.1]**.
 //! - **Codex** — JSON заголовка `x-codex-turn-metadata`: сессия `session_id`, ход `turn_id`, класс
 //!   `request_kind` (сжатие — `compaction`), родитель `parent_thread_id`; субагент —
-//!   `x-openai-subagent`; сжатие — ещё и `{"type": "compaction_trigger"}` последним в `input` тела.
+//!   `x-openai-subagent` плюс стабильный `thread-id`, если его шлёт текущая версия Codex; сжатие —
+//!   ещё и `{"type": "compaction_trigger"}` последним в `input` тела.
 //! - **Kimi Code** — сессия `prompt_cache_key` тела; JSON заголовка `x-msh-client-metadata`
 //!   (исходник Kimi Code `requestMetadata.ts`, i:01M98RECAGEQK94NSX25T87CFB):
 //!   - `step_reason` — `turn_start | tool_results | compact`; есть только у шагов хода и у сжатия;
@@ -20,7 +21,8 @@
 //!
 //!   Класс: `step_reason=compact` — `compaction`; метаданные есть, `step_reason` нет (служебная
 //!   операция, например подсказка следующего запроса) — `auxiliary`; роль не `main` — `subagent`
-//!   (`sub_id` — роль); иначе `main`. Метаданных нет совсем — `main`.
+//!   (`sub_id` — роль); иначе `main`. Метаданных нет совсем — `main`
+//!   **[решение исполнителя M9.1]**.
 //!
 //! - [`classify_headers`] — всё, что видно по заголовкам до передачи (Claude Code, Codex). У Kimi
 //!   Code id сессии есть только в теле, поэтому его метаданные (`x-msh-client-metadata`) разбирает
@@ -41,6 +43,7 @@
 use serde_json::Value;
 use zam_core::proxy::RequestClass;
 
+use super::http::header;
 use crate::cmd::hook::Agent;
 
 /// Наибольшая длина id и имени класса, байт (модуль).
@@ -89,14 +92,6 @@ impl ReqInfo {
     }
 }
 
-/// Значение заголовка `name` (регистр имени не важен) как текст UTF-8.
-fn header<'a>(headers: &'a [(String, Vec<u8>)], name: &str) -> Option<&'a str> {
-    headers
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case(name))
-        .and_then(|(_, v)| std::str::from_utf8(v).ok())
-}
-
 /// Заголовок `name` с объектом JSON.
 fn json_header(headers: &[(String, Vec<u8>)], name: &str) -> Option<Value> {
     header(headers, name)
@@ -139,8 +134,17 @@ pub fn classify_headers(agent: Agent, headers: &[(String, Vec<u8>)]) -> ReqInfo 
             let meta = meta.as_ref();
             info.session_id = field(meta, "session_id");
             info.turn_key = field(meta, "turn_id");
-            info.parent_session = field(meta, "parent_thread_id");
+            info.parent_session = field(meta, "parent_thread_id")
+                .or_else(|| id(header(headers, "x-codex-parent-thread-id")));
             info.sub_id = id(header(headers, "x-openai-subagent"));
+            if let Some(kind) = info.sub_id.take() {
+                let thread = id(header(headers, "thread-id"))
+                    .filter(|thread| Some(thread) != info.session_id.as_ref());
+                info.sub_id = Some(match thread {
+                    Some(thread) => format!("{kind}:{thread}"),
+                    None => kind,
+                });
+            }
             info.class = match field(meta, "request_kind").as_deref() {
                 Some("compaction") => RequestClass::Compaction,
                 Some("turn") | None if info.sub_id.is_some() => RequestClass::Subagent,
@@ -278,6 +282,35 @@ mod tests {
         assert_eq!(id(Some(" s\u{7}x ")), None);
         assert_eq!(id(Some("  ")), None);
         assert_eq!(id(Some(" sess-1 ")).as_deref(), Some("sess-1"));
+    }
+
+    #[test]
+    fn codex_thread_id_distinguishes_subagents() {
+        let headers = |thread: &str, with_parent_header: bool| {
+            let mut h = vec![
+                (
+                    "x-codex-turn-metadata".to_string(),
+                    serde_json::json!({"session_id": "parent-fx", "turn_id": "turn-fx"})
+                        .to_string()
+                        .into_bytes(),
+                ),
+                ("x-openai-subagent".to_string(), b"collab_spawn".to_vec()),
+                ("thread-id".to_string(), thread.as_bytes().to_vec()),
+            ];
+            if with_parent_header {
+                h.push((
+                    "x-codex-parent-thread-id".to_string(),
+                    b"parent-fx".to_vec(),
+                ));
+            }
+            h
+        };
+        let a = classify_headers(Agent::Codex, &headers("child-a", true));
+        let b = classify_headers(Agent::Codex, &headers("child-b", false));
+        assert_eq!(a.sub_id.as_deref(), Some("collab_spawn:child-a"));
+        assert_eq!(b.sub_id.as_deref(), Some("collab_spawn:child-b"));
+        assert_eq!(a.parent_session.as_deref(), Some("parent-fx"));
+        assert_eq!(a.class, RequestClass::Subagent);
     }
 
     /// Решение контроллера M9.1: новый ход Kimi Code — по `step_reason=turn_start`, а не по смене

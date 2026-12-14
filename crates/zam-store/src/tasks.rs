@@ -166,7 +166,7 @@ impl TaskData {
         }
     }
 
-    /// Применяет клиентский патч `data`: поля [`CLIENT_KEYS`], `null` снимает поле. Поля сервера
+    /// Применяет клиентский патч `data`: поля `CLIENT_KEYS`, `null` снимает поле. Поля сервера
     /// и неизвестные — ошибка с текстом `data.<поле>: …` (422).
     pub fn apply_patch(&mut self, patch: &Value) -> Result<(), String> {
         let o = patch

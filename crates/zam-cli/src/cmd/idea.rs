@@ -13,7 +13,7 @@
 //! - `review <w:id> --plan|--return|--decline|--done --summary-file F [--missing T] [--basis
 //!   ID]… [--similar w:ID]… [--task k:ID | --task-title T --task-body-file F --task-priority
 //!   P] [--key K]` — разбор идеи агентом (`POST /entries/{id}/review`, M6.5 §5): «Разобрано
-//!   w:<id>: <исход>[ → задача k:<id>]», повтор по `--key` (`Idempotency-Key` одного разбора) —
+//!   `w:<id>: <исход>[ → задача k:<id>]`», повтор по `--key` (`Idempotency-Key` одного разбора) —
 //!   с « (повтор)». Разбор — всегда действие агента: `--by` нет. Сервер без флага
 //!   `idea_review` в `/health` — код 1 с [`OLD_SERVER_REVIEW`];
 //! - `new <заголовок> [--body T | --file F.md] [--priority …] [--horizon YYYY-MM-DD] [--tag X]…
@@ -427,7 +427,7 @@ fn review_body(o: &ReviewOpts, summary: &str, task_body: Option<&str>) -> Result
     Ok(b)
 }
 
-/// Строка итога разбора: «Разобрано w:<id>: <исход>[ → задача k:<id>]», повтор по ключу —
+/// Строка итога разбора: «Разобрано `w:<id>: <исход>[ → задача k:<id>]`», повтор по ключу —
 /// « (повтор)».
 fn review_line(id: &str, outcome: &str, v: &Value) -> String {
     let mut s = format!("Разобрано w:{id}: {outcome}");

@@ -67,7 +67,9 @@
 //! `/recall(prompt)` в том же бюджете ([`recovery`]); пакет восстановления — первым текстом, на
 //! месте отложенного вывода (канал минус место ответа запроса: при `deep` справке остаётся
 //! `DEEP_ROOM`), очередь отложенного ждёт следующего запроса. Ключ `recovery` выключен — пакета
-//! нет. Сервер не ответил — метка остаётся до следующего запроса.
+//! нет. Сервер не ответил — метка остаётся до следующего запроса. Непустой выданный пакет ставит
+//! защиту от повторного обзора ([`deferred::mark_recovery`]); новый непустой запрос человека её
+//! снимает. Пустой ответ и контрольная группа защиту не создают.
 //!
 //! M9.1 §5.1: нет файла регистрации сессии у посредника памяти — регистрация с режимами из кэша
 //! `hooks.json` ([`super::proxy::ensure_registered`]; агент не включён — ничего), без сети.
@@ -101,6 +103,9 @@ pub fn run(env: &Env, inp: &Input, s: &Settings) -> Output {
     let relayed = zam_core::text::is_relayed_message(raw);
     if let Some(id) = session {
         cache::write_current_session(env, id);
+        if !raw.trim().is_empty() && !relayed {
+            deferred::clear_recovery(env, id);
+        }
         // регистрация у посредника памяти, если `session-start` её не записал (M9.1 §5.1)
         super::proxy::ensure_registered(env, id);
         if s.flag_on(Flag::SessionJournal) && !relayed {
@@ -163,7 +168,14 @@ pub fn run(env: &Env, inp: &Input, s: &Settings) -> Output {
     };
     let (out, recovered) = fetch(env, inp, s, prompt, deep, &kept, recover);
     let first = match recovered {
-        Some(r) => join_parts(late.as_deref().unwrap_or(""), &join_parts(&r, &subs)),
+        Some(r) => {
+            if !r.trim().is_empty()
+                && let Some(id) = session
+            {
+                deferred::mark_recovery(env, id);
+            }
+            join_parts(late.as_deref().unwrap_or(""), &join_parts(&r, &subs))
+        }
         None => pending,
     };
     let out = with_hint(&inp.event, deferred::join(&inp.event, &first, out), hint);
@@ -378,6 +390,9 @@ fn recovery(env: &Env, client: &Client, s: &Settings, session: &str, max: usize)
             }
             cache::note_holdout(env, Some(session), &v);
             super::deferred::clear_compacted(env, session);
+            if v["holdout"].as_bool() == Some(true) {
+                return Some(String::new());
+            }
             let text = v["text"].as_str().unwrap_or_default().trim_end();
             Some(match (text.is_empty(), tail.trim().is_empty()) {
                 (_, true) => text.to_string(),

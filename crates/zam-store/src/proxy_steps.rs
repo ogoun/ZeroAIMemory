@@ -68,6 +68,16 @@ pub const BATCH_ID_MAX_CHARS: usize = 128;
 /// Сколько дней помнится ключ пачки расхода (`usage_batches`).
 pub const USAGE_BATCH_TTL_DAYS: i64 = 7;
 
+/// Общий эталон тестов схемы 0028: определение столбца `sessions`, добавленного миграцией.
+pub const SESSIONS_COLUMN_0028: &str = "last_step_at TEXT";
+/// Общий эталон тестов схемы 0028: имя индекса открытых корневых сессий.
+pub const SESSIONS_INDEX_0028: &str = "sessions_open_root";
+/// SQL индекса 0028 как его хранит `sqlite_master` (без заключительной точки с запятой).
+pub const SESSIONS_INDEX_0028_SQL: &str = concat!(
+    "CREATE INDEX sessions_open_root ON sessions(solution_guid) ",
+    "WHERE ended_at IS NULL AND parent_id IS NULL"
+);
+
 /// Итог [`insert_steps`]; в JSON — ответ `POST /sessions/{id}/steps`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 pub struct StepsInsert {
@@ -206,6 +216,11 @@ fn check_step(i: usize, s: &Step) -> Result<Timestamp, StoreError> {
         return Err(bad("seq: от 1 до 2^63 − 1"));
     }
     check_name(&format!("steps[{i}].agent"), &s.agent, false)?;
+    if let Some(id) = &s.step_id
+        && (id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return Err(bad("step_id: 32 hex-символа"));
+    }
     check_name(&format!("steps[{i}].class"), s.class.as_str(), false)?;
     check_name(
         &format!("steps[{i}].model"),
@@ -284,11 +299,12 @@ const SAME_STEP_SQL: &str = "SELECT seq FROM session_steps
        AND cache_write_5m = ?15 AND cache_write_1h = ?16 AND output = ?17 AND reasoning = ?18
        AND prompt IS ?19 AND answer IS ?20 AND calls = ?21 AND quota = ?22";
 
-const INSERT_STEP_SQL: &str = "INSERT INTO session_steps (session_id, seq, agent, class, mode,
+const INSERT_STEP_SQL: &str =
+    "INSERT INTO session_steps (session_id, seq, step_id, agent, class, mode,
        sub_id, turn_key, model, prompt, answer, started_at, ms, status, partial, history_reset,
        calls, quota, input_fresh, cache_read, cache_write_5m, cache_write_1h, output, reasoning)
      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18,
-             ?19, ?20, ?21, ?22, ?23)";
+             ?19, ?20, ?21, ?22, ?23, ?24)";
 
 /// Прибавка к суммам дня (`?6` запросов, `?7` ошибок, `?8..=?13` расход).
 const DAILY_SQL: &str = "INSERT INTO model_usage_daily (day, agent, model, class, solution,
@@ -311,8 +327,9 @@ const QUOTA_SQL: &str = "INSERT INTO agent_quota (agent, at, quota) VALUES (?1, 
      ON CONFLICT (agent) DO UPDATE SET at = excluded.at, quota = excluded.quota
      WHERE excluded.at >= agent_quota.at";
 
-/// Начало последнего шага сессии с содержимым: `max(last_step_at, начало шага)` — досланный
-/// спулом старый шаг момент не уменьшает (M9.1 §8.4; рецензия T13, раунд исправлений 1).
+/// Начало последнего шага сессии с содержимым: `max(last_step_at, min(начало шага, сейчас))` —
+/// досланный спулом старый шаг момент не уменьшает, а часы клиента в будущем не держат сессию
+/// живой (M9.1 §8.4; рецензия T13, раунд исправлений 1).
 const LAST_STEP_SQL: &str = "UPDATE sessions SET last_step_at = ?2
      WHERE id = ?1 AND (last_step_at IS NULL OR last_step_at < ?2)";
 
@@ -320,7 +337,7 @@ const LAST_STEP_SQL: &str = "UPDATE sessions SET last_step_at = ?2
 /// описании модуля); в той же транзакции — суммы дня (`model_usage_daily`; решение — `solution`
 /// пачки, нет — решение сессии, нет и его — `''`), квота агента (последний по `started_at`
 /// записанный шаг с непустой квотой) и `sessions.last_step_at` — начало самого позднего
-/// записанного шага классов `main` и `subagent` ([`LAST_STEP_SQL`]) **[решение контроллера
+/// записанного шага классов `main` и `subagent` (`LAST_STEP_SQL`) **[решение контроллера
 /// M9.1]**. Некорректная пачка — [`StoreError::BadInput`]; сессии нет
 /// — [`StoreError::NotFound`]; у сессии другое решение — [`StoreError::Conflict`].
 pub async fn insert_steps(
@@ -348,7 +365,8 @@ pub async fn insert_steps(
         return Ok(StepsInsert::default());
     }
     let (id, steps) = (session_id.to_string(), b.steps.clone());
-    db.write(move |t| insert_tx(t, &id, solution.as_deref(), &steps, &prepared))
+    let server_now = fmt_ts(crate::time::now());
+    db.write(move |t| insert_tx(t, &id, solution.as_deref(), &steps, &prepared, &server_now))
         .await
 }
 
@@ -393,6 +411,7 @@ fn insert_tx(
     solution: Option<&str>,
     steps: &[Step],
     prepared: &[Prepared],
+    server_now: &str,
 ) -> Result<StepsInsert, StoreError> {
     let solution = steps_solution(t, session, solution)?;
     let stored_max: i64 = t.query_row(
@@ -403,6 +422,9 @@ fn insert_tx(
     // следующий номер — после записанных и после номеров пачки (правило 3 модуля)
     let mut max = steps.iter().map(|s| big(s.seq)).fold(stored_max, i64::max);
     let mut same = t.prepare_cached(SAME_STEP_SQL)?;
+    let mut by_id = t.prepare_cached(
+        "SELECT EXISTS (SELECT 1 FROM session_steps WHERE session_id = ?1 AND step_id = ?2)",
+    )?;
     let mut taken = t.prepare_cached(
         "SELECT EXISTS (SELECT 1 FROM session_steps WHERE session_id = ?1 AND seq = ?2)",
     )?;
@@ -418,45 +440,52 @@ fn insert_tx(
     for (s, p) in steps.iter().zip(prepared) {
         let u = &s.usage;
         let mut seq = big(s.seq);
-        // [решение контроллера M9.1] свободный номер — новый шаг; занятый — повтор, если в сессии
-        // есть тот же шаг не из этой пачки или из этой пачки с тем же номером клиента (точный
-        // дубль внутри пачки), иначе следующий номер сессии
+        if let Some(id) = &s.step_id
+            && by_id.query_row(params![session, id], |r| r.get::<_, bool>(0))?
+        {
+            out.duplicates += 1;
+            continue;
+        }
+        // У шага без ключа сохраняется сравнение полей; с ключом занятый номер — сразу
+        // перенумерация, потому что другой ключ означает другой запрос.
         if taken.query_row(params![session, seq], |r| r.get::<_, bool>(0))? {
-            let twins = same
-                .query_map(
-                    params![
-                        session,
-                        p.started_at,
-                        s.agent,
-                        s.class.as_str(),
-                        s.mode.as_str(),
-                        s.sub_id,
-                        s.turn_key,
-                        s.model,
-                        big(s.ms),
-                        i64::from(s.status),
-                        s.partial,
-                        s.history_reset,
-                        big(u.input_fresh),
-                        big(u.cache_read),
-                        big(u.cache_write_5m),
-                        big(u.cache_write_1h),
-                        big(u.output),
-                        big(u.reasoning),
-                        p.prompt,
-                        p.answer,
-                        p.calls,
-                        p.quota
-                    ],
-                    |r| r.get::<_, i64>(0),
-                )?
-                .collect::<Result<Vec<_>, _>>()?;
-            let repeat = twins
-                .iter()
-                .any(|x| written.get(x).is_none_or(|client| *client == s.seq));
-            if repeat {
-                out.duplicates += 1;
-                continue;
+            if s.step_id.is_none() {
+                let twins = same
+                    .query_map(
+                        params![
+                            session,
+                            p.started_at,
+                            s.agent,
+                            s.class.as_str(),
+                            s.mode.as_str(),
+                            s.sub_id,
+                            s.turn_key,
+                            s.model,
+                            big(s.ms),
+                            i64::from(s.status),
+                            s.partial,
+                            s.history_reset,
+                            big(u.input_fresh),
+                            big(u.cache_read),
+                            big(u.cache_write_5m),
+                            big(u.cache_write_1h),
+                            big(u.output),
+                            big(u.reasoning),
+                            p.prompt,
+                            p.answer,
+                            p.calls,
+                            p.quota
+                        ],
+                        |r| r.get::<_, i64>(0),
+                    )?
+                    .collect::<Result<Vec<_>, _>>()?;
+                let repeat = twins
+                    .iter()
+                    .any(|x| written.get(x).is_none_or(|client| *client == s.seq));
+                if repeat {
+                    out.duplicates += 1;
+                    continue;
+                }
             }
             seq = max
                 .checked_add(1)
@@ -466,6 +495,7 @@ fn insert_tx(
         insert.execute(params![
             session,
             seq,
+            s.step_id,
             s.agent,
             s.class.as_str(),
             s.mode.as_str(),
@@ -491,10 +521,11 @@ fn insert_tx(
         written.insert(seq, s.seq);
         max = max.max(seq);
         out.accepted += 1;
-        if matches!(s.class, RequestClass::Main | RequestClass::Subagent)
-            && last_step.is_none_or(|at| p.started_at.as_str() > at)
-        {
-            last_step = Some(p.started_at.as_str());
+        if matches!(s.class, RequestClass::Main | RequestClass::Subagent) {
+            let at = p.started_at.as_str().min(server_now);
+            if last_step.is_none_or(|last| at > last) {
+                last_step = Some(at);
+            }
         }
         daily.execute(params![
             p.day,
@@ -605,7 +636,7 @@ pub async fn add_usage_rows(db: &Db, b: &UsageBatch) -> Result<UsageInsert, Stor
 const STEP_COLS: &str = "seq, agent, class, mode, sub_id, turn_key, model, prompt, answer, \
                          started_at, ms, status, partial, history_reset, calls, quota, \
                          input_fresh, cache_read, cache_write_5m, cache_write_1h, output, \
-                         reasoning";
+                         reasoning, step_id";
 
 /// JSON столбца `i`; не разбирается — ошибка преобразования столбца.
 fn json_col<T: DeserializeOwned>(r: &rusqlite::Row, i: usize) -> rusqlite::Result<T> {
@@ -622,6 +653,7 @@ fn step_row(r: &rusqlite::Row) -> rusqlite::Result<Step> {
     let mode: String = r.get(3)?;
     Ok(Step {
         seq: n(0)?,
+        step_id: r.get(22)?,
         agent: r.get(1)?,
         class: RequestClass::from_wire(&class),
         mode: ProxyMode::parse(&mode).unwrap_or_default(),
@@ -667,6 +699,31 @@ pub async fn list_steps(
     .await
 }
 
+/// Последние `limit` полных шагов сессии по возрастанию номера и общее их число.
+pub async fn latest_steps(
+    db: &Db,
+    session_id: &str,
+    limit: u32,
+) -> Result<(Vec<Step>, u64), StoreError> {
+    let id = session_id.to_string();
+    db.read(move |c| {
+        let mut st = c.prepare_cached(&format!(
+            "SELECT {STEP_COLS} FROM session_steps
+             WHERE session_id = ?1 ORDER BY seq DESC LIMIT ?2"
+        ))?;
+        let rows = st.query_map(params![id, i64::from(limit)], step_row)?;
+        let mut steps = rows.collect::<Result<Vec<_>, _>>()?;
+        steps.reverse();
+        let total: i64 = c.query_row(
+            "SELECT count(*) FROM session_steps WHERE session_id = ?1",
+            params![id],
+            |r| r.get(0),
+        )?;
+        Ok((steps, small(total)))
+    })
+    .await
+}
+
 /// Символов начала запроса шага, которые читает снимок сессии: снимок хранит до
 /// `zam_core::snapshot::limits::PROMPT_CHARS`, запас — повторной маскировке на выдаче (секрет на
 /// границе обрезки виден сканеру целиком), как у клиента.
@@ -685,29 +742,41 @@ struct SnapshotCall {
 }
 
 /// Шаги сессии для её снимка (M9.1 §8.4): последние `limit` шагов классов `main` и `subagent` по
-/// возрастанию номера (индекс — первичный ключ `(session_id, seq)`). Облегчённые
-/// **[решение исполнителя M9.1]**: заполнены `seq`, `agent`, `class`, `sub_id`, `started_at`,
-/// начало `prompt` ([`SNAPSHOT_PROMPT_CHARS`]), у вызовов — `name`, `args`, `result_head`,
-/// `is_error`; прочее — по умолчанию (`answer`, расход и квота не читаются). Сессии нет — пусто.
+/// возрастанию номера (индекс — первичный ключ `(session_id, seq)`) и признак, что были более
+/// ранние шаги. Облегчённые **[решение исполнителя M9.1]**: заполнены `seq`, `agent`, `class`,
+/// `sub_id`, `started_at`, начало `prompt` ([`SNAPSHOT_PROMPT_CHARS`]), у вызовов — `name`, `args`,
+/// `result_head`, `is_error`; прочее — по умолчанию (`answer`, расход и квота не читаются). SQL
+/// собирает облегчённый JSON вызовов: большие `result_tail` не передаются из SQLite в Rust.
+/// Сессии нет — пусто.
 pub async fn steps_for_snapshot(
     db: &Db,
     session_id: &str,
     limit: u32,
-) -> Result<Vec<Step>, StoreError> {
+) -> Result<(Vec<Step>, bool), StoreError> {
     let id = session_id.to_string();
     let prompt_chars = i64::try_from(SNAPSHOT_PROMPT_CHARS).unwrap_or(i64::MAX);
+    let fetch_limit = i64::from(limit).saturating_add(1);
     db.read(move |c| {
         let mut st = c.prepare_cached(
-            "SELECT seq, agent, class, sub_id, substr(prompt, 1, ?3), started_at, calls
-             FROM session_steps
-             WHERE session_id = ?1 AND class IN ('main', 'subagent')
-             ORDER BY seq DESC LIMIT ?2",
+            "SELECT st.seq, st.agent, st.class, st.sub_id, substr(st.prompt, 1, ?3), st.started_at,
+                    (SELECT json_group_array(json_object(
+                         'name', json_extract(j.value, '$.name'),
+                         'args', coalesce(json_extract(j.value, '$.args'), ''),
+                         'result_head', coalesce(json_extract(j.value, '$.result_head'), ''),
+                         'is_error', json(CASE
+                             WHEN coalesce(json_extract(j.value, '$.is_error'), 0)
+                             THEN 'true' ELSE 'false' END)))
+                     FROM json_each(st.calls) AS j) AS calls
+             FROM session_steps st
+             WHERE st.session_id = ?1 AND st.class IN ('main', 'subagent')
+             ORDER BY st.seq DESC LIMIT ?2",
         )?;
-        let rows = st.query_map(params![id, i64::from(limit), prompt_chars], |r| {
+        let rows = st.query_map(params![id, fetch_limit, prompt_chars], |r| {
             let class: String = r.get(2)?;
             let calls: Vec<SnapshotCall> = json_col(r, 6)?;
             Ok(Step {
                 seq: small(r.get(0)?),
+                step_id: None,
                 agent: r.get(1)?,
                 class: RequestClass::from_wire(&class),
                 sub_id: r.get(3)?,
@@ -739,7 +808,12 @@ pub async fn steps_for_snapshot(
         })?;
         let mut steps = rows.collect::<Result<Vec<_>, _>>()?;
         steps.reverse();
-        Ok(steps)
+        let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+        let truncated = steps.len() > limit;
+        if truncated {
+            steps.remove(0);
+        }
+        Ok((steps, truncated))
     })
     .await
 }
@@ -769,6 +843,17 @@ fn agg_row(r: &rusqlite::Row) -> rusqlite::Result<UsageAgg> {
 pub async fn usage_models(db: &Db, q: &UsageQuery) -> Result<Vec<UsageAgg>, StoreError> {
     let from = parse_day("from", &q.from)?;
     let to = parse_day("to", &q.to)?;
+    usage_models_days(db, q, from, to).await
+}
+
+/// [`usage_models`] с уже разобранными днями: для HTTP-слоя, который вычисляет окно по умолчанию
+/// и не должен разбирать и проверять его повторно.
+pub async fn usage_models_days(
+    db: &Db,
+    q: &UsageQuery,
+    from: Date,
+    to: Date,
+) -> Result<Vec<UsageAgg>, StoreError> {
     if from > to {
         return Err(StoreError::BadInput("from: не позже to".into()));
     }
@@ -808,6 +893,25 @@ pub async fn usage_models(db: &Db, q: &UsageQuery) -> Result<Vec<UsageAgg>, Stor
     db.read(move |c| {
         let mut st = c.prepare_cached(&sql)?;
         let rows = st.query_map(params![lower, upper, agent, solution], agg_row)?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    })
+    .await
+}
+
+/// Точный расход всей открытой сессии по модели и агенту, без окна по датам и предела шагов.
+pub async fn session_usage(db: &Db, session_id: &str) -> Result<Vec<UsageAgg>, StoreError> {
+    let id = session_id.to_string();
+    db.read(move |c| {
+        let mut st = c.prepare_cached(
+            "SELECT coalesce(model, ''), agent, count(*), sum(status >= 400),
+                    sum(input_fresh), sum(cache_read), sum(cache_write_5m),
+                    sum(cache_write_1h), sum(output), sum(reasoning)
+             FROM session_steps
+             WHERE session_id = ?1
+             GROUP BY coalesce(model, ''), agent
+             ORDER BY coalesce(model, ''), agent",
+        )?;
+        let rows = st.query_map(params![id], agg_row)?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     })
     .await

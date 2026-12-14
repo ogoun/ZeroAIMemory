@@ -26,6 +26,41 @@ pub fn patch_files(patch: &str) -> Vec<String> {
     out
 }
 
+/// Переписывает только пути в распознанных заголовках патча, сохраняя остальной текст и
+/// окончания строк. Путь вне корня остаётся как есть.
+pub fn normalize_patch_paths(patch: &str, root: &Path) -> String {
+    const HEADS: [&str; 4] = [
+        "*** Add File:",
+        "*** Update File:",
+        "*** Delete File:",
+        "*** Move to:",
+    ];
+    let mut out = String::with_capacity(patch.len());
+    for part in patch.split_inclusive('\n') {
+        let (line, eol) = part
+            .strip_suffix('\n')
+            .map_or((part, ""), |line| (line, "\n"));
+        let trimmed = line.trim_end();
+        let Some(head) = HEADS.iter().find(|head| trimmed.starts_with(**head)) else {
+            out.push_str(part);
+            continue;
+        };
+        let after = &line[head.len()..];
+        let path = after.trim();
+        let start = head.len() + after.len() - after.trim_start().len();
+        let end = start + path.len();
+        if let Some(rel) = glob_path(path, root, root) {
+            out.push_str(&line[..start]);
+            out.push_str(&rel);
+            out.push_str(&line[end..]);
+        } else {
+            out.push_str(line);
+        }
+        out.push_str(eol);
+    }
+    out
+}
+
 /// Лексическая нормализация пути: `.` убирается, `..` сворачивает предыдущий компонент
 /// (выше корня файловой системы — остаётся корень); файловая система не читается.
 fn normalize(p: &Path) -> PathBuf {
@@ -94,6 +129,40 @@ mod tests {
             ["scripts/new.sh", "src/a.rs", "src/b.rs", "old.txt"]
         );
         assert!(patch_files("ls -la").is_empty());
+    }
+
+    #[test]
+    fn normalize_only_patch_headers() {
+        let root = if cfg!(windows) {
+            Path::new("C:\\proj")
+        } else {
+            Path::new("/proj")
+        };
+        let inside = if cfg!(windows) {
+            "C:\\proj\\src\\..\\README.md"
+        } else {
+            "/proj/src/../README.md"
+        };
+        let outside = if cfg!(windows) {
+            "D:\\other\\a.rs"
+        } else {
+            "/other/a.rs"
+        };
+        let patch = format!(
+            "*** Begin Patch\r\n*** Update File: {inside}  \r\n@@\n+*** Add File: {inside}\n  *** Delete File: {inside}\n*** Delete File: {outside}\n*** Add File: src/./a.rs\n*** End Patch\n"
+        );
+        let got = normalize_patch_paths(&patch, root);
+        assert!(got.contains("*** Update File: README.md  \r\n"), "{got}");
+        assert!(got.contains(&format!("+*** Add File: {inside}\n")), "{got}");
+        assert!(
+            got.contains(&format!("  *** Delete File: {inside}\n")),
+            "{got}"
+        );
+        assert!(
+            got.contains(&format!("*** Delete File: {outside}\n")),
+            "{got}"
+        );
+        assert!(got.contains("*** Add File: src/a.rs\n"), "{got}");
     }
 
     #[test]

@@ -15,13 +15,13 @@
 //! - **Проверка** ([`check`], [`allowed`]): петля, сам узел и link-local — только при `[works]
 //!   allow_loopback = true` (администратор); вне LAN — не при `model_access = "lan"` и не по
 //!   `http://`; `model_access = "off"` — обращений нет. Проверяется **каждый** адрес имени.
-//! - **Привязка** ([`route`], [`PinnedResolver`]): имя разрешается один раз за вызов, агент
+//! - **Привязка** ([`route`], `PinnedResolver`): имя разрешается один раз за вызов, агент
 //!   `ureq` соединяется только с адресами, прошедшими проверку (резолвер агента —
 //!   `Agent::with_parts`, раздел `unversioned` `ureq` 3.4.2: при обновлении `ureq` — сверить).
 //!   Через прокси окружения (только вне LAN) имя цели разрешает прокси — его выбирает
 //!   администратор.
 //!
-//! Подмена резолвера для тестов — [`test_hooks`] (фича `test-hooks`): действует и на проверку, и на
+//! Подмена резолвера для тестов — `test_hooks` (фича `test-hooks`): действует и на проверку, и на
 //! соединение, поэтому тест хоста `api.openai.com` идёт без сети.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs, UdpSocket};
@@ -205,7 +205,7 @@ pub struct Resolved {
 }
 
 impl Resolved {
-    /// Худший класс из адресов имени ([`Reach::severity`]).
+    /// Худший класс из адресов имени (`Reach::severity`).
     pub fn worst(&self) -> Reach {
         self.addrs
             .iter()
@@ -225,7 +225,7 @@ impl Resolved {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Route {
     pub base: BaseUrl,
-    /// Адреса соединения (не больше [`MAX_CONNECT_ADDRS`]).
+    /// Адреса соединения (не больше `MAX_CONNECT_ADDRS`).
     pub addrs: Vec<SocketAddr>,
     /// Худший класс адресов имени.
     pub reach: Reach,
@@ -525,7 +525,7 @@ fn is_localhost_name(host: &str) -> bool {
 
 /// Разрешает имя один раз и классифицирует каждый адрес: литерал IP — без резолвера, `localhost`
 /// — `127.0.0.1` и `::1`, иначе — подмена `test-hooks` или системный резолвер (срок —
-/// [`RESOLVE_TIMEOUT`]).
+/// `RESOLVE_TIMEOUT`).
 pub fn resolve(host: &str, port: u16) -> Result<Resolved, RouteError> {
     let h = host.trim_start_matches('[').trim_end_matches(']');
     let (ips, forced): (Vec<IpAddr>, Option<Reach>) = if let Ok(ip) = h.parse::<IpAddr>() {
@@ -660,7 +660,7 @@ pub fn allowed(
 }
 
 /// Маршрут одного вызова: имя разрешается **один раз**, каждый адрес проходит [`check`];
-/// соединение — только по этим адресам ([`PinnedResolver`]). `model_access = "off"` — без
+/// соединение — только по этим адресам (`PinnedResolver`). `model_access = "off"` — без
 /// разрешения имени.
 pub fn route(base: &BaseUrl, policy: Policy) -> Result<Route, RouteError> {
     if policy.access == ModelAccess::Off {

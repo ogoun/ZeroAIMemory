@@ -284,7 +284,8 @@ pub fn login() -> Result<Login, CliError> {
 }
 
 /// Вывод `<bin> login status` (stdout и stderr одним каналом, первые [`OUT_MAX`] байт) без окна
-/// консоли и ввода; срок [`STATUS_WAIT`] — процесс убивается, ошибка. Вывод никуда не уходит.
+/// консоли и ввода; срок [`STATUS_WAIT`] — всё дерево процесса убивается (Windows — job object,
+/// Unix — отдельная группа процессов), ошибка. Вывод никуда не уходит.
 fn status_output(bin: &Path) -> Result<String, CliError> {
     let spawn_err = |e: std::io::Error| {
         CliError::config(format!(
@@ -300,13 +301,18 @@ fn status_output(bin: &Path) -> Result<String, CliError> {
             .stdin(Stdio::null())
             .stdout(writer.try_clone().map_err(spawn_err)?)
             .stderr(writer);
+        let mut wrapped = process_wrap::std::CommandWrap::from(cmd);
         #[cfg(windows)]
         {
-            use std::os::windows::process::CommandExt;
+            use process_wrap::std::{CreationFlags, JobObject};
+            use windows::Win32::System::Threading::PROCESS_CREATION_FLAGS;
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            cmd.creation_flags(CREATE_NO_WINDOW);
+            wrapped.wrap(CreationFlags(PROCESS_CREATION_FLAGS(CREATE_NO_WINDOW)));
+            wrapped.wrap(JobObject);
         }
-        cmd.spawn()
+        #[cfg(unix)]
+        wrapped.wrap(process_wrap::std::ProcessGroup::leader());
+        wrapped.spawn()
         // `cmd` с концами канала для записи закрывается здесь: иначе чтение не дождётся конца
     };
     let mut child = child.map_err(spawn_err)?;
@@ -407,5 +413,67 @@ mod tests {
         e.enabled = false;
         assert_eq!(login_of(Some(&e)), None);
         assert_eq!(login_of(None), None);
+    }
+
+    #[cfg(any(windows, unix))]
+    #[test]
+    fn status_timeout_kills_process_tree() {
+        let base =
+            std::env::temp_dir().join(format!("zam-codex-status-tree-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let pid_file = base.join("child.pid");
+        #[cfg(windows)]
+        let script = {
+            let path = base.join("status.cmd");
+            let text = format!(
+                "@echo off\r\npowershell -NoProfile -Command \"$p = Start-Process -FilePath \
+                 'powershell.exe' -ArgumentList '-NoProfile','-Command','Start-Sleep -Seconds 60' \
+                 -PassThru; [IO.File]::WriteAllText('{}', [string]$p.Id); Start-Sleep -Seconds \
+                 60\"\r\n",
+                pid_file.display()
+            );
+            std::fs::write(&path, text).unwrap();
+            path
+        };
+        #[cfg(unix)]
+        let script = {
+            use std::os::unix::fs::PermissionsExt;
+            let path = base.join("status.sh");
+            std::fs::write(
+                &path,
+                format!(
+                    "#!/bin/sh\nsleep 60 &\necho $! > '{}'\nwait\n",
+                    pid_file.display()
+                ),
+            )
+            .unwrap();
+            let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+            permissions.set_mode(0o700);
+            std::fs::set_permissions(&path, permissions).unwrap();
+            path
+        };
+        let error = status_output(&script).unwrap_err();
+        assert!(error.msg.contains("не ответил"), "{}", error.msg);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let pid = loop {
+            if let Ok(text) = std::fs::read_to_string(&pid_file)
+                && let Ok(pid) = text.trim().parse::<u32>()
+            {
+                break pid;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "pid дочернего процесса не записан"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        for _ in 0..100 {
+            if crate::cmd::hook::procs::probe(pid).is_none() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        panic!("дочерний процесс {pid} пережил тайм-аут status_output");
     }
 }

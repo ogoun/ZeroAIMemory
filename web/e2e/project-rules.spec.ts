@@ -193,7 +193,9 @@ test('project_rules_proposal_target', async ({ page }) => {
   await expect(where).toHaveValue('all');
   // своя цель — сумма по ней (у второго варианта строки тот же `data-testid`)
   await expect(d.getByTestId('proposal-tokens')).toBeVisible();
-  await expect(d.getByTestId('proposal-tokens')).not.toHaveText('Сумма для выбранной цели посчитается при принятии');
+  await expect(d.getByTestId('proposal-tokens')).toHaveText(
+    /^Rules в каждой сессии: [\d ]+ → [\d ]+ токен(?:а|ов)? \(\+[\d ]+\)$/,
+  );
   await where.selectOption({ label: `Проект «${NAME}»` });
   // другая цель: подписи — проекта, сумма токенов — посчитается при принятии
   await expect(d.getByLabel('Путь в правилах проекта')).toHaveValue(aPath);
@@ -304,4 +306,13 @@ test('project_rules_readonly_member_no_menu', async ({ browser, page }) => {
   } finally {
     await ctx.close();
   }
+});
+
+test('project_rules_setup_hint', async ({ page }) => {
+  const problems = watch(page);
+  await page.goto(`${base()}#/agent-setup`);
+  await expect(page.getByTestId('setup-rules-project')).toHaveText(
+    'Пороги действуют на Rules и отдельно на правила каждого проекта.',
+  );
+  expect(problems, problems.join('\n')).toEqual([]);
 });

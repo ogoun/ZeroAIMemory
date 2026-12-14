@@ -6,11 +6,14 @@
   // ни cookie, ни API; без allow-top-navigation, allow-forms и allow-modals — документ не уводит
   // WebUI и не показывает диалогов; allow-popups — ссылки PDF новой вкладкой (noopener).
   import { onMount } from 'svelte';
+  import OcrPages from '../OcrPages.svelte';
   import { ApiError, blobBytes, errorText } from '../../lib/api';
   import { accept, OPAQUE_ORIGIN, type FromViewer, type ToViewer } from '../../viewer-pdf/protocol';
 
   interface Props {
     user: string;
+    space: string;
+    doc: string;
     sha: string;
     file: string;
     /** Страница из выдачи поиска (`page:N`). */
@@ -18,7 +21,7 @@
     onexpired: () => void;
   }
 
-  let { user, sha, file, page, onexpired }: Props = $props();
+  let { user, space, doc, sha, file, page, onexpired }: Props = $props();
 
   let frame = $state<HTMLIFrameElement | null>(null);
   let error = $state('');
@@ -62,7 +65,7 @@
   });
 
   // переход к другой странице того же документа (новая карточка поиска)
-  let shownPage: number | null = null;
+  let shownPage = $state<number | null>(null);
   $effect(() => {
     const p = page;
     if (p && ready && shownPage !== null && p !== shownPage) send({ type: 'zam-pdf-page', page: p });
@@ -89,6 +92,14 @@
 
 {#if error}<p class="error" role="alert">{error}</p>{/if}
 <p class="sr-only" role="status">{status}</p>
+<OcrPages
+  {user}
+  {space}
+  {doc}
+  current={shownPage ?? page}
+  onpage={(no) => send({ type: 'zam-pdf-page', page: no })}
+  {onexpired}
+/>
 <iframe
   bind:this={frame}
   class="pdf-frame"

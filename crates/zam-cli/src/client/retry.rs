@@ -91,7 +91,7 @@ impl Retry {
             return Retry::Off;
         }
         match t {
-            Timeouts::Probe => Retry::Off,
+            Timeouts::Probe | Timeouts::ProxyRecord => Retry::Off,
             Timeouts::Deadline(_) => Retry::Hook,
             Timeouts::Transfer | Timeouts::Mcp | Timeouts::Download => Retry::Command,
         }

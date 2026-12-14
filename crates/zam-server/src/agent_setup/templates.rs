@@ -55,6 +55,9 @@
 //! в строке ловушки, «новый тип файла» и подписи событий `memory_recall`; строки вопроса и идеи,
 //! секретов и одной памяти слиты. Худший случай теста — 497 ru и 495 en.
 //!
+//! Блок v12 (0.0.40, стоимость протокола): запись только новой повторно полезной ловушки;
+//! триггер выбирается по пользе, разовый сбой записи не требует. Остальные строки сохранены.
+//!
 //! Шаблон — текст между маркерами `<!-- zeroaimemory:begin vN -->` и `<!-- zeroaimemory:end -->`
 //! (маркеры добавляет [`super::render_block`]). Подстановки:
 //! - `{url}` — внешний адрес сервера (`server.public_url` или адрес запроса);
@@ -73,7 +76,7 @@ ZeroAIMemoryUrl={url}
 
 - Опора — подсказки хуков; мало — `memory_search` → `memory_read`.
 - Многошаговая работа → `task`; веха (этап сделан, прогон начат или завершён, ждёшь человека) → сразу `status` и `next_step`.
-- Замер → `insight` experiment; ловушка, сбой → gotcha|failure, триггер `command_regex` — до команды, `error_regex` — после.
+- Замер → `insight` experiment; новая повторно полезная ловушка → gotcha|failure с подходящим триггером; разовый сбой — без записи.
 - Выбор → decision; изменение → `changelog`; CHANGELOG.md и документы — в ключевых точках (`zam changes flush`).
 - `memory_log <kind>` пишет, `memory_update_entry` с `rev` правит; устарело → supersede/retract.
 - Вопрос человеку → `question`, ответ → `answer`; идея → `idea`, идеи человека разбирай сам (action=review) после текущего шага.
@@ -92,7 +95,7 @@ No MCP — `zam`; unclear — protocol `zam guide`.
 
 - Hook hints first; if not enough — `memory_search` → `memory_read`.
 - Multi-step work → `task`; milestone (stage done, run started or finished, waiting for the human) → `status` and `next_step` at once.
-- Measurement → `insight` experiment; gotcha, failure → gotcha|failure, trigger `command_regex` — before the command, `error_regex` — after.
+- Measurement → `insight` experiment; new, reusable gotcha/failure → gotcha|failure with a suitable trigger; one-off failure — no entry.
 - Choice → decision; change → `changelog`; CHANGELOG.md and docs — at key points (`zam changes flush`).
 - `memory_log <kind>` writes, `memory_update_entry` with `rev` edits; outdated → supersede/retract.
 - Question for the human → `question`, answer → `answer`; idea → `idea`, review human ideas yourself (action=review) after the current step.
@@ -116,3 +119,42 @@ pub const RULES_READONLY_EN: &str = "";
 /// Полный протокол работы с памятью (`GET /api/v1/agent-guide`, `zam guide`): §9.3 и §14.
 pub const GUIDE_RU: &str = include_str!("guide.ru.md");
 pub const GUIDE_EN: &str = include_str!("guide.en.md");
+
+/// Краткий протокол `zam guide`; полный текст — `zam guide --full` или REST без `brief=true`.
+pub const GUIDE_BRIEF_RU: &str = "\
+# ZeroAIMemory — краткий протокол
+
+- Адрес и решение — в `.zeroaimemory/solution.toml`; без MCP используй `zam`.
+- Опирайся на подсказки хуков. Если нужного нет — `memory_search`, затем `memory_read` пачкой.
+- Многошаговой работе нужна `task`; на вехе обнови `status` и `next_step`.
+- Выбор записывай как decision, изменение — changelog, замер — insight experiment.
+- Записывай только новую повторно полезную ловушку gotcha/failure и подходящие триггеры; разовый сбой записи не требует.
+- `memory_log <kind>` пишет; `memory_update_entry` с актуальным `rev` правит; устаревшее — supersede/retract.
+- Вопрос человеку — question, его ответ — answer; идея — idea, идеи человека разбирай после текущего шага.
+- Код указывай в `refs.files`; карта — `zam code map`, символ — `zam code sym`; новое понятие — term.
+- `axiom` — только по прямому слову пользователя; при несогласии — `contradicts` и скажи ему.
+- Секреты и хосты — memory_vault. Задачи, итоги и ловушки — в ZeroAIMemory, не во встроенной памяти агента.
+- Нет подсказок `ZeroAIMemory:` — вызови `memory_recall` (session_start, recovery, post_tool или brief).
+- Не имитируй хуки командой `zam hook`: они вызываются агентом автоматически.
+
+Полный протокол: `zam guide --full`.
+";
+
+pub const GUIDE_BRIEF_EN: &str = "\
+# ZeroAIMemory — brief protocol
+
+- The server and solution are in `.zeroaimemory/solution.toml`; without MCP, use `zam`.
+- Start with hook hints. If they are insufficient, use `memory_search`, then batch `memory_read`.
+- Create a `task` for multi-step work; update `status` and `next_step` at every milestone.
+- Record choices as decision, changes as changelog, and measurements as insight experiment.
+- Record only a new, reusable gotcha/failure with suitable triggers; a one-off failure needs no entry.
+- `memory_log <kind>` writes; `memory_update_entry` with the current `rev` edits; supersede/retract outdated entries.
+- Use question for the human and answer for their reply; idea for ideas, and review human ideas after the current step.
+- Link code through `refs.files`; use `zam code map` and `zam code sym`; record new concepts as term.
+- `axiom` requires the user's explicit word; if you disagree, use `contradicts` and tell them.
+- Keep secrets and hosts in memory_vault. Keep tasks, outcomes, and gotchas in ZeroAIMemory, not built-in agent memory.
+- Without `ZeroAIMemory:` hints, call `memory_recall` (session_start, recovery, post_tool, or brief).
+- Do not imitate hooks with `zam hook`: the agent invokes them automatically.
+
+Full protocol: `zam guide --full`.
+";

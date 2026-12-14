@@ -53,7 +53,7 @@ use std::collections::HashSet;
 use axum::http::HeaderMap;
 use serde_json::json;
 use zam_core::TargetKind;
-use zam_core::space::{is_project_rules_path, project_rule_rel};
+use zam_core::space::project_rule_rel;
 use zam_search::recall::{
     CoverageQuery, CoverageRule, PromptGate, StemWord, error_terms, hint_line, is_error_code,
     one_line, prompt_gate, prompt_subject_words, stem_words,
@@ -244,10 +244,10 @@ async fn prompt_hints(
         let space_kind = it["space"]["kind"].as_str().unwrap_or_default();
         let kind = it["kind"].as_str().unwrap_or_default();
         let path = it["path"].as_str().unwrap_or_default();
-        // правило проекта (M9.1, правила проекта §7.1): заметка решения в каталоге `rules/` —
-        // признак пути один на чтение и запись ([`is_project_rules_path`]); прочие заметки
-        // решения в подсказки не идут
-        let project = space_kind == "solution" && is_project_rules_path(path);
+        // правило проекта (M9.1, правила проекта §7.1): заметка решения строго под каталогом
+        // `rules/`. Сам путь `rules` обозначает каталог для guard, но заметка с таким путём — не
+        // правило: `project_rule_rel` возвращает для него `None`, как для дайджеста и хранилища.
+        let project = space_kind == "solution" && project_rule_rel(path).is_some();
         let (tref, raw_id) = match (kind, it["entry_id"].as_str(), it["node_id"].as_str()) {
             ("insight", Some(id), _) => (TargetKind::Entry, id),
             ("note", _, Some(id)) if space_kind == "rules" || project => (TargetKind::Node, id),

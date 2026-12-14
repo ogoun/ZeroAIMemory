@@ -20,7 +20,9 @@
 //!    `pre-tool` и `post-tool` текст обрезается до предела канала, собственные строки хука
 //!    остаются целыми ([`merge`]); на `Stop` — блоком (`decision: block`), если `stop_hook_active`
 //!    не стоит **[решение исполнителя M8.7]**: иного канала к модели у `Stop` нет.
-//! 4. Учёт показа ведёт сервер: ответ получил процесс `late`.
+//! 4. Учёт показа ведёт сервер: ответ получил процесс `late`. Непустой пакет восстановления
+//!    Kimi при выдаче также ставит защиту от повторного общего обзора
+//!    ([`super::deferred::mark_recovery`]).
 //!
 //! Новый старт сессии убирает недоставленный файл прошлого старта ([`clear`]): его дайджест
 //! новее. Выключается ключом клиента `[hooks] late_delivery = false`; процесс не запускается и
@@ -246,6 +248,9 @@ pub fn take(env: &Env, session: Option<&str>) -> Option<String> {
     }
     let head = if late.event == EV_RECOVERY {
         super::deferred::clear_compacted(env, id);
+        if !late.text.trim().is_empty() {
+            super::deferred::mark_recovery(env, id);
+        }
         RECOVERY_HEAD
     } else {
         START_HEAD

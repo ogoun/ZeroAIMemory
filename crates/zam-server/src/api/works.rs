@@ -12,7 +12,7 @@
 //! - `GET /works/usage?user=` → `{day: {tokens, limit}, month: {tokens, limit}, ceiling,
 //!   last_night, night, modes, check: {server, user, reason}, paused?, pauses?}` — расход
 //!   токенов модели суток и месяца UTC по журналу отправок, пределы
-//!   ([`crate::works::exec::token_limits`] — те же, по которым сервер отказывает), ночная
+//!   (`crate::works::exec::token_limits` — те же, по которым сервер отказывает), ночная
 //!   проверка сервера и пользователя (как у `GET /check/status`).
 //! - `GET /admin/works` (M7.4 §7.6 п. 2, признак `admin_works`; только администратор) →
 //!   `{users: [{user, login, modes, paused?, pauses?, queued, running, failed_7d, last_night,
@@ -51,7 +51,7 @@
 //! - `POST /works/{id}/release` — вернуть работу агента `running` в очередь без итога: токен —
 //!   только захватившая сессия, человек — любую работу агента своего пользователя; работу модели
 //!   выполняет сервер — 409 `code: model_work`.
-//! - Пакет `POST /recall {event: "work", kind?, budget_tokens?}` ([`package`]): захват
+//! - Пакет `POST /recall {event: "work", kind?, budget_tokens?}` (`package`): захват
 //!   старейшей работы агента `queued` пространств сессии (решение сессии, если пользователь — его
 //!   владелец; Knowledge; Rules) и Markdown пакета; работ нет — «Внутренних работ нет.».
 //!   Участнику общего решения работ владельца нет (его база и настройки — владельца).
@@ -395,7 +395,7 @@ async fn admin_row(st: &AppState, u: &zam_store::User) -> Result<Value, ApiError
 }
 
 /// `GET /admin/works` → `{users: [...]}` — только администратор (M7.4 §7.6 п. 2, признак
-/// `admin_works`): строка на каждого пользователя ([`admin_row`]); база пользователя не
+/// `admin_works`): строка на каждого пользователя (`admin_row`); база пользователя не
 /// открылась — строка `{user, login, error}` (WARN в журнал), сводка остальных не теряется.
 /// Подробности — `GET /works?user=`, `GET /works/calls?user=`.
 pub async fn admin_summary(

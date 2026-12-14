@@ -828,6 +828,18 @@ async fn project_rules_status_block() {
         )
         .await;
     ok(&r, StatusCode::BAD_REQUEST, "solution не GUID");
+    // Лёгкий ответ без правил не использует `solution` и не отклоняет его (совместимость опроса
+    // баннера перенарезки).
+    let r = a
+        .tok(
+            &w.o.tok,
+            Method::GET,
+            "/api/v1/index/status?only=rechunk&solution=xyz",
+            None,
+        )
+        .await;
+    ok(&r, StatusCode::OK, "rechunk не разбирает solution");
+    assert!(r.json().get("rules").is_none(), "{}", r.text());
     // полный ответ: `rules.project`, у `dbs[]` поля нет
     let f = status_of(a, &w.o.tok, &format!("?solution={G}"), &[]).await;
     assert_eq!(f["rules"]["project"]["count"], 2, "{f}");

@@ -76,7 +76,8 @@ use super::blobs::NoCompress;
 use super::doc_locator::Sheets;
 use super::query;
 use super::scope::{
-    ScopeFilter, foreign_solutions, owner_db, scope_allows_solution, skip_foreign, user_db,
+    Mode, ScopeFilter, foreign_solutions, owner_db, scope_allows_solution, scope_allows_team,
+    skip_foreign, space_scope, user_db,
 };
 use crate::app::AppState;
 use crate::auth::{Principal, USER_HEADER};
@@ -199,6 +200,18 @@ async fn locate(
         return Ok(Located {
             owner: user.id,
             db,
+            size,
+            filename,
+        });
+    }
+    if scope_allows_team(p)
+        && let Ok(team) = space_scope(st, p, headers, "team", Mode::Read).await
+        && let Some((_, size, filename)) =
+            blob_meta_by_sha_in_space(&team.db, sha, team.space.id).await?
+    {
+        return Ok(Located {
+            owner: team.owner,
+            db: team.db,
             size,
             filename,
         });

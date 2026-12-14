@@ -2,14 +2,18 @@
 # прогонов по eval/ab/tasks.toml; инструкция — eval/README.md, «Агентный A/B». Отчёт:
 #
 #   cargo xtask ab --transcripts <каталог журналов агента> --runs eval/ab/runs.toml \
-#       --server <адрес сервера> --out eval/results/<дата>-m6-ab.json
+#       --server <адрес сервера> --out eval/results/<дата>-ab.json
 #
 # Одна запись — один прогон задачи в плече:
 #   task    — id из eval/ab/tasks.toml;
 #   arm     — плечо (memory | off | map | nomap | impact | noimpact);
 #   rep     — номер повтора (1, 2, …); пара (task, arm, rep) уникальна;
-#   session — id сессии агента (Claude Code: имя файла журнала `<id>.jsonl` и `session_id`
-#             хуков; Codex: `session_meta.payload.id` журнала rollout);
+#   session — id сессии агента (Kimi: `<сессия>` из пути
+#             `sessions/<проект>/<сессия>/agents/<агент>/wire.jsonl`;
+#             Codex: `session_meta.payload.id` журнала rollout;
+#             Claude Code: имя файла журнала `<id>.jsonl` и `session_id` хуков);
+#   agent   — kimi | codex | claude; задаёт тариф эквивалента. Без поля формат должен
+#             определяться по журналу однозначно; смешанный журнал требует явного поля;
 #   outcome — pass | fail по проверке задачи (`check` и `expect`);
 #   note    — необязательная заметка (в отчёт не идёт).
 #
@@ -21,4 +25,5 @@
 # arm = "memory"
 # rep = 1
 # session = "01J…"
+# agent = "kimi"
 # outcome = "pass"

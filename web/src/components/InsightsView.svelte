@@ -40,6 +40,7 @@
   import Links from './Links.svelte';
   import Notice from './Notice.svelte';
   import Prompt, { type Ask } from './Prompt.svelte';
+  import ShareTeamDialog from './ShareTeamDialog.svelte';
   import TrashPanel from './TrashPanel.svelte';
   import { trashAsk } from '../lib/entryTrash';
   import {
@@ -82,6 +83,7 @@
   import { observeWidth } from '../lib/viewport.svelte';
   import { localTime } from '../lib/time';
   import { supersedeData } from '../lib/adrData';
+  import { returnTeamCopy, teamInfo, type TeamInfo } from '../lib/teamApi';
 
   interface Props {
     user: string;
@@ -131,7 +133,7 @@
   /** Цепочка оборвалась (запись недоступна или предел шагов): до и после. */
   let chainCut = $state({ before: false, after: false });
   /** Окно карточки: формы этого компонента (`FORMS`) и окна общих компонентов. */
-  type FormMode = 'supersede' | 'retract' | 'adr';
+  type FormMode = 'supersede' | 'retract' | 'return' | 'adr';
   type Mode = 'none' | FormMode | 'certainty' | 'triggers' | 'append' | 'link';
   let mode = $state<Mode>('none');
   let busy = $state(false);
@@ -145,6 +147,13 @@
   let ask = $state<Ask | null>(null);
   /** Окно «Новый insight» (ленивый чанк `InsightNew`). */
   let newOpen = $state(false);
+  let shareOpen = $state(false);
+  let canShare = $state(false);
+  let team = $state<TeamInfo | null>(null);
+  teamInfo().then((t) => {
+    team = t;
+    canShare = t.enabled && t.can_propose;
+  }, () => {});
   /** Ошибка открытого окна формы (сервер, проверка, 409). */
   let dlgError = $state('');
   /** Поля, изменённые и в окне, и в другом месте (409): помечены в окне. */
@@ -174,6 +183,7 @@
       case 'adr':
         return { adr: { ...adr }, options: adrOptions };
       case 'retract':
+      case 'return':
         return { reason: rReason };
       default:
         return {};
@@ -202,6 +212,7 @@
       case 'adr':
         return { adr: adrForm(e.data), options: adrOf(e.data).options.join('\n') };
       case 'retract':
+      case 'return':
         return { reason: '' };
       default:
         return {};
@@ -220,7 +231,7 @@
       sBody = str('body');
       sKind = str('kind');
       sCertainty = str('certainty') as Certainty | '';
-    } else if (m === 'retract') rReason = str('reason');
+    } else if (m === 'retract' || m === 'return') rReason = str('reason');
   }
 
   /** Поля формы при открытии (или из свежей записи после 409) — с ними сравнивается набранное. */
@@ -632,6 +643,19 @@
     }, 'Запись отозвана.');
   }
 
+  function submitReturn() {
+    const c = cur;
+    if (!c) return;
+    const reason = rReason.trim();
+    if (!reason) {
+      dlgError = 'Укажите причину возврата.';
+      return;
+    }
+    return submitForm(async () => {
+      await returnTeamCopy(entryRef('insight', c.id), reason);
+    }, 'Запись возвращена автору; исходник снова виден как его собственный.');
+  }
+
   function toggleRevisit() {
     const c = cur;
     if (!c) return;
@@ -660,6 +684,13 @@
       wide: true,
       send: () => submitAdr(),
     },
+    return: {
+      title: 'Вернуть автору',
+      hint: 'Копия в памяти команды будет отозвана. Исходная запись автора не меняется и снова появится в его выдаче.',
+      submit: 'Вернуть автору',
+      danger: true,
+      send: () => submitReturn(),
+    },
     retract: {
       title: 'Отозвать запись',
       hint: 'Отзыв ничего не удаляет: запись остаётся в истории со статусом retracted.',
@@ -668,7 +699,7 @@
       send: () => submitRetract(),
     },
   };
-  let form = $derived(mode === 'supersede' || mode === 'retract' || mode === 'adr' ? FORMS[mode] : null);
+  let form = $derived(mode === 'supersede' || mode === 'retract' || mode === 'return' || mode === 'adr' ? FORMS[mode] : null);
 
   /** Итог действия в карточке (`Notice`): фокус после закрытия окна. */
   const cardNotice = () => document.querySelector<HTMLElement>('article[aria-label="Карточка insight"] .card-notice [role="status"]');
@@ -747,6 +778,9 @@
   </JournalSplit>
 </section>
 
+{#if shareOpen && cur}
+  <ShareTeamDialog source={entryRef('insight', cur.id)} title={cur.title} onclose={() => (shareOpen = false)} {onexpired} />
+{/if}
 <Prompt bind:ask />
 
 {#if newOpen}
@@ -927,6 +961,12 @@
         <button type="button" class="danger" onclick={() => askDelete(c)} disabled={busy}>Удалить</button>
       </div>
       {/if}
+      {#if space === 'team' && team?.can_moderate && live(c)}
+        <div class="row"><button type="button" class="danger" onclick={() => openForm('return')} disabled={busy}>Вернуть автору</button></div>
+      {/if}
+      {#if canShare && space !== 'team' && live(c)}
+        <div class="row"><button type="button" onclick={() => (shareOpen = true)}>Предложить команде</button></div>
+      {/if}
       <div class="row rate" role="group" aria-label="Оценка полезности">
         <span class="muted small" data-testid="usage">
           показано {c.usage?.shown ?? 0} · открыто {c.usage?.opened ?? 0} · полезно {c.usage?.useful ?? 0} · бесполезно {c.usage?.useless ?? 0}
@@ -1029,7 +1069,7 @@
     {#if sKind === 'decision'}{@render adrFields()}{/if}
   {:else if mode === 'adr'}
     {@render adrFields()}
-  {:else if mode === 'retract'}
+  {:else if mode === 'retract' || mode === 'return'}
     <label>Причина <textarea bind:value={rReason} rows="3" data-autofocus></textarea></label>
   {/if}
 </FormDialog>

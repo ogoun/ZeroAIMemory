@@ -655,6 +655,7 @@ async fn same_blob_two_notes_two_docs() {
             },
         ],
         warnings: vec!["truncated: max_cells".into()],
+        scan_pages: Vec::new(),
         ocr_needed: true,
     };
     put_extract(&env.db, &sha, &ex, "fp").await.unwrap();
@@ -798,6 +799,7 @@ async fn extract_cache_is_zstd_and_bad_row_is_miss() {
         kind: DocKind::Text,
         units: units(&[("", long.as_str())]),
         warnings: Vec::new(),
+        scan_pages: Vec::new(),
         ocr_needed: false,
     };
     put_extract(&env.db, &sha, &ex, "fp").await.unwrap();
@@ -1025,6 +1027,115 @@ async fn finish_extract_one_failed_row_and_points_after_same_chunks() {
 }
 
 /// Ревью задачи 5, раунд 2 (m-3): полный reindex — способ повтора разбора: закэшированные
+#[tokio::test]
+async fn ocr_pages_continue_merge_and_publish() {
+    use zam_store::{
+        ExtractEnd, OcrPageResult, claim_ocr_jobs, finish_extract, merged_ocr_units,
+        pending_ocr_pages, save_ocr_batch,
+    };
+
+    let env = setup("ocr-pages").await;
+    let n = note(&env.db, env.k, "n", "текст").await;
+    let sha = put_attach(&env, n, b"pdf", "scan.pdf", Some(DocKind::Pdf)).await;
+    let doc = doc_of(&list_attachments(&env.db, n).await.unwrap(), "scan.pdf");
+    let extracted = Extracted {
+        kind: DocKind::Pdf,
+        units: vec![Unit {
+            locator: Locator::Page(1),
+            heading_path: Vec::new(),
+            text: "текстовая страница".into(),
+        }],
+        warnings: Vec::new(),
+        scan_pages: vec![2],
+        ocr_needed: true,
+    };
+    put_extract(&env.db, &sha, &extracted, "fp").await.unwrap();
+    let jobs = claim_extract_jobs(&env.db, 1, jiff::Timestamp::now())
+        .await
+        .unwrap();
+    finish_extract(
+        &env.db,
+        jobs[0].id,
+        jobs[0].claim_gen,
+        doc.id,
+        ExtractEnd::Units(extracted.units.clone()),
+    )
+    .await
+    .unwrap();
+    let doc = doc_of(&list_attachments(&env.db, n).await.unwrap(), "scan.pdf");
+    assert_eq!(doc.ocr_state.as_deref(), Some("pending"));
+    assert!(doc.ocr_needed);
+    claim_jobs(&env.db, 10, jiff::Timestamp::now())
+        .await
+        .unwrap();
+
+    let jobs = claim_ocr_jobs(&env.db, 1, jiff::Timestamp::now())
+        .await
+        .unwrap();
+    assert_eq!(jobs.len(), 1);
+    zam_store::requeue_running(&env.db).await.unwrap();
+    let ocr_job_id = jobs[0].id;
+    let state = env
+        .db
+        .read(move |c| {
+            Ok(c.query_row(
+                "SELECT state FROM index_jobs WHERE id = ?1",
+                [ocr_job_id],
+                |row| row.get::<_, String>(0),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(state, "running");
+    assert_eq!(
+        pending_ocr_pages(&env.db, &sha, "ocr-fp", &[2])
+            .await
+            .unwrap(),
+        [2]
+    );
+    save_ocr_batch(
+        &env.db,
+        &jobs[0],
+        "ocr-fp",
+        &[OcrPageResult {
+            no: 2,
+            state: "done".into(),
+            text: "распознанная страница".into(),
+            reason: None,
+            confidence: 0.98,
+            angle: 0,
+            ms: 10,
+            truncated: false,
+        }],
+        &[2],
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(
+        pending_ocr_pages(&env.db, &sha, "ocr-fp", &[2])
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let merged = merged_ocr_units(&env.db, &sha, DocKind::Pdf, "fp", "ocr-fp")
+        .await
+        .unwrap();
+    assert_eq!(merged.len(), 2);
+    assert_eq!(merged[1].text, "распознанная страница");
+    replace_attachment_chunks(&env.db, doc.id, &merged)
+        .await
+        .unwrap();
+    let doc = doc_of(&list_attachments(&env.db, n).await.unwrap(), "scan.pdf");
+    assert_eq!(doc.ocr_state.as_deref(), Some("done"));
+    assert!(!doc.ocr_needed);
+    let rows = of_attachment(&chunks_of(&env.db, n).await, doc.id);
+    assert!(
+        rows.iter()
+            .any(|row| row.4.contains("распознанная страница"))
+    );
+}
+
 /// неудачи блобов (`blob_extract` `failed`/`unsupported`) снимаются, документы `failed` и
 /// `unsupported` снова `pending` с заданием; `too_large` остаётся.
 #[tokio::test]
@@ -1424,6 +1535,7 @@ async fn extract_cache_key_kind_limits_timeout() {
         kind,
         units: units(&[("", "строка")]),
         warnings: warnings.iter().map(|w| w.to_string()).collect(),
+        scan_pages: Vec::new(),
         ocr_needed: false,
     };
     let hit = |c: Option<CachedExtract>| matches!(c, Some(CachedExtract::Extracted(_)));
@@ -1590,6 +1702,7 @@ fn csv_extract(warnings: &[&str]) -> Extracted {
         kind: DocKind::Csv,
         units: units(&[("", "строка")]),
         warnings: warnings.iter().map(|w| w.to_string()).collect(),
+        scan_pages: Vec::new(),
         ocr_needed: false,
     }
 }

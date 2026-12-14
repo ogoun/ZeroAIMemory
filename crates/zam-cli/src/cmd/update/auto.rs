@@ -587,14 +587,17 @@ mod tests {
         let (env, exe) = setup(&d);
         let calls = Calls::default();
         let own = std::env::current_exe().unwrap();
-        for dev in [
+        let mut dev = vec![
             d.join("target").join("debug").join(EXE),
             d.join("target")
                 .join("release")
                 .join("deps")
                 .join("zam-0123.exe"),
-            own,
-        ] {
+        ];
+        if crate::cmd::update::is_dev_build(&own) {
+            dev.push(own);
+        }
+        for dev in dev {
             assert!(
                 !run(&env, &inputs(Some("0.0.34"), &dev, None, now()), &calls),
                 "{dev:?}"

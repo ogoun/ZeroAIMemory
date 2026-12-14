@@ -305,7 +305,7 @@ async fn project_rules_of(
     Ok(heavy_json(Some(guid), count, l1_tokens, warn))
 }
 
-/// Сбрасывает кэш [`RULES_L1_CACHE`] процесса (`zam-server restore`: пара `(id, ревизия)`
+/// Сбрасывает кэш `RULES_L1_CACHE` процесса (`zam-server restore`: пара `(id, ревизия)`
 /// восстановленной базы может совпасть с другим текстом).
 pub fn reset_rules_l1_cache() {
     if let Ok(mut c) = RULES_L1_CACHE.lock() {
@@ -425,9 +425,108 @@ pub struct StatusQuery {
     /// `backup` — только копии (`backup`).
     only: Option<String>,
     /// GUID решения для `rules.solution` и `rules.project` (M9.1, правила проекта §7.3): сильнее
-    /// `X-Zam-Solution`; не GUID — 400 **[решение исполнителя M9.1]** (как `?solution=` у
-    /// `/files/index`).
+    /// `X-Zam-Solution`; не GUID — 400 в полном ответе и `only=rules`. Лёгкие `only=rechunk` и
+    /// `only=backup` параметр не используют и не проверяют.
     solution: Option<String>,
+}
+
+#[derive(Default)]
+struct OcrTotals {
+    queued: i64,
+    running: i64,
+    queue_pages: i64,
+    done: i64,
+    failed: i64,
+    ms: i64,
+    timed: i64,
+    jobs_queued: i64,
+    jobs_running: i64,
+    pages_left: i64,
+}
+
+async fn ocr_totals(
+    db: &zam_store::Db,
+    fingerprint: &str,
+) -> Result<OcrTotals, zam_store::StoreError> {
+    let fingerprint = fingerprint.to_string();
+    db.read(move |c| {
+        let mut out = OcrTotals::default();
+        let mut statement = c.prepare_cached(
+            "SELECT state, count(*) FROM index_jobs WHERE target_kind = 'ocr' GROUP BY state",
+        )?;
+        let rows =
+            statement.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+        for row in rows {
+            let (state, n) = row?;
+            match state.as_str() {
+                "queued" => out.queued = n,
+                "running" => out.running = n,
+                _ => {}
+            }
+        }
+        out.queue_pages = c
+            .prepare_cached(
+                "SELECT coalesce(sum(json_array_length(x.scan_pages) -
+                 (SELECT count(*) FROM blob_ocr_pages p
+                  WHERE p.blob_sha256 = x.blob_sha256 AND p.ocr_fp = ?1)), 0)
+             FROM index_jobs j JOIN attachment_docs d ON d.id = j.target_id
+             JOIN blob_extract x ON x.blob_sha256 = d.blob_sha256
+                 AND x.extractor_version = ?2
+             WHERE j.target_kind = 'ocr' AND j.state IN ('queued', 'running')",
+            )?
+            .query_row(
+                rusqlite::params![fingerprint, zam_docs::EXTRACTOR_VERSION],
+                |r| r.get(0),
+            )?;
+        let mut statement = c.prepare_cached(
+            "SELECT state, count(*), coalesce(sum(ms), 0) FROM blob_ocr_pages
+             WHERE ocr_fp = ?1 GROUP BY state",
+        )?;
+        let rows = statement.query_map([&fingerprint], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (state, n, ms) = row?;
+            if state == "failed" {
+                out.failed += n;
+            } else {
+                out.done += n;
+                out.ms += ms;
+                out.timed += n;
+            }
+        }
+        let mut statement = c.prepare_cached(
+            "SELECT state, count(*), coalesce(sum(max(pages_total - pages_done, 0)), 0)
+             FROM recognize_jobs GROUP BY state",
+        )?;
+        let rows = statement.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (state, n, left) = row?;
+            match state.as_str() {
+                "queued" => {
+                    out.jobs_queued = n;
+                    out.pages_left += left;
+                }
+                "running" => {
+                    out.jobs_running = n;
+                    out.pages_left += left;
+                }
+                _ => {}
+            }
+        }
+        Ok(out)
+    })
+    .await
 }
 
 /// `GET /index/status`.
@@ -442,8 +541,6 @@ pub async fn status(
     if q.only.as_deref() == Some("backup") {
         return Ok(Json(json!({ "backup": backup_status(&st).await })));
     }
-    // решение `rules.solution` и `rules.project`: параметр сильнее заголовка
-    let solution = super::files::query_solution(q.solution.as_deref(), &headers)?;
     let (users, all) = status_users(&st, &p, &headers).await?;
     match q.only.as_deref() {
         None | Some("") => {}
@@ -458,6 +555,8 @@ pub async fn status(
             return Ok(Json(json!({ "dbs": dbs })));
         }
         Some("rules") => {
+            // `solution` относится только к ответам с правилами; лёгкий `rechunk` его не разбирает.
+            let solution = super::files::query_solution(q.solution.as_deref(), &headers)?;
             let rules = match (all, users.first()) {
                 (false, Some(u)) => {
                     let db = st.users.get(*u).await?;
@@ -475,6 +574,8 @@ pub async fn status(
             ));
         }
     }
+    // Полный ответ тоже содержит `rules.solution` и `rules.project`.
+    let solution = super::files::query_solution(q.solution.as_deref(), &headers)?;
     let rt = &st.index;
     // очередь и неудавшиеся задания видимых пользователей
     let mut queue = JobStats::default();
@@ -488,15 +589,17 @@ pub async fn status(
     let mut dbs: Vec<Value> = Vec::new();
     // Rules пользователя запроса (M6 §8); у администратора по всем базам — `null`
     let mut own_rules = Value::Null;
+    let mut ocr = OcrTotals::default();
     for u in &users {
         let one = async {
             let db = st.users.get(*u).await?;
             let s = job_stats(&db).await?;
             let f = failed_jobs(&db, FAILED_ITEMS).await?;
             let sp: Vec<Id> = list_spaces(&db).await?.into_iter().map(|s| s.id).collect();
-            Ok::<_, zam_store::StoreError>((s, f, sp, db))
+            let o = ocr_totals(&db, st.docs.ocr_fingerprint().unwrap_or_default()).await?;
+            Ok::<_, zam_store::StoreError>((s, f, sp, db, o))
         };
-        let (s, f, sp, db) = match one.await {
+        let (s, f, sp, db, o) = match one.await {
             Ok(v) => v,
             Err(e) if all => {
                 unavailable.push(json!({ "user_id": u, "error": e.to_string() }));
@@ -532,6 +635,16 @@ pub async fn status(
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         };
+        ocr.queued += o.queued;
+        ocr.running += o.running;
+        ocr.queue_pages += o.queue_pages;
+        ocr.done += o.done;
+        ocr.failed += o.failed;
+        ocr.ms += o.ms;
+        ocr.timed += o.timed;
+        ocr.jobs_queued += o.jobs_queued;
+        ocr.jobs_running += o.jobs_running;
+        ocr.pages_left += o.pages_left;
         // ограниченный токен (M8.2 §1.2) — сбои заданий пространств его области (путь узла —
         // содержимое проекта)
         let filter = crate::api::scope::ScopeFilter::of(&p, &db).await?;
@@ -598,6 +711,22 @@ pub async fn status(
         }
         Principal::Token(_) | Principal::User { .. } => Value::Null,
     };
+    let ocr_state = if st.docs.ocr_available() {
+        "ready"
+    } else if st.docs.ocr_reason() == Some("ocr_disabled") {
+        "disabled"
+    } else {
+        "unavailable"
+    };
+    let ocr_reason = st.docs.ocr_reason().map(|reason| {
+        if p.is_admin() {
+            reason.to_string()
+        } else if reason == "ocr_disabled" {
+            "ocr_disabled".into()
+        } else {
+            "ocr_unavailable".into()
+        }
+    });
     // конвейер вложений (M5) — только администратору: причина недоступности pdfium содержит
     // путь установки сервера, счётчики — сумма по всем пользователям; токену — `null`
     let docs = match p {
@@ -620,6 +749,14 @@ pub async fn status(
     Ok(Json(json!({
         "backup": backup,
         "docs": docs,
+        "ocr": {
+            "state": ocr_state, "reason": ocr_reason, "model": st.docs.ocr_model(),
+            "queue_docs": ocr.queued + ocr.running, "queue_pages": ocr.queue_pages,
+            "pages_done": ocr.done, "pages_failed": ocr.failed,
+            "avg_page_ms": if ocr.timed == 0 { 0 } else { ocr.ms / ocr.timed },
+            "jobs": {"queued": ocr.jobs_queued, "running": ocr.jobs_running,
+                "pages_left": ocr.pages_left},
+        },
         "rules": own_rules,
         "vector": {
             "available": reason.is_none(),

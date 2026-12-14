@@ -3254,10 +3254,18 @@ async fn backup_api_delete_only_ready_copies() {
     std::os::unix::fs::symlink(&outside, &link).unwrap();
     #[cfg(windows)]
     {
+        let win = |p: &Path| {
+            let full = match (p.parent().map(std::fs::canonicalize), p.file_name()) {
+                (Some(Ok(dir)), Some(name)) => dir.join(name),
+                _ => p.to_path_buf(),
+            };
+            let s = full.to_string_lossy().replace('/', "\\");
+            s.strip_prefix(r"\\?\").map_or(s.clone(), str::to_string)
+        };
         let out = Command::new("cmd")
             .args(["/C", "mklink", "/J"])
-            .arg(&link)
-            .arg(&outside)
+            .arg(win(&link))
+            .arg(win(&outside))
             .output()
             .unwrap();
         assert!(

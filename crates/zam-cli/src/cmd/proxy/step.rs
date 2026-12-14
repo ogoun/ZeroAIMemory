@@ -35,6 +35,7 @@ use super::classify::ReqInfo;
 use super::history::{Delta, Item, strip_reminders};
 use super::state::{PendingCall, SessionState};
 use super::tap::TapResult;
+use crate::cmd::hook::Agent;
 use crate::cmd::hook::snapshot::MASK_MARGIN;
 
 /// Инструмент оболочки: его аргументы маскируются ещё и правилами флагов командной строки.
@@ -104,6 +105,38 @@ fn shell_args(args: &str) -> Option<String> {
         }
     }
     Some(v.to_string())
+}
+
+/// Абсолютные пути файловых аргументов внутри корня решения становятся относительными до
+/// маскировки. Чтение, команды, `workdir` и пути вне корня не переписываются.
+pub fn normalized_args(agent: Agent, name: &str, args: &str, root: Option<&str>) -> String {
+    use zam_core::snapshot::tools::{ToolKind, alt_path_key, tool_kind};
+
+    let Some(root) = root else {
+        return args.to_string();
+    };
+    let root = std::path::Path::new(root);
+    match tool_kind(agent.name(), name) {
+        ToolKind::File { path_key } => {
+            let Ok(mut value) = serde_json::from_str::<Value>(args) else {
+                return args.to_string();
+            };
+            if !value.is_object() {
+                return args.to_string();
+            }
+            for key in std::iter::once(path_key).chain(alt_path_key(path_key)) {
+                let Some(path) = value.get(key).and_then(Value::as_str) else {
+                    continue;
+                };
+                if let Some(rel) = zam_core::toolpath::glob_path(path, root, root) {
+                    value[key] = Value::String(rel);
+                }
+            }
+            value.to_string()
+        }
+        ToolKind::Patch => zam_core::toolpath::normalize_patch_paths(args, root),
+        ToolKind::Command | ToolKind::Other => args.to_string(),
+    }
 }
 
 /// Аргументы вызова `name` до [`ARGS_MAX`] байт, замаскированные (модуль). У инструментов
@@ -202,6 +235,7 @@ pub fn build_step(
     st.last_at = started_at.to_string();
     let mut step = Step {
         seq: st.seq,
+        step_id: None,
         agent: info.agent.name().to_string(),
         class: info.class.clone(),
         sub_id: info.sub_id.clone(),
@@ -267,7 +301,6 @@ pub fn build_step(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cmd::hook::Agent;
     use crate::cmd::proxy::tap::ToolCallOut;
     use zam_core::proxy::{Quota, Usage};
 
@@ -440,6 +473,51 @@ mod tests {
         let plain = json!({"command": "Get-ChildItem -Path C:\\srv -Force"}).to_string();
         let v: Value = serde_json::from_str(&masked_args("PowerShell", &plain)).unwrap();
         assert_eq!(v["command"], "Get-ChildItem -Path C:\\srv -Force");
+    }
+
+    /// Пути Kimi и Codex нормализуются от корня регистрации до маскировки; чтение, команда,
+    /// `workdir` и выход за корень сохраняют исходные аргументы.
+    #[test]
+    fn tool_paths_relative_to_registration_root() {
+        use serde_json::json;
+        let (root, inside, outside) = if cfg!(windows) {
+            (
+                "C:\\proj",
+                "C:\\proj\\src\\..\\README.md",
+                "D:\\other\\a.rs",
+            )
+        } else {
+            ("/proj", "/proj/src/../README.md", "/other/a.rs")
+        };
+        let args = json!({"path": inside, "workdir": inside}).to_string();
+        let got = normalized_args(Agent::Kimi, "Write", &args, Some(root));
+        let got: Value = serde_json::from_str(&got).unwrap();
+        assert_eq!(got["path"], "README.md");
+        assert_eq!(got["workdir"], inside);
+        let relative = json!({"path": "src/./main.rs"}).to_string();
+        let got = normalized_args(Agent::Kimi, "Edit", &relative, Some(root));
+        assert_eq!(
+            serde_json::from_str::<Value>(&got).unwrap()["path"],
+            "src/main.rs"
+        );
+        let escaping = json!({"path": "../outside.rs"}).to_string();
+        assert_eq!(
+            normalized_args(Agent::Kimi, "Write", &escaping, Some(root)),
+            escaping
+        );
+        assert_eq!(
+            normalized_args(Agent::Kimi, "Read", &args, Some(root)),
+            args
+        );
+        let patch = format!(
+            "*** Begin Patch\n*** Update File: {inside}\n*** Delete File: {outside}\n*** End Patch\n"
+        );
+        let got = normalized_args(Agent::Codex, "apply_patch", &patch, Some(root));
+        assert!(got.contains("*** Update File: README.md\n"), "{got}");
+        assert!(
+            got.contains(&format!("*** Delete File: {outside}\n")),
+            "{got}"
+        );
     }
 
     /// [решение контроллера M9.1] (рецензия T13, M6): инструменты оболочки посредника — все

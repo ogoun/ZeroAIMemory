@@ -11,7 +11,7 @@
 //! - Добавляется не больше `ceil(top_k / 2)` соседей: сначала действующие insight
 //!   (`active`/`revisit`) по `certainty` (`axiom`, `theorem`, `hypothesis`, без статуса), затем
 //!   заметки, затем остальные записи; внутри группы — по баллу.
-//! - Сбой чтения базы чужого решения исключает решение ([`Health::soft`]).
+//! - Сбой чтения базы чужого решения исключает решение (`Health::soft`).
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use zam_core::{Id, TargetKind, TargetRef};
@@ -22,6 +22,7 @@ use zam_store::{
 };
 
 use super::{Health, Item};
+use crate::api::scope::Role;
 use crate::error::ApiError;
 
 /// Группа соседа в порядке выдачи: действующий insight, заметка, прочее.
@@ -177,6 +178,8 @@ pub(super) async fn expand_graph(
                 in_cache: false,
                 stale_refs: Vec::new(),
                 term_first: false,
+                team: matches!(targets[c.target].role, Role::Team(_)),
+                team_card: None,
             }
         })
         .collect())
@@ -227,8 +230,8 @@ pub(super) struct KindCandidate {
 }
 
 /// Предупреждение ответа поиска: граф `contradicts` элементов выдачи обрезан пределом подграфа —
-/// исключения буста вида `unless_contradicted` ([`kind_boost_exempt`]) и порядок по
-/// противоречиям ([`order_by_contradicts`]) могли примениться не полностью.
+/// исключения буста вида `unless_contradicted` (`kind_boost_exempt`) и порядок по
+/// противоречиям (`order_by_contradicts`) могли примениться не полностью.
 pub const WARN_KIND_GRAPH_TRUNCATED: &str = "contradicts graph truncated";
 
 /// Предупреждение ответа поиска: граф `contradicts` чужого решения не прочитан — исключения буста

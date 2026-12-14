@@ -20,8 +20,11 @@
 //!
 //! `manifest.json` — файлы (sha256, роль, ожидание), факты (`id` → файл, `locator`, дословное
 //! `evidence`) и эталон порядка строк страниц PDF (A/B порядка чтения, [`OrderPage`]).
+//! `--ocr` дополнительно создаёт `eval/ocr/samples`: растровые страницы с OFL-шрифтами и PDF без
+//! текстового слоя, эталон `truth.json` и SHA-256 файлов (модуль [`ocr`]).
 
 mod hostile;
+mod ocr;
 pub(crate) mod ooxml;
 pub mod pdf;
 mod text;
@@ -58,6 +61,12 @@ pub struct DocsCorpusArgs {
     /// Уменьшенный набор (тесты): те же документы, меньше строк и страниц
     #[arg(long, hide = true)]
     pub small: bool,
+    /// Также синтетические страницы OCR (по умолчанию eval/ocr/samples)
+    #[arg(long)]
+    pub ocr: bool,
+    /// Каталог OCR-набора (по умолчанию eval/ocr)
+    #[arg(long, requires = "ocr")]
+    pub ocr_out: Option<PathBuf>,
 }
 
 /// Масштаб набора.
@@ -214,6 +223,10 @@ pub fn main(a: DocsCorpusArgs, repo: &Path) -> Result<()> {
         dir.display(),
         t0.elapsed().as_secs_f64()
     );
+    if a.ocr {
+        let ocr_dir = a.ocr_out.unwrap_or_else(|| repo.join("eval").join("ocr"));
+        ocr::write(repo, &ocr_dir)?;
+    }
     Ok(())
 }
 

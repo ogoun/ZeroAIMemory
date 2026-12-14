@@ -1026,6 +1026,59 @@ async fn rules_context_project_share() {
     assert!(ctx.contains("- ещё правил: 2"), "{ctx}");
 }
 
+/// При тесном токеновом пределе длинные общие Rules не вытесняют правило проекта: его доля
+/// резервируется по токенам записи, а не только по числу строк; итог всё равно в пределе.
+#[tokio::test]
+async fn rules_context_project_token_share() {
+    let _g = SERIAL.lock().await;
+    let a = server("context-token-share").await;
+    let rules = space_id(&a, zam_store::SpaceKind::Rules).await;
+    let sol = solution(&a, G1, SOLUTION_NAME).await;
+    for i in 0..8 {
+        human_note(
+            &a,
+            "rules",
+            &format!("r{i:02}/{}", "длинное-имя-".repeat(8)),
+            &format!(
+                "---\nl0: {}\n---\n# Правило {i}",
+                "Очень длинное пояснение. ".repeat(30)
+            ),
+        )
+        .await;
+    }
+    human_note(
+        &a,
+        G1,
+        "rules/db/migrations",
+        "# Миграции\n\nСхему базы меняй только миграцией.",
+    )
+    .await;
+    let budget = 400;
+    let cap = budget / zam_server::works::rules::CONTEXT_BUDGET_SHARE;
+    let candidate = zam_server::works::rules::context(
+        &db(&a).await,
+        rules,
+        &[(sol, SOLUTION_NAME.into())],
+        budget,
+    )
+    .await
+    .unwrap()
+    .expect("контекст правил");
+    assert!(
+        candidate
+            .text
+            .contains(&format!("проект «{SOLUTION_NAME}»: db/migrations")),
+        "{}",
+        candidate.text
+    );
+    let record = zam_server::works::package::record(0, &candidate);
+    assert!(
+        zam_store::count_tokens(&record) <= cap,
+        "{} > {cap}: {record}",
+        zam_store::count_tokens(&record)
+    );
+}
+
 // ---------------- §8.9: «Объяснить» ----------------
 
 /// §8.9: объяснение кандидата проекта — заголовок и строка токенов правил проекта, кнопки по

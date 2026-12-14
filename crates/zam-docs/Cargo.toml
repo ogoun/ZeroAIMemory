@@ -18,16 +18,25 @@ flate2 = { workspace = true, optional = true }
 # миниатюры изображений (превью, задача 8): только в рабочем процессе `zam-server doc-worker`
 image = { workspace = true, optional = true }
 fast_image_resize = { workspace = true, optional = true }
+tiff.workspace = true
+fax.workspace = true
+ort = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+toml = { workspace = true, optional = true }
+zam-ml = { path = "../zam-ml", optional = true }
 
 [features]
 # Разбор PDF и миниатюры страниц через pdfium (динамическая библиотека)
 pdfium = ["dep:pdfium-render", "dep:flate2"]
 # Миниатюры PNG, JPEG, GIF, WebP (`thumb`): размеры проверяются до декодирования
 images = ["dep:image", "dep:fast_image_resize"]
+# OCR сканов PP-OCR через динамически загружаемый ONNX Runtime
+ocr = ["pdfium", "images", "dep:ort", "dep:serde", "dep:toml", "dep:zam-ml"]
 # Простой писатель PDF для тестов (`test_pdf`) — только dev-зависимостям, в сервере его нет
 test-pdf = []
 
 [dev-dependencies]
 proptest.workspace = true
+serde_json.workspace = true
 # тесты PDF (`tests/pdf.rs`, `memory_peak`) — всегда с фичей `pdfium`
 zam-docs = { path = ".", features = ["pdfium", "test-pdf", "images"] }

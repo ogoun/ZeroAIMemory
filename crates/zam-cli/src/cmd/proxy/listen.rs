@@ -2,11 +2,13 @@
 //! `127.0.0.1`, поток на соединение, keep-alive, пределы приёма, маршруты агентов.
 //!
 //! - [`start`] — `serve.lock` (занят — код 4), ключ установки, порт (занят — код 1 с советом
-//!   сменить `[proxy] port`), поток приёма. [`serve`] — то же для `zam proxy serve`: `run.json`,
+//!   сменить `[proxy] port`), поток приёма. На Windows слушающий сокет создаётся с
+//!   `SO_EXCLUSIVEADDRUSE` до `bind`: другой процесс не может разделить или перехватить адрес.
+//!   [`serve`] — то же для `zam proxy serve`: `run.json`,
 //!   строка `ready <порт>` в stdout, ожидание закрытия приёма и потоков соединений; поток приёма
 //!   упал — код 1.
 //! - Соединений не больше [`MAX_CONN`] (256): сверх — 503 и закрытие. Счётчик — `AtomicUsize`
-//!   в [`Stats`](super::control::Stats): прибавляет только поток приёма, убавляет поток
+//!   в [`Stats`]: прибавляет только поток приёма, убавляет поток
 //!   соединения при выходе.
 //! - Запрос: заголовки и тело ([`super::http`]), затем `/_zam/*` — [`super::control`], прочее —
 //!   [`Handler`]: маршруты агентов ([`AgentRoutes`]) — 403, 404, 426, 502 (`agents.json` не
@@ -271,7 +273,13 @@ impl Handler for AgentRoutes {
                 &self.paths,
                 &format!("{} {}: {status} {code}", head.method, head.masked_target()),
             );
-            http::write_json(out, status, &error_json(code, msg), !keep).map(|()| keep)
+            let body = serde_json::to_vec(&error_json(code, msg)).unwrap_or_default();
+            let write = if head.method.eq_ignore_ascii_case("HEAD") {
+                http::write_head_response
+            } else {
+                http::write_response
+            };
+            write(out, status, "application/json", &[], &body, !keep).map(|()| keep)
         };
         let not_found = "неизвестный путь посредника";
         let (agent, kind, rest) = match route::parse_route(&head.target, &self.key) {
@@ -293,6 +301,17 @@ impl Handler for AgentRoutes {
                 let msg = "неверный ключ установки в адресе посредника (~/.zeroaimemory/proxy/key)";
                 return deny(out, 403, "forbidden", msg);
             }
+            Err(RouteError::BadRequest) => {
+                return deny(out, 400, "bad_request", "неверный путь запроса клиента");
+            }
+            Err(RouteError::BadUpstream) => {
+                return deny(
+                    out,
+                    502,
+                    "bad_upstream",
+                    "неверный вышестоящий адрес в ~/.zeroaimemory/proxy/agents.json",
+                );
+            }
         };
         if upstream::is_websocket(&head) {
             let msg = "посредник памяти не передаёт WebSocket — нужен HTTP (SSE)";
@@ -307,9 +326,19 @@ impl Handler for AgentRoutes {
         let url = match route::upstream_url(&agents, &kind, &rest) {
             Ok(u) => u,
             Err(e) => {
-                let msg = "хост Kimi не из ~/.zeroaimemory/proxy/agents.json — посредник не \
-                           пересылает запросы на другие хосты";
-                return deny(out, e.status(), "forbidden", msg);
+                let (code, msg) = match e {
+                    RouteError::BadRequest => ("bad_request", "неверный путь запроса клиента"),
+                    RouteError::BadUpstream => (
+                        "bad_upstream",
+                        "неверный вышестоящий адрес в ~/.zeroaimemory/proxy/agents.json",
+                    ),
+                    _ => (
+                        "forbidden",
+                        "хост Kimi не из ~/.zeroaimemory/proxy/agents.json — посредник не \
+                         пересылает запросы на другие хосты",
+                    ),
+                };
+                return deny(out, e.status(), code, msg);
             }
         };
         let ua = match self.net.agent_for(agent, &url, &agents) {
@@ -569,6 +598,7 @@ impl Handler for AgentRoutes {
                 started_at,
                 ms: u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX),
                 state,
+                root: registration.as_ref().map(|reg| reg.root.clone()),
                 mode,
                 compaction_reserved,
             };
@@ -760,6 +790,82 @@ impl Drop for ServeHandle {
     }
 }
 
+/// Занять адрес посредника. Windows: `SO_EXCLUSIVEADDRUSE` до `bind`, чтобы второй сокет не мог
+/// перехватить порт через раздельное использование адреса.
+#[cfg(not(windows))]
+fn bind_listener(addr: SocketAddr) -> std::io::Result<TcpListener> {
+    TcpListener::bind(addr)
+}
+
+#[cfg(windows)]
+fn bind_listener(addr: SocketAddr) -> std::io::Result<TcpListener> {
+    use std::mem::MaybeUninit;
+    use std::os::windows::io::{FromRawSocket, OwnedSocket};
+    use windows::Win32::Networking::WinSock::{
+        AF_INET, AF_INET6, IN_ADDR, IN_ADDR_0, IN6_ADDR, IN6_ADDR_0, IPPROTO_TCP,
+        SO_EXCLUSIVEADDRUSE, SOCK_STREAM, SOCKADDR, SOCKADDR_IN, SOCKADDR_IN6, SOCKADDR_IN6_0,
+        SOCKET_ERROR, SOL_SOCKET, WSADATA, WSAStartup, bind, listen, setsockopt, socket,
+    };
+
+    unsafe {
+        let mut data = MaybeUninit::<WSADATA>::uninit();
+        if WSAStartup(0x202, data.as_mut_ptr()) != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let family = if addr.is_ipv4() { AF_INET } else { AF_INET6 };
+        let raw = socket(family.0.into(), SOCK_STREAM, IPPROTO_TCP.0)
+            .map_err(|e| std::io::Error::from_raw_os_error(e.code().0))?;
+        let owned = OwnedSocket::from_raw_socket(raw.0 as _);
+        let yes = 1i32.to_ne_bytes();
+        if setsockopt(raw, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, Some(&yes)) == SOCKET_ERROR {
+            return Err(std::io::Error::last_os_error());
+        }
+        let bound = match addr {
+            SocketAddr::V4(a) => {
+                let address = SOCKADDR_IN {
+                    sin_family: AF_INET,
+                    sin_port: a.port().to_be(),
+                    sin_addr: IN_ADDR {
+                        S_un: IN_ADDR_0 {
+                            S_addr: u32::from_ne_bytes(a.ip().octets()),
+                        },
+                    },
+                    ..Default::default()
+                };
+                bind(
+                    raw,
+                    &address as *const SOCKADDR_IN as *const SOCKADDR,
+                    size_of_val(&address) as i32,
+                )
+            }
+            SocketAddr::V6(a) => {
+                let address = SOCKADDR_IN6 {
+                    sin6_family: AF_INET6,
+                    sin6_port: a.port().to_be(),
+                    sin6_flowinfo: a.flowinfo(),
+                    sin6_addr: IN6_ADDR {
+                        u: IN6_ADDR_0 {
+                            Byte: a.ip().octets(),
+                        },
+                    },
+                    Anonymous: SOCKADDR_IN6_0 {
+                        sin6_scope_id: a.scope_id(),
+                    },
+                };
+                bind(
+                    raw,
+                    &address as *const SOCKADDR_IN6 as *const SOCKADDR,
+                    size_of_val(&address) as i32,
+                )
+            }
+        };
+        if bound == SOCKET_ERROR || listen(raw, 128) == SOCKET_ERROR {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(TcpListener::from(owned))
+    }
+}
+
 /// Запустить приём: `serve.lock`, ключ установки, порт, поток приёма; запросы вне `/_zam/` —
 /// маршруты агентов ([`AgentRoutes`]).
 pub fn start(opts: ServeOpts) -> Result<ServeHandle, CliError> {
@@ -777,7 +883,7 @@ pub fn start(opts: ServeOpts) -> Result<ServeHandle, CliError> {
     };
     let key = control::ensure_key(&paths)
         .map_err(|e| CliError::config(format!("ключ установки посредника: {e}")))?;
-    let listener = TcpListener::bind(opts.bind).map_err(|e| {
+    let listener = bind_listener(opts.bind).map_err(|e| {
         CliError::config(format!(
             "посредник памяти не занял порт {} ({e}): порт занят другой программой или закрыт \
              системой — смените [proxy] port в ~/.zeroaimemory/config.toml",
@@ -984,34 +1090,53 @@ impl Drop for Rejecting {
 fn reject(sh: &Arc<Shared>, s: TcpStream) {
     if sh.rejecting.fetch_add(1, Ordering::SeqCst) >= REJECT_THREADS {
         sh.rejecting.fetch_sub(1, Ordering::SeqCst);
-        busy(&s, Duration::ZERO);
+        busy(sh, &s, Duration::ZERO);
         return;
     }
     let guard = Rejecting(Arc::clone(sh));
     let spawned = std::thread::Builder::new()
         .name("zam-proxy-reject".into())
         .spawn(move || {
-            let _g = guard;
-            busy(&s, LINGER_WAIT);
+            let g = guard;
+            busy(&g.0, &s, LINGER_WAIT);
         });
     if let Err(e) = spawned {
         log(&sh.paths, &format!("поток отказа 503 не запущен: {e}"));
     }
 }
 
-/// Ответ 503 с закрытием и мягкое закрытие с ожиданием входа не дольше `wait`.
-fn busy(s: &TcpStream, wait: Duration) {
+/// Ответ 503 с закрытием и мягкое закрытие с ожиданием входа не дольше `wait`. Проверка health
+/// получает подпись даже здесь: иначе чужой занятый порт нельзя отличить от перегруженного
+/// посредника. При `wait` = 0 читаются только уже пришедшие байты.
+fn busy(sh: &Shared, s: &TcpStream, wait: Duration) {
+    let proof = s.try_clone().ok().and_then(|clone| {
+        if wait.is_zero() {
+            clone.set_nonblocking(true).ok()?;
+        } else {
+            clone.set_read_timeout(Some(REJECT_WRITE)).ok()?;
+        }
+        let head = http::read_head(&mut BufReader::new(clone)).ok()??;
+        if head.path() == "/_zam/health"
+            && control::key_matches(head.header(control::KEY_HEADER), &sh.key)
+        {
+            control::reply_proof(&head, &sh.key)
+        } else {
+            None
+        }
+    });
+    let proof_header = proof
+        .as_deref()
+        .map(|p| (control::PROOF_HEADER, p))
+        .into_iter()
+        .collect::<Vec<_>>();
     let _ = s.set_write_timeout(Some(REJECT_WRITE));
+    let body = serde_json::to_vec(&error_json(
+        "busy",
+        &format!("у посредника памяти открыто {MAX_CONN} соединений — повторите запрос"),
+    ))
+    .unwrap_or_default();
     let mut w = s;
-    let _ = http::write_json(
-        &mut w,
-        503,
-        &error_json(
-            "busy",
-            &format!("у посредника памяти открыто {MAX_CONN} соединений — повторите запрос"),
-        ),
-        true,
-    );
+    let _ = http::write_response(&mut w, 503, "application/json", &proof_header, &body, true);
     close_gently(s, wait);
 }
 
@@ -1101,13 +1226,14 @@ fn conn_loop(sh: &Shared, stream: TcpStream) {
         if !wait_request(&r, sh) {
             return;
         }
-        let _ = r.get_ref().set_read_timeout(Some(READ_IDLE));
-        let head = match http::read_head(&mut r) {
+        let _ = r.get_ref().set_read_timeout(Some(IDLE_POLL));
+        let head = match http::read_head_while(&mut r, READ_IDLE, || sh.closing()) {
             Ok(Some(h)) => h,
             Ok(None) => return,
             Err(e) => return refuse(sh, &mut out, &e, "заголовки"),
         };
         bump(&sh.stats.requests);
+        let _ = r.get_ref().set_read_timeout(Some(IDLE_POLL));
         if head.expects_continue()
             && http::has_body(&head)
             && !http::declared_length(&head).is_some_and(|n| n > BODY_MAX)
@@ -1115,7 +1241,8 @@ fn conn_loop(sh: &Shared, stream: TcpStream) {
         {
             return;
         }
-        let body = match http::read_body(&mut r, &head, BODY_MAX) {
+        let body = match http::read_body_while(&mut r, &head, BODY_MAX, READ_IDLE, || sh.closing())
+        {
             Ok(b) => b,
             Err(e) => return refuse(sh, &mut out, &e, &head.masked_target()),
         };
@@ -1186,9 +1313,20 @@ fn control_reply(
     };
     let reply = control::route(head, &sh.key, &info);
     let body = serde_json::to_vec(&reply.body).unwrap_or_default();
-    let allow: Vec<(&str, &str)> = reply.allow.map(|m| ("Allow", m)).into_iter().collect();
+    let proof = control::reply_proof(head, &sh.key);
+    let mut headers: Vec<(&str, &str)> = reply.allow.map(|m| ("Allow", m)).into_iter().collect();
+    if let Some(proof) = proof.as_deref() {
+        headers.push((control::PROOF_HEADER, proof));
+    }
     let close = !keep || reply.drain;
-    let sent = http::write_response(out, reply.status, "application/json", &allow, &body, close);
+    let sent = http::write_response(
+        out,
+        reply.status,
+        "application/json",
+        &headers,
+        &body,
+        close,
+    );
     if reply.drain {
         log(&sh.paths, "drain: закрытие приёма по /_zam/drain");
         sh.close(true);
@@ -1220,13 +1358,14 @@ mod tests {
         }
     }
 
-    /// Статус ответа, `Connection: close` и тело (по `Content-Length`).
-    fn response_full(r: &mut BufReader<TcpStream>) -> (u16, bool, String) {
+    /// Статус ответа, `Connection: close`, тело (по `Content-Length`) и подпись.
+    fn response_proven(r: &mut BufReader<TcpStream>) -> (u16, bool, String, Option<String>) {
         let mut line = String::new();
         r.read_line(&mut line).unwrap();
         let status = line.split(' ').nth(1).unwrap().parse().unwrap();
         let mut len = 0usize;
         let mut close = false;
+        let mut proof = None;
         loop {
             let mut h = String::new();
             r.read_line(&mut h).unwrap();
@@ -1241,17 +1380,112 @@ mod tests {
                 if k.eq_ignore_ascii_case("connection") && v.trim().eq_ignore_ascii_case("close") {
                     close = true;
                 }
+                if k.eq_ignore_ascii_case(control::PROOF_HEADER) {
+                    proof = Some(v.trim().to_string());
+                }
             }
         }
         let mut body = vec![0u8; len];
         r.read_exact(&mut body).unwrap();
-        (status, close, String::from_utf8(body).unwrap())
+        (status, close, String::from_utf8(body).unwrap(), proof)
+    }
+
+    /// Статус ответа, `Connection: close` и тело (по `Content-Length`).
+    fn response_full(r: &mut BufReader<TcpStream>) -> (u16, bool, String) {
+        let (status, close, body, _) = response_proven(r);
+        (status, close, body)
     }
 
     /// Статус ответа и тело (по `Content-Length`).
     fn response(r: &mut BufReader<TcpStream>) -> (u16, String) {
-        let (status, _, body) = response_full(r);
+        let (status, _, body, _) = response_proven(r);
         (status, body)
+    }
+
+    #[test]
+    fn listener_cannot_be_bound_twice() {
+        let first = bind_listener(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+        let addr = first.local_addr().unwrap();
+        assert!(bind_listener(addr).is_err(), "повторный bind {addr}");
+    }
+
+    #[test]
+    fn health_busy_and_errors_have_response_proof() {
+        let home = tmp("proxy-response-proof");
+        let a = start(opts(&home, 0)).unwrap();
+        let key = std::fs::read_to_string(ProxyPaths::new(&home).key()).unwrap();
+        let nonce = "0123456789abcdef0123456789abcdef";
+        let s = TcpStream::connect(a.addr()).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let mut w = s.try_clone().unwrap();
+        let mut r = BufReader::new(s);
+        write!(
+            w,
+            "GET /_zam/health HTTP/1.1\r\nX-Zam-Proxy-Key: {key}\r\nX-Zam-Proxy-Nonce: {nonce}\r\n\r\n"
+        )
+        .unwrap();
+        let (status, _, body, proof) = response_proven(&mut r);
+        assert_eq!(status, 200, "{body}");
+        assert!(control::proof_matches(
+            proof.as_deref().map(str::as_bytes),
+            &key,
+            nonce
+        ));
+
+        write!(
+            w,
+            "GET /_zam/status HTTP/1.1\r\nX-Zam-Proxy-Key: {}\r\nX-Zam-Proxy-Nonce: {nonce}\r\n\r\n",
+            "0".repeat(32)
+        )
+        .unwrap();
+        let (status, _, body, proof) = response_proven(&mut r);
+        assert_eq!(status, 403, "{body}");
+        assert!(control::proof_matches(
+            proof.as_deref().map(str::as_bytes),
+            &key,
+            nonce
+        ));
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let c = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (accepted, _) = listener.accept().unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let mut cw = c.try_clone().unwrap();
+        write!(
+            cw,
+            "GET /_zam/health HTTP/1.1\r\nX-Zam-Proxy-Key: {key}\r\nX-Zam-Proxy-Nonce: {nonce}\r\n\r\n"
+        )
+        .unwrap();
+        c.shutdown(Shutdown::Write).unwrap();
+        busy(&a.shared, &accepted, LINGER_WAIT);
+        let (status, close, body, proof) = response_proven(&mut BufReader::new(c));
+        assert_eq!(status, 503, "{body}");
+        assert!(close);
+        assert!(control::proof_matches(
+            proof.as_deref().map(str::as_bytes),
+            &key,
+            nonce
+        ));
+        a.stop();
+    }
+
+    /// `HEAD` неизвестного пути: длина обычного JSON в заголовке, тела в ответе нет.
+    #[test]
+    fn head_not_found_has_no_body() {
+        let home = tmp("proxy-head-not-found");
+        let a = start(opts(&home, 0)).unwrap();
+        let s = TcpStream::connect(a.addr()).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        (&s).write_all(b"HEAD /unknown HTTP/1.1\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut raw = Vec::new();
+        (&s).read_to_end(&mut raw).unwrap();
+        let text = String::from_utf8(raw).unwrap();
+        let (head, body) = text.split_once("\r\n\r\n").unwrap();
+        assert!(head.starts_with("HTTP/1.1 404 "), "{text}");
+        assert!(head.contains("Content-Length: "), "{text}");
+        assert!(body.is_empty(), "{text}");
+        a.stop();
     }
 
     /// §9.5: закрытие приёма отпускает порт и `serve.lock` сразу — второй экземпляр на тот же
@@ -1279,6 +1513,9 @@ mod tests {
         let (status, body) = response(&mut r);
         assert_eq!(status, 200, "{body}");
         assert!(body.contains("\"zam\":\"proxy\""), "{body}");
+        // Начатые, но не завершённые следующие заголовки тоже не держат старый процесс.
+        w.write_all(b"\r\n").unwrap();
+        std::thread::sleep(Duration::from_millis(50));
         a.drain();
         let b = start(opts(&home, port)).expect("порт и serve.lock свободны после drain");
         assert_eq!(b.addr().port(), port);

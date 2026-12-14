@@ -167,6 +167,20 @@ fn default_buttons(x: &Proposal, project: Option<&str>) -> Vec<Button> {
             ),
             b("Отклонить", "записи не меняются"),
         ],
+        (ProposalType::Team, _) => vec![
+            b(
+                "Перенести в общее",
+                "запись будет скопирована в память команды",
+            ),
+            b("Не переносить", "общая память команды не изменится"),
+        ],
+        (ProposalType::TeamReview, _) => vec![
+            b(
+                "Решить рассмотрение",
+                "решение принимает модератор в памяти команды",
+            ),
+            b("Отклонить", "общая память команды не изменится"),
+        ],
     }
 }
 
@@ -261,7 +275,7 @@ fn confidence_of(item: &Value) -> Result<String, Reject> {
 }
 
 /// Проверка ответа `{about, why, actions, advice, confidence, check}` (у агента и модели одна):
-/// поля — по [`SCHEMA`], `check` — строка или список до [`CHECK_MAX`] строк, всего — не больше
+/// поля — по [`SCHEMA`], `check` — строка или список до `CHECK_MAX` строк, всего — не больше
 /// [`WORDS_MAX`] слов ([`Explanation::words`]). Лишние поля отбрасываются.
 pub fn check(item: &Value) -> Result<Explanation, Reject> {
     let about = text_field(item, "about")?;
@@ -532,7 +546,7 @@ pub async fn item(
                 None => super::rules::RuleTarget::all(db).await?,
             },
         ),
-        ProposalType::Tidy => None,
+        ProposalType::Tidy | ProposalType::Team | ProposalType::TeamReview => None,
     };
     let project: Option<String> = target
         .as_ref()
@@ -611,6 +625,40 @@ pub async fn item(
                 parts.push(format!("Пересекается с правилами: {}", o.join("; ")));
             }
         }
+        ProposalType::Team => {
+            title = format!("Объяснение переноса в общую память команды: o:{}", x.id);
+            parts.push(format!(
+                "Предложение o:{} — скопировать личную запись в общую память команды после \
+                 подтверждения владельца",
+                x.id
+            ));
+            for source in &x.targets {
+                parts.push(format!(
+                    "Источник: {} · ревизия {}",
+                    source.target, source.rev
+                ));
+            }
+            if let Some(old) = x.payload["supersedes"].as_str() {
+                parts.push(format!("Обновляет ранее перенесённую копию: {old}"));
+            }
+        }
+        ProposalType::TeamReview => {
+            title = format!("Объяснение рассмотрения в памяти команды: o:{}", x.id);
+            parts.push(format!(
+                "Предложение o:{} — рассмотрение похожих или противоречащих записей команды; \
+                 решение принимает модератор",
+                x.id
+            ));
+            if !x.payload.is_null() {
+                parts.push(format!("Снимок рассмотрения: {}", x.payload));
+            }
+            for target in &x.targets {
+                parts.push(format!(
+                    "Запись команды: {} · ревизия {}",
+                    target.target, target.rev
+                ));
+            }
+        }
     }
     if let Some(r) = x.reason.as_deref().filter(|r| !r.trim().is_empty()) {
         parts.push(format!("Довод исполнителя: {}", r.trim()));
@@ -645,14 +693,19 @@ pub async fn item(
             .iter()
             .map(|t| (t.target.clone(), t.rev))
             .collect(),
-        ProposalType::Rule => Vec::new(),
+        ProposalType::Rule | ProposalType::TeamReview => Vec::new(),
+        ProposalType::Team => x
+            .targets
+            .iter()
+            .map(|t| (t.target.clone(), t.rev))
+            .collect(),
     };
     let mut ids: Vec<Id> = Vec::new();
     for r in x.targets.iter().map(|t| t.target.as_str()).chain(
         x.basis
             .iter()
             .map(String::as_str)
-            .filter(|_| x.ptype == ProposalType::Rule),
+            .filter(|_| matches!(x.ptype, ProposalType::Rule | ProposalType::Team)),
     ) {
         if let Some((l, raw)) = r.split_once(':')
             && zam_store::is_entry_ref_letter(l)
@@ -664,7 +717,8 @@ pub async fn item(
     }
     let role = match x.ptype {
         ProposalType::Tidy => "Запись",
-        ProposalType::Rule => "Источник",
+        ProposalType::Rule | ProposalType::Team => "Источник",
+        ProposalType::TeamReview => "Запись команды",
     };
     for r in owner_records(db, user, &ids, &spaces).await? {
         parts.push(record_block(db, user, &r, &spaces, role).await?);

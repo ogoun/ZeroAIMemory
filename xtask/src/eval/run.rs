@@ -29,6 +29,7 @@
 //!   нарезки §5: «без учёта перекрытия»).
 
 mod load;
+mod team;
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
@@ -610,6 +611,11 @@ impl Session {
     /// id записи журнала → ключ insight набора.
     pub fn entry_keys(&self) -> &BTreeMap<String, String> {
         &self.entry_keys
+    }
+
+    /// id записи-термина → ключ термина набора.
+    pub fn term_keys(&self) -> &BTreeMap<String, String> {
+        &self.term_keys
     }
 
     /// id узла → путь заметки (корпус и узлы, добавленные [`Session::note_node`]).

@@ -16,7 +16,7 @@
 //!   израсходованное этим запуском — строка журнала пишется в конце), слот (M8.10 §3.1, ниже),
 //!   аудит `works.model.key_use {vault, host, preprocess, model_id}` раз на запуск, вызов в
 //!   отвязанном потоке
-//!   ([`crate::works::exec::call_in`]) со сроком — остаток до срока запуска, но не дольше `[works]
+//!   (`crate::works::exec::call_in`) со сроком — остаток до срока запуска, но не дольше `[works]
 //!   call_timeout_s`. Замок пользователя исполнителя не берётся: запрос агента не ждёт ночной
 //!   пакет **[решение исполнителя M8.4]**. `auth` и `not_found` у подключения исполнителя —
 //!   пауза исполнителя, как у работ.
@@ -318,6 +318,40 @@ impl Model for WorksModel<'_> {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StageSummary {
+    pub keys_ms: u64,
+    pub seed_ms: u64,
+    pub rerank_ms: u64,
+    pub round_ms: u64,
+    pub rank_ms: u64,
+    pub model_ms: u64,
+    pub build_ms: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoundSummary {
+    pub ran: bool,
+    pub lists: usize,
+    pub added: usize,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelSummary {
+    pub shown: usize,
+    pub chosen: usize,
+    pub retried: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BriefSummary {
+    pub attention: Vec<String>,
+    pub excerpts: usize,
+    pub more: Vec<String>,
+    pub search_hint: bool,
+    pub tokens: usize,
+}
+
 /// Сводка запуска в журнале работ (столбец `run` после [`JOURNAL_RUN_PREFIX`]; в `GET
 /// /works/calls` — поле `preprocess`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -340,6 +374,24 @@ pub struct RunSummary {
     pub total_ms: u64,
     /// Id подключения задачи `preprocess` (M8.10 §17.6г; до него — `own | works`).
     pub conn: String,
+    #[serde(default)]
+    pub variant: String,
+    #[serde(default)]
+    pub stages: StageSummary,
+    #[serde(default)]
+    pub rerank: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub label_round: String,
+    #[serde(default)]
+    pub features: serde_json::Value,
+    #[serde(default)]
+    pub round: RoundSummary,
+    #[serde(default)]
+    pub model: ModelSummary,
+    #[serde(default)]
+    pub brief: BriefSummary,
 }
 
 impl RunSummary {
@@ -452,11 +504,53 @@ mod tests {
             note_dropped: true,
             total_ms: 1234,
             conn: "own".into(),
+            variant: "v2".into(),
+            stages: StageSummary {
+                keys_ms: 1,
+                seed_ms: 2,
+                rerank_ms: 3,
+                round_ms: 4,
+                rank_ms: 5,
+                model_ms: 6,
+                build_ms: 7,
+            },
+            rerank: "ok".into(),
+            label: "weak".into(),
+            label_round: "good".into(),
+            features: json!({"cov1": 0.5, "must_found": 1}),
+            round: RoundSummary {
+                ran: true,
+                lists: 2,
+                added: 3,
+            },
+            model: ModelSummary {
+                shown: 8,
+                chosen: 3,
+                retried: true,
+            },
+            brief: BriefSummary {
+                attention: vec!["i:A".into()],
+                excerpts: 3,
+                more: vec!["n:B".into()],
+                search_hint: false,
+                tokens: 700,
+            },
         };
         assert_eq!(s.prompt.chars().count(), JOURNAL_PROMPT_CHARS);
         let run = s.run();
         assert!(run.starts_with("preprocess:{"));
         assert_eq!(RunSummary::parse(&run), Some(s));
         assert_eq!(RunSummary::parse("night:2026-11-30"), None);
+    }
+
+    #[test]
+    fn summary_reads_m84_journal() {
+        let old = r#"preprocess:{"prompt":"запрос","steps":1,"sources":4,"selected":2,"note_dropped":false,"total_ms":20,"conn":"own"}"#;
+        let parsed = RunSummary::parse(old).expect("старая строка журнала");
+        assert_eq!(parsed.prompt, "запрос");
+        assert_eq!(parsed.selected, 2);
+        assert_eq!(parsed.variant, "");
+        assert_eq!(parsed.stages, StageSummary::default());
+        assert_eq!(parsed.features, serde_json::Value::Null);
     }
 }

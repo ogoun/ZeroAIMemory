@@ -8,6 +8,8 @@
 import { expect, test, type APIRequestContext, type Page } from '@playwright/test';
 import { fileURLToPath } from 'node:url';
 import { ADMIN_STATE } from './session';
+import { SOLUTION_GUID } from './seed';
+import { human } from './seed-internal';
 import { VIEWPORTS, minTarget, noHorizontalScroll, touch } from './viewports';
 
 const env = (k: string) => {
@@ -62,9 +64,25 @@ test('sessions page shows tokens and reread share', async ({ page, playwright })
   });
   expect(r.status(), await r.text()).toBe(201);
   const note = (await r.json()) as { id: string };
-  // хук с локальным выводом, поиск и два чтения той же ревизии: второе — «уже выдавалось»
-  r = await a.post('sessions', { id: SESSION, agent: 'claude', tokens: { pre_tool: { calls: 2, tokens: 30 } } });
+  await human(page, 'POST', 'nodes', {
+    space: SOLUTION_GUID,
+    path: 'rules/e2e/сессии',
+    kind: 'note',
+    content: '# Сессии\n\nПроверяй учёт правил проекта через настоящий recall.\n',
+  });
+  // Локальный вывод хука задаётся через POST /sessions; учёт правил проекта создаёт сам сервер
+  // при recall — этот маршрут нельзя подменять полем tokens.
+  r = await a.post('sessions', {
+    id: SESSION,
+    agent: 'claude',
+    solution: SOLUTION_GUID,
+    tokens: { pre_tool: { calls: 2, tokens: 30 } },
+  });
   expect(r.status(), await r.text()).toBe(201);
+  r = await s.post('recall', { event: 'session_start', solution: SOLUTION_GUID });
+  expect(r.status(), await r.text()).toBe(200);
+  const recalled = (await r.json()) as { project_rules_tokens: number };
+  expect(recalled.project_rules_tokens).toBeGreaterThan(0);
   r = await s.post('search', { query: 'выданное сессии', mode: 'brief' });
   expect(r.status(), await r.text()).toBe(200);
   for (let i = 0; i < 2; i++) {
@@ -83,6 +101,9 @@ test('sessions page shows tokens and reread share', async ({ page, playwright })
   const ev = (e: string) => table.locator(`tr[data-event="${e}"] td`);
   await expect(ev('pre_tool').nth(1)).toHaveText('2');
   await expect(ev('pre_tool').nth(2)).toHaveText('30');
+  await expect(ev('project_rules').nth(0)).toContainText('правила проекта (резерв дайджеста и восстановления)');
+  await expect(ev('project_rules').nth(1)).toHaveText('1');
+  await expect(ev('project_rules').nth(2)).toHaveText(String(recalled.project_rules_tokens));
   await expect(ev('search').nth(1)).toHaveText('1');
   await expect(ev('read').nth(1)).toHaveText('2');
   await expect(ev('read').nth(3)).toHaveText('1');

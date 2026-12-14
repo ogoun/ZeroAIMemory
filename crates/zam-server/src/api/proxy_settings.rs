@@ -1,12 +1,12 @@
 //! Режим контекста проекта у посредника памяти (M9.1 §6.1, §6.2, §11; признак `memory_proxy`):
-//! выбор пользователя для проекта и агента, хранение, выдача посреднику и хуку.
+//! общий выбор решения для проекта и агента, хранение, выдача посреднику и хуку.
 //!
-//! - **Хранение** — строка `user_settings` `proxy.project.<guid>` пользователя запроса
-//!   ([`PROJECT_KEY_PREFIX`]): [`ProjectModes`] `{default, agents, limit_tokens}` и число
-//!   изменений `rev`. У каждого участника решения свой выбор (§6.1): расход и подписка у каждого
-//!   свои. Нет строки — «Обычный» у всех агентов, `rev` 0; значение не разбирается — так же, с
-//!   WARN **[решение исполнителя M9.1]** (как у прочих настроек пользователя: нечитаемое — как без
-//!   строки).
+//! - **Хранение** — общая строка `settings` `proxy.project.<guid>` ([`PROJECT_KEY_PREFIX`]):
+//!   [`ProjectModes`] `{default, agents, limit_tokens}` и число изменений `rev`. Все участники
+//!   решения видят один выбор. Прежние строки `user_settings` одноразово консолидируются:
+//!   наибольший `rev`, при равенстве — наименьший `user_id`, затем старые строки удаляются. Нет
+//!   строки — «Обычный» у всех агентов, `rev` 0; значение не разбирается — так же, с WARN
+//!   **[решение исполнителя M9.1]**.
 //! - `GET /proxy/settings?solution=<guid>` → `{solution, default, agents, modes, limit_tokens,
 //!   available, rev}`: любой принципал с доступом к решению на чтение ([`space_scope`]), в том
 //!   числе токен агента и ограниченный токен с этим решением. `modes` — действующий режим каждого
@@ -17,27 +17,27 @@
 //!   - только человек — сессия WebUI ([`Principal::is_human`]); токен — 403: с M4 (§11.4) любой
 //!     токен — агентский, столбец `tokens.human` не читается **[решение исполнителя M9.1]**;
 //!   - доступ к решению — как у `GET` (чужое решение — 404, запрос доступа не одобрен — 403);
-//!   - тело — весь выбор, разбор строгий ([`PutBody`]) **[решение контроллера M9.1]**: незнакомое
+//!   - тело — весь выбор, разбор строгий (`PutBody`) **[решение контроллера M9.1]**: незнакомое
 //!     поле — 400 (опечатка `{"agent": …}` иначе молча стёрла бы замены); затем
 //!     [`ProjectModes::validate`]: режим вне [`AVAILABLE`] или незнакомый агент — 400 с текстом;
 //!   - запись — чтение прежнего значения и запись с `rev` + 1 одной транзакцией
-//!     (`update_user_setting`, а не `set_user_settings`) **[решение исполнителя M9.1]**: два
-//!     одновременных `PUT` не получат один `rev`. Тот же выбор — без записи и аудита (нечитаемая
-//!     строка перезаписывается и им). Затем сброс кэша настроек пользователя (`user_flags`) и
-//!     аудит `user.settings.update {key, from, to}`.
-//! - `/recall(session_start)` с решением — поле `hooks.proxy {modes, available}` ([`hooks_json`]):
+//!     (`update_setting`) **[решение исполнителя M9.1]**: два одновременных `PUT` не получат один
+//!     `rev`. Тот же выбор — без записи и аудита (нечитаемая строка перезаписывается и им). Аудит
+//!     — `solution.proxy.update` с GUID решения в `target`.
+//! - `/recall(session_start)` с решением — поле `hooks.proxy {modes, available}` (`hooks_json`):
 //!   хук пишет `modes` в регистрацию сессии у посредника (§5.1).
+use std::collections::BTreeMap;
+
 use axum::Json;
 use axum::body::Bytes;
 use axum::extract::rejection::QueryRejection;
 use axum::extract::{Path, Query, State};
 use axum::http::HeaderMap;
-use std::collections::BTreeMap;
 
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
+use zam_core::SolutionGuid;
 use zam_core::proxy::{AGENTS, AVAILABLE, PROJECT_KEY_PREFIX, ProjectModes, ProxyMode};
-use zam_core::{Id, SolutionGuid};
 
 use super::scope::{Mode, space_scope};
 use super::{parse_body, query};
@@ -50,9 +50,14 @@ const REV: &str = "rev";
 /// Отказ токену в `PUT` (текст для человека; тот же совет печатает `zam proxy mode`).
 pub const PUT_HUMAN_ONLY: &str = "менять режим — в WebUI: Решения → Контекст агентов";
 
-/// Ключ `user_settings` режимов решения `guid`.
+/// Ключ общей настройки режимов решения `guid`.
 fn key(guid: &SolutionGuid) -> String {
     format!("{PROJECT_KEY_PREFIX}{guid}")
+}
+
+/// Отметка завершённого переноса прежних персональных режимов решения.
+fn migration_key(guid: &SolutionGuid) -> String {
+    format!("proxy.project.shared-v1.{guid}")
 }
 
 /// Режимы и `rev` из значения строки `v`; не разбирается — `None` (WARN) и `rev` значения.
@@ -89,25 +94,21 @@ fn row(m: &ProjectModes, rev: u64) -> Value {
     Value::Object(v)
 }
 
-/// Режимы и `rev` пользователя `user` для решения `guid`.
-async fn read(
-    st: &AppState,
-    user: Id,
-    guid: &SolutionGuid,
-) -> Result<(ProjectModes, u64), ApiError> {
-    let k = key(guid);
-    let rows = st.system.user_settings(user).await?;
-    Ok(stored(rows.iter().find(|(r, _)| *r == k).map(|(_, v)| v)))
+/// Общие режимы и `rev` решения `guid`; перед чтением — одноразовый перенос личных строк.
+async fn read(st: &AppState, guid: &SolutionGuid) -> Result<(ProjectModes, u64), ApiError> {
+    st.system
+        .consolidate_user_setting(&migration_key(guid), &key(guid))
+        .await?;
+    let value = st.system.get_setting::<Value>(&key(guid)).await?;
+    Ok(stored(value.as_ref()))
 }
 
-/// Режимы проекта `guid` у пользователя `user` (строка `proxy.project.<guid>`); нет строки —
-/// [`ProjectModes::default`].
+/// Общие режимы проекта `guid`; нет строки — [`ProjectModes::default`].
 pub(crate) async fn project_modes(
     st: &AppState,
-    user: Id,
     guid: &SolutionGuid,
 ) -> Result<ProjectModes, ApiError> {
-    Ok(read(st, user, guid).await?.0)
+    Ok(read(st, guid).await?.0)
 }
 
 /// Имена режимов этой версии.
@@ -117,8 +118,8 @@ fn available() -> Vec<&'static str> {
 
 /// Поле `hooks.proxy` ответа `/recall(session_start)`: `{modes: ProjectModes, available}`; сбой
 /// чтения — `None` (WARN, поле не ставится: хук оставляет регистрацию без режимов).
-pub(crate) async fn hooks_json(st: &AppState, user: Id, guid: &SolutionGuid) -> Option<Value> {
-    match project_modes(st, user, guid).await {
+pub(crate) async fn hooks_json(st: &AppState, guid: &SolutionGuid) -> Option<Value> {
+    match project_modes(st, guid).await {
         Ok(m) => Some(json!({ "modes": m, "available": available() })),
         Err(e) => {
             tracing::warn!(error = %e, "recall: режимы проекта посредника не прочитаны");
@@ -163,8 +164,8 @@ pub async fn get(
         .as_deref()
         .and_then(|g| g.trim().parse().ok())
         .ok_or_else(|| ApiError::BadRequest("solution: GUID решения".into()))?;
-    let scope = space_scope(&st, &p, &headers, guid.as_str(), Mode::Read).await?;
-    let (m, rev) = read(&st, scope.user.id, &guid).await?;
+    space_scope(&st, &p, &headers, guid.as_str(), Mode::Read).await?;
+    let (m, rev) = read(&st, &guid).await?;
     Ok(Json(settings_json(&guid, &m, rev)))
 }
 
@@ -214,11 +215,12 @@ pub async fn put(
     let want: ProjectModes = parse_body::<PutBody>(&body)?.into();
     want.validate(AVAILABLE).map_err(ApiError::BadRequest)?;
     let k = key(&guid);
-    let kk = k.clone();
+    st.system
+        .consolidate_user_setting(&migration_key(&guid), &k)
+        .await?;
     let written = st
         .system
-        .update_user_setting(user, &k, move |rows| -> (Option<Value>, Written) {
-            let old = rows.iter().find(|(r, _)| *r == kk).map(|(_, v)| v.clone());
+        .update_setting(&k, move |old| -> (Option<Value>, Written) {
             // нечитаемая строка перезаписывается и тем же выбором: иначе она осталась бы навсегда
             let (cur, rev) = match &old {
                 None => (Some(ProjectModes::default()), 0),
@@ -232,16 +234,14 @@ pub async fn put(
             (Some(to.clone()), (want, next, Some((old, to))))
         })
         .await;
-    // как у `PATCH /auth/settings`: и при ошибке — дошла ли правка до базы, неизвестно
-    st.user_flags.invalidate(user);
     let (m, rev, change) = written?;
     if let Some((from, to)) = change {
         st.system
             .audit(
                 &p.actor(),
                 Some(user),
-                "user.settings.update",
-                Some(&user.to_string()),
+                "solution.proxy.update",
+                Some(guid.as_str()),
                 Some(&client.ip.to_string()),
                 json!({ "key": k, "from": from.unwrap_or(Value::Null), "to": to }),
             )

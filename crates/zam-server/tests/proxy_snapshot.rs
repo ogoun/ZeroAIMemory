@@ -301,7 +301,7 @@ async fn subagent_steps_session_not_in_digest() {
 async fn get_steps_only_snapshot_proxy_trigger() {
     let (a, tok) = world("get").await;
     {
-        let _c = at("08:00");
+        let _c = at("08:05");
         post_steps(
             &a,
             &tok,
@@ -404,6 +404,8 @@ async fn get_merges_hook_snapshot_and_steps() {
             )
             .await;
         assert!(r.status.is_success(), "{}: {}", r.status, r.text());
+        drop(_c);
+        let _c = at("08:05");
         post_steps(
             &a,
             &tok,

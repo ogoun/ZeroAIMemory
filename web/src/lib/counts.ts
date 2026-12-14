@@ -59,11 +59,13 @@ export const NOTES_HINT = 'заметок, без папок и корзины';
 export interface ProposalOpen {
   rules: number;
   tidy?: number;
+  team?: number;
 }
 
 /** Число раздела «Предложения» в шапке — все открытые предложения: кандидаты в Rules и уборки
  * (§8.8 п. 1); метка дерева у Rules — только `rules`. Нет чисел — 0. */
-export const proposalsOpen = (c: ProposalOpen | null | undefined): number => (c ? (c.rules ?? 0) + (c.tidy ?? 0) : 0);
+export const proposalsOpen = (c: ProposalOpen | null | undefined): number =>
+  c ? (c.rules ?? 0) + (c.tidy ?? 0) + (c.team ?? 0) : 0;
 
 /** Изменяющий запрос `method path` (путь — от `api/v1/`) меняет числа разделов (§5.3 п. 3):
  * записи журналов (создание, правка, удаление, восстановление, замещение, отзыв, ответ на

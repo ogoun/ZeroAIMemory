@@ -6,34 +6,34 @@
 //! - **Тело** ([`SimilarReq`]): `title`, `body` (как у записи insight), `area` (без неё — заголовок
 //!   `X-Zam-Area`), `scope: solution | global`, `min_score` (порог просмотра dense, по умолчанию
 //!   `insights.similar_threshold`; от [`MIN_SCORE_FLOOR`] до 1; порог единиц — на
-//!   [`features::UNIT_OFFSET`] ниже), `limit` (по умолчанию [`LIMIT_DEFAULT`], до [`LIMIT_MAX`]),
+//!   `features::UNIT_OFFSET` ниже), `limit` (по умолчанию [`LIMIT_DEFAULT`], до [`LIMIT_MAX`]),
 //!   `rerank` (кросс-энкодер, по умолчанию нет), `trace` (и кандидаты без вердикта — разбор и
 //!   калибровка). Лишнее поле — 400.
-//! - **Доступ** — как у записи insight ([`super::insights::target_scope`]): пространство пути на
+//! - **Доступ** — как у записи insight (`super::insights::target_scope`): пространство пути на
 //!   запись (решение или Knowledge), `scope: global` — Knowledge пользователя запроса; Rules и
 //!   Human — 422, чужое — 403/404. Ничего не пишет и записью в память не считается.
 //! - **Каскад** (вопрос владельца: «не только вектор энкодера»):
 //!   1. Кандидаты — объединение: действующие (`active`, `revisit`) insight той же области и заметки
 //!      пространства записи и второго пространства (Knowledge при записи в решение, решение пути
 //!      при `scope: global`) с dense-косинусом (лучший по точкам цели) от [`GEN_DENSE_MIN`]
-//!      ([`super::insights::InsightNear`], [`super::insights::best_dense`]); лексические — FTS
+//!      (`super::insights::InsightNear`, `super::insights::best_dense`); лексические — FTS
 //!      ослабленным запросом из сильнейших ключей записи ([`crate::preprocess::keys`]: основы и
 //!      пары с IDF по словарю FTS5, частые — 0, идентификаторы — MUST), до [`LEX_TOP`] на
 //!      пространство; тот же нормализованный заголовок; **все** правила Rules пользователя
 //!      ([`crate::works::rules::rules_all`]: их мало, их читает каждый дайджест).
-//!   2. Признаки ([`features::Features`]): dense целиком; у правил и заметок — лучший dense по
-//!      единицам (заголовок, предложения, пункты, строки — [`features::units`]; вектор единицы —
+//!   2. Признаки (`features::Features`): dense целиком; у правил и заметок — лучший dense по
+//!      единицам (заголовок, предложения, пункты, строки — `features::units`; вектор единицы —
 //!      `embed_query`, кэш по узлу и ревизии [`units::UnitCache`]: правила и заметки повторяются
-//!      от записи к записи; срок признака — [`units::UNITS_BUDGET`], по сроку у оставшихся
+//!      от записи к записи; срок признака — `units::UNITS_BUDGET`, по сроку у оставшихся
 //!      кандидатов признака нет и `checks` без `units`; брошенный запрос не досчитывается —
 //!      волна исправлений M8.10); покрытие веса ключей записи кандидатом и наоборот, MUST
 //!      ([`crate::preprocess::rank::coverage`]); Jaccard 3-шинглов
 //!      ([`crate::preprocess::rank::jaccard`]).
 //!   3. Кросс-энкодер реранкера — только по запросу (`rerank: true`; модель — как у поиска с
 //!      `rerank: on`), по [`RERANK_TOP`] сильнейшим кандидатам в пределах [`RERANK_MS`]; балл —
-//!      признак для человека, в вердикт не входит (калибровка — [`features`]); нет модели, сбой или
+//!      признак для человека, в вердикт не входит (калибровка — `features`); нет модели, сбой или
 //!      срок — без него (поле `rerank` ответа).
-//!   4. Вердикт ([`features::verdict`]): `duplicate` | `possible` | без вердикта.
+//!   4. Вердикт (`features::verdict`): `duplicate` | `possible` | без вердикта.
 //! - **Ответ** 200 `{dedup: full | degraded, checks: [...], rerank: off | used | not_installed |
 //!   failed | timeout, min_score, dedup_threshold, candidates: [{id, ref, kind: insight | note |
 //!   rule, space: solution | knowledge | rules, title, path, status, certainty, insight_kind,
@@ -70,7 +70,7 @@ use super::agent_view;
 use super::entries::{check_size, check_title, unprocessable};
 use super::insights::{InsightNear, best_dense, dedup_dense, target_scope};
 use super::json_body;
-use super::scope::{Mode, space_scope};
+use super::scope::{MemScope, Mode, Role, space_scope};
 use crate::app::AppState;
 use crate::attrib::attribution;
 use crate::auth::Principal;
@@ -427,10 +427,44 @@ pub async fn similar(
     body: Result<Bytes, BytesRejection>,
 ) -> Result<Json<Value>, ApiError> {
     let req: SimilarReq = json_body(body)?;
+    let sc = target_scope(&st, &p, &headers, &space, req.scope.as_deref()).await?;
+    similar_in_scope(st, p, headers, &space, sc, req).await
+}
+
+pub(crate) async fn for_team(
+    st: &AppState,
+    p: &Principal,
+    headers: &HeaderMap,
+    title: String,
+    body: String,
+) -> Result<Value, ApiError> {
+    let sc = space_scope(st, p, headers, "team", Mode::Read).await?;
+    let req = SimilarReq {
+        title,
+        body,
+        area: None,
+        scope: None,
+        min_score: None,
+        limit: Some(LIMIT_DEFAULT),
+        rerank: None,
+        trace: false,
+    };
+    similar_in_scope(st.clone(), p.clone(), headers.clone(), "team", sc, req)
+        .await
+        .map(|Json(v)| v)
+}
+
+async fn similar_in_scope(
+    st: AppState,
+    p: Principal,
+    headers: HeaderMap,
+    source: &str,
+    sc: MemScope,
+    req: SimilarReq,
+) -> Result<Json<Value>, ApiError> {
     // клиент оборвал запрос — счёт единиц в блокирующем потоке останавливается (страж — до конца
     // обработчика)
     let (abandon, _abandon_guard) = units::Abandon::new();
-    let sc = target_scope(&st, &p, &headers, &space, req.scope.as_deref()).await?;
     check_title(&req.title)?;
     check_size(&st, &req.body)?;
     let min_score = match req.min_score {
@@ -456,7 +490,9 @@ pub async fn similar(
 
     // пространства insight и заметок: записи и второе — при записи в решение Knowledge
     // пользователя, при `scope: global` из решения — решение пути (на чтение оно уже проверено)
+    let is_team = matches!(sc.role, Role::Team(_));
     let label = |k: SpaceKind| match k {
+        _ if is_team => "team",
         SpaceKind::Knowledge => "knowledge",
         _ => "solution",
     };
@@ -466,12 +502,14 @@ pub async fn similar(
         space: sc.space.id,
         label: label(sc.space.kind),
     }];
-    let other = if sc.space.kind == SpaceKind::Solution {
+    let other = if is_team {
+        None
+    } else if sc.space.kind == SpaceKind::Solution {
         space_scope(&st, &p, &headers, "knowledge", Mode::Read)
             .await
             .ok()
     } else {
-        space_scope(&st, &p, &headers, &space, Mode::Read)
+        space_scope(&st, &p, &headers, source, Mode::Read)
             .await
             .ok()
             .filter(|s| s.space.kind == SpaceKind::Solution)
@@ -484,9 +522,13 @@ pub async fn similar(
             label: label(o.space.kind),
         });
     }
-    let rules = space_scope(&st, &p, &headers, "rules", Mode::Read)
-        .await
-        .ok();
+    let rules = if is_team {
+        None
+    } else {
+        space_scope(&st, &p, &headers, "rules", Mode::Read)
+            .await
+            .ok()
+    };
 
     // ключи записи: IDF по словарям всех баз области (база — одна на владельца)
     let mut owners: Vec<Id> = Vec::new();

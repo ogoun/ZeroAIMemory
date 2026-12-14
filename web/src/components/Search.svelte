@@ -129,7 +129,7 @@
       const who = user;
       let ids = spaces?.user === who ? spaces.ids : null;
       if (!ids) {
-        ids = (await listSpaces(who)).spaces.map((x) => x.id);
+        ids = (await listSpaces(who)).spaces.map(spaceRef);
         spaces = { user: who, ids };
       }
       if (my !== seq) return;

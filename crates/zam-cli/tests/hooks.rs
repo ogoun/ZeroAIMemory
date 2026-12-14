@@ -534,7 +534,8 @@ fn compact_quiet(o: &Output) {
     let out = ok(o);
     let t = out.trim();
     assert!(
-        t.is_empty() || (t.starts_with("Сводка — короткая:") && !t.starts_with('{')),
+        t.is_empty()
+            || (t.starts_with("Сводка для продолжения работы — короткая") && !t.starts_with('{')),
         "ожидалась тишина или инструкция сводки: {t}"
     );
 }
@@ -3372,10 +3373,10 @@ fn session_start_flushes_before_file_refs() {
     assert_eq!(cache["refs"][0]["items"][0]["state"], "stale", "{cache}");
 }
 
-/// §9.3: пара «ошибка → исправление» и правки — единственное напоминание `Stop` содержит
-/// «запиши gotcha/failure с триггерами: error_regex — после ошибки «…», command_regex на `<exe>`
-/// вместе с подкомандой, скриптом или ключом (…) — предупредит до команды» (M8.7 §4.3, M8.10
-/// §17.6в п. 4), второго на ту же пару нет.
+/// §9.3: пара «ошибка → исправление» и правки — единственное напоминание `Stop` предлагает
+/// записать новую повторно полезную ловушку и выбрать `error_regex` после ошибки и `command_regex`
+/// с подкомандой, скриптом или ключом до команды (M8.7 §4.3, M8.10 §17.6в п. 4, текст M9.2);
+/// второго на ту же пару нет.
 #[test]
 fn checkpoint_reminds_fix_once() {
     let _g = serial();
@@ -3395,7 +3396,7 @@ fn checkpoint_reminds_fix_once() {
         .lines()
         .find(|l| {
             l.starts_with(
-                "ZeroAIMemory: запиши gotcha/failure с триггерами: error_regex — после ошибки «",
+                "ZeroAIMemory: если это новая повторно полезная ловушка — запиши gotcha/failure и выбери подходящие триггеры: error_regex — после ошибки «",
             )
         })
         .unwrap_or_else(|| panic!("нет строки пары: {r}"));
@@ -9754,7 +9755,10 @@ fn precompact_instruction_for_claude_only() {
         serde_json::from_str::<Value>(text.trim()).is_err(),
         "простой текст: {text}"
     );
-    assert!(text.starts_with("Сводка — короткая:"), "{text}");
+    assert!(
+        text.starts_with("Сводка для продолжения работы — короткая"),
+        "{text}"
+    );
     // сервер до M8.7 — `next_step: «…»`, с `updated_at` (M8.7 §4.1) — свежий шаг с временем
     // `next_step (от HH:MM UTC): «…»`
     let task = text
@@ -9845,7 +9849,9 @@ fn prompt_context_hint_cadence() {
 /// M8.5 (Kimi Code, сжатие посреди хода): `PostCompact` ставит метку сессии, следующий `prompt`
 /// первым текстом несёт пакет восстановления — задачу сессии с `next_step` и «Прошлую работу»
 /// этой сессии; метка снята, ещё один запрос пакета не несёт; отложенная подсказка, ждавшая в
-/// очереди, приходит со следующим запросом.
+/// очереди, приходит со следующим запросом. После восстановления повторный `Read`/`Grep`/`Glob`
+/// блокируется до первого `Write`/`Edit`/`Bash`; новый запрос человека снимает защиту, а
+/// пересланное уведомление — нет.
 #[test]
 fn kimi_recovery_after_compaction_with_next_prompt() {
     let _g = serial();
@@ -9930,8 +9936,153 @@ fn kimi_recovery_after_compaction_with_next_prompt() {
         p.session_file("kcompact", s, ".json").is_none(),
         "метка снята"
     );
+    let recovery_mark = || p.session_file("krecovery", s, ".json");
+    assert!(recovery_mark().is_some(), "защита recovery не поставлена");
+    let pre = |tool: &str| {
+        hook_kimi(
+            &p,
+            "pre-tool",
+            &ev(
+                "PreToolUse",
+                json!({"tool_name": tool, "tool_call_id": "recovery-tool",
+                       "tool_input": {"path": "src/main.rs", "command": "cargo check"}}),
+            ),
+            &kimi,
+        )
+    };
+    for tool in ["Read", "Grep", "Glob"] {
+        let v = hook_json(&pre(tool));
+        assert_eq!(
+            v["hookSpecificOutput"]["permissionDecision"], "deny",
+            "{tool}: {v}"
+        );
+        assert!(
+            v["hookSpecificOutput"]["permissionDecisionReason"]
+                .as_str()
+                .unwrap()
+                .contains("next_step"),
+            "{tool}: {v}"
+        );
+        assert!(recovery_mark().is_some(), "{tool}: защита снята");
+    }
+    assert_ne!(
+        hook_json(&pre("Edit"))["hookSpecificOutput"]["permissionDecision"],
+        "deny"
+    );
+    assert!(recovery_mark().is_none(), "Edit не снял защиту");
+    assert_ne!(
+        hook_json(&pre("Read"))["hookSpecificOutput"]["permissionDecision"],
+        "deny"
+    );
+
+    let recover = || {
+        empty(&hook_kimi(
+            &p,
+            "checkpoint",
+            &ev("PostCompact", json!({"trigger": "auto"})),
+            &kimi,
+        ));
+        let text = ok(&hook_kimi(&p, "prompt", &prompt("Продолжай"), &kimi));
+        assert!(text.contains("тест входа"), "{text}");
+        assert!(recovery_mark().is_some(), "защита recovery не поставлена");
+    };
+    recover();
+    assert_ne!(
+        hook_json(&pre("Bash"))["hookSpecificOutput"]["permissionDecision"],
+        "deny"
+    );
+    assert!(recovery_mark().is_none(), "Bash не снял защиту");
+
+    let plain = |tool: &str| {
+        hook_kimi(
+            &p,
+            "pre-tool",
+            &kimi_ev(
+                &p.repo,
+                "PreToolUse",
+                "session_without_recovery",
+                json!({"tool_name": tool, "tool_input": {"path": "src/main.rs"}}),
+            ),
+            &kimi,
+        )
+    };
+    assert_ne!(
+        hook_json(&plain("Read"))["hookSpecificOutput"]["permissionDecision"],
+        "deny"
+    );
+
+    recover();
+    let relayed = "<task-notification>\n<task-id>x</task-id>\n</task-notification>";
+    ok(&hook_kimi(&p, "prompt", &prompt(relayed), &kimi));
+    assert!(recovery_mark().is_some(), "уведомление сняло защиту");
+    assert_eq!(
+        hook_json(&pre("Read"))["hookSpecificOutput"]["permissionDecision"],
+        "deny"
+    );
+    ok(&hook_kimi(&p, "prompt", &prompt("Новый запрос"), &kimi));
+    assert!(recovery_mark().is_none(), "запрос человека не снял защиту");
+    assert_ne!(
+        hook_json(&pre("Read"))["hookSpecificOutput"]["permissionDecision"],
+        "deny"
+    );
+
     let again = ok(&hook_kimi(&p, "prompt", &prompt("Ещё"), &kimi));
     assert!(!again.contains("### Прошлая работа"), "{again}");
+}
+
+/// Пустой пакет и контрольная группа снимают сетевую метку сжатия, но не запирают инструменты
+/// чтения: защита нужна только после реально выданного текстового восстановления.
+#[test]
+fn kimi_recovery_empty_and_holdout_do_not_arm_guard() {
+    let _g = serial();
+    for (name, body) in [
+        (
+            "empty",
+            r#"{"text":"","items":[],"warnings":[],"holdout":false}"#,
+        ),
+        (
+            "holdout",
+            r#"{"text":"скрытый пакет","items":[],"warnings":[],"holdout":true}"#,
+        ),
+    ] {
+        let (url, _) = common::stub(200, body, Duration::ZERO);
+        let p = Proj::new(&format!("kimi-recovery-{name}"), &url, "zam_x");
+        let kimi = p.repo.parent().unwrap().join("kimi");
+        let session = format!("session_{name}");
+        let ev = |event: &str, extra: Value| kimi_ev(&p.repo, event, &session, extra);
+        empty(&hook_kimi(
+            &p,
+            "checkpoint",
+            &ev("PostCompact", json!({"trigger": "auto"})),
+            &kimi,
+        ));
+        assert!(p.session_file("kcompact", &session, ".json").is_some());
+        let prompt = ev(
+            "UserPromptSubmit",
+            json!({"prompt": [{"type": "text", "text": "Продолжай"}], "is_steer": false}),
+        );
+        let text = ok(&hook_kimi(&p, "prompt", &prompt, &kimi));
+        assert!(!text.contains("скрытый пакет"), "{name}: {text}");
+        assert!(p.session_file("kcompact", &session, ".json").is_none());
+        assert!(
+            p.session_file("krecovery", &session, ".json").is_none(),
+            "{name}: защита не должна ставиться"
+        );
+        let read = hook_kimi(
+            &p,
+            "pre-tool",
+            &ev(
+                "PreToolUse",
+                json!({"tool_name": "Read", "tool_input": {"path": "src/main.rs"}}),
+            ),
+            &kimi,
+        );
+        assert_ne!(
+            hook_json(&read)["hookSpecificOutput"]["permissionDecision"],
+            "deny",
+            "{name}"
+        );
+    }
 }
 
 /// M8.5: пакет восстановления Kimi после сжатия — на месте отложенного вывода: при препроцессинге

@@ -420,7 +420,12 @@ pub fn scan_docs(
             out.stopped = true;
             break;
         }
-        let full = root.join(doc);
+        if !super::is_inside(doc) {
+            continue;
+        }
+        let Some(full) = super::in_root(root, doc) else {
+            continue;
+        };
         if !std::fs::metadata(&full).is_ok_and(|m| m.is_file() && m.len() <= DOC_MAX) {
             continue;
         }
@@ -673,6 +678,36 @@ mod tests {
     /// M8.10 §17.6в п. 5: вне git обход берёт файлы корня и `docs/` — корпус `.txt` и документы
     /// прочих каталогов мимо; срок вышел — обход и чтение останавливаются без ошибки, найденное
     /// до срока остаётся.
+    #[test]
+    fn scan_docs_does_not_follow_link_outside_root() {
+        let root = tmp("doc-links");
+        std::fs::create_dir_all(root.join("docs")).unwrap();
+        let outside = root.parent().unwrap().join("outside-doc.md");
+        let inside = root.join("real.md");
+        let text = "См. crates/a/src/x.rs.\n";
+        std::fs::write(&outside, text).unwrap();
+        std::fs::write(&inside, text).unwrap();
+        let out_link = root.join("docs/outside.md");
+        let in_link = root.join("docs/inside.md");
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_file(&outside, &out_link)
+            .and_then(|()| std::os::windows::fs::symlink_file(&inside, &in_link));
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&outside, &out_link)
+            .and_then(|()| std::os::unix::fs::symlink(&inside, &in_link));
+        if let Err(e) = linked {
+            eprintln!("ссылка не создана, проверка пропущена: {e}");
+            return;
+        }
+        let entries = [entry("E1", &["crates/a/src/x.rs"])];
+        let (changed, _) = changed_refs(&entries);
+        let docs = vec!["docs/outside.md".into(), "docs/inside.md".into()];
+        let scan = scan_docs(&root, &docs, &changed, &entries, &[], later());
+        assert_eq!(scan.checked, 1);
+        assert_eq!(scan.hits.len(), 1);
+        assert_eq!(scan.hits[0].path, "docs/inside.md");
+    }
+
     #[test]
     fn scan_docs_outside_git_skips_txt_corpus() {
         let root = tmp("txt-corpus");

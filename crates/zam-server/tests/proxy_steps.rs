@@ -167,7 +167,7 @@ async fn steps_over_64_400() {
 }
 
 /// Первая пачка регистрирует сессию, как `POST /sessions` (агент, решение, машина); шаги читаются
-/// по номеру; `limit` вне 1–500 — 400; чужой токен сессию не видит.
+/// по номеру; `limit` вне 1–64 — 400; чужой токен сессию не видит.
 #[tokio::test]
 async fn steps_creates_session() {
     let a = api("proxy-steps-session", |_| {}).await;
@@ -209,6 +209,16 @@ async fn steps_creates_session() {
     // аргументы вызова — текст как есть
     assert_eq!(items[0]["calls"][0]["args"], "ls -la 'папка с пробелом'");
     assert_eq!(items[0]["usage"]["output"], 5);
+    let r = a.t(Method::GET, "/api/v1/sessions/s-new/usage", None).await;
+    ok(&r, StatusCode::OK);
+    let items = r.json()["items"].clone();
+    assert_eq!(items.as_array().unwrap().len(), 1, "{items}");
+    assert_eq!(items[0]["key"], "gpt-5");
+    assert_eq!(items[0]["agent"], "codex");
+    assert_eq!(items[0]["requests"], 2);
+    assert_eq!(items[0]["errors"], 0);
+    assert_eq!(items[0]["usage"]["input_fresh"], 20);
+    assert_eq!(items[0]["usage"]["output"], 10);
     let r = a
         .t(
             Method::GET,
@@ -220,7 +230,7 @@ async fn steps_creates_session() {
     let items = r.json()["items"].clone();
     assert_eq!(items.as_array().unwrap().len(), 1, "{items}");
     assert_eq!(items[0]["seq"], 2);
-    for bad in ["limit=0", "limit=501", "since=1"] {
+    for bad in ["limit=0", "limit=65", "since=1"] {
         let r = a
             .t(
                 Method::GET,
@@ -234,6 +244,10 @@ async fn steps_creates_session() {
     let (_, other) = a.new_user("другой").await;
     let r = a
         .tok(&other, Method::GET, "/api/v1/sessions/s-new/steps", None)
+        .await;
+    ok(&r, StatusCode::NOT_FOUND);
+    let r = a
+        .tok(&other, Method::GET, "/api/v1/sessions/s-new/usage", None)
         .await;
     ok(&r, StatusCode::NOT_FOUND);
     // расход сессии — в группе `session`, решение — решение сессии
@@ -251,6 +265,37 @@ async fn steps_creates_session() {
     assert_eq!(items.as_array().unwrap().len(), 1, "{items}");
     assert_eq!(items[0]["key"], "s-new");
     assert_eq!(items[0]["requests"], 2);
+}
+
+/// Первая пачка дочерней сессии наследует контрольную группу родителя, как `POST /sessions`.
+#[tokio::test]
+async fn steps_child_session_inherits_holdout() {
+    let a = api("proxy-steps-holdout", |_| {}).await;
+    let r = a
+        .t(
+            Method::POST,
+            "/api/v1/sessions",
+            Some(json!({"id": "s-parent", "holdout": true})),
+        )
+        .await;
+    ok(&r, StatusCode::CREATED);
+    let r = post_steps(
+        &a,
+        &a.token,
+        "s-child",
+        json!({
+            "agent": "codex",
+            "parent": "s-parent",
+            "steps": [step(1, "2026-12-07T10:00:00Z")]
+        }),
+    )
+    .await;
+    ok(&r, StatusCode::OK);
+    let r = a.t(Method::GET, "/api/v1/sessions/s-child", None).await;
+    ok(&r, StatusCode::OK);
+    let s = r.json();
+    assert_eq!(s["parent_id"], "s-parent", "{s}");
+    assert_eq!(s["holdout"], true, "{s}");
 }
 
 /// Расход сессий «вне проекта»: строки прибавляются к суммам дня с решением `""` — без
@@ -540,6 +585,10 @@ async fn steps_scope_forbidden() {
     // чтение шагов: сессия Y — 403, сессия X — 200
     let r = a
         .tok(&scoped, Method::GET, "/api/v1/sessions/s-y/steps", None)
+        .await;
+    problem(&r, StatusCode::FORBIDDEN, "token-scope");
+    let r = a
+        .tok(&scoped, Method::GET, "/api/v1/sessions/s-y/usage", None)
         .await;
     problem(&r, StatusCode::FORBIDDEN, "token-scope");
     let r = a

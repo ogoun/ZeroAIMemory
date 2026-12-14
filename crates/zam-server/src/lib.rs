@@ -348,7 +348,7 @@ pub async fn migrate(cfg: ServerConfig) -> anyhow::Result<usize> {
     tokio::task::spawn_blocking(move || ml::setup_chunker(&tc_cfg, None)).await?;
     let system = zam_store::SystemStore::open(&dir)?;
     let users = zam_store::UserDbs::new(dir.users_dir());
-    let list = system.list_users().await?;
+    let list = system.list_bases().await?;
     for u in &list {
         users.get(u.id).await?;
     }

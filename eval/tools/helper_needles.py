@@ -12,7 +12,9 @@ docs/research/2026-12-05-helper-v2-baseline.md.
    агент получает при выключенном препроцессинге);
 3. `deep` — `POST /recall {event: prompt, deep: true, trace: true, record: false}`: справка
    препроцессинга и трасса отбора (кандидаты → RRF → выдержки → вход модели → выбор → справка),
-   повторы `--reps` (модель стохастична).
+   повторы `--reps` (модель стохастична). Иголка засчитывается при дословном ответе в тексте и
+   источнике в выдержках или во «Внимании». `--variant both --modes deep` чередует m8.4 и v2;
+   после иголок выполняются контрольные запросы `[[control]]` по одному разу на профиль.
 Без `session_id` и с `record: false`: ни `session_seen`, ни `usage`, ни контрольной группы A/B —
 каждая иголка как первый запрос новой сессии. Строку журнала работ `preprocess` сервер пишет
 всегда, когда препроцессинг начинался (его собственный учёт).
@@ -28,7 +30,7 @@ id — `--results/<дата>-helper-needles-<метка>.{json,md}`.
 Запуск (Python 3.11+, без зависимостей):
   py -I -X utf8 eval/tools/helper_needles.py --label prod
   py -I -X utf8 eval/tools/helper_needles.py --url http://127.0.0.1:7812 --token-file <файл> \
-      --label snap --modes search,prompt,deep --reps 2
+      --label snap-v2 --modes search,prompt,deep --reps 2 --variant v2
 Адрес — `--url`, иначе ZAM_URL, иначе `ZeroAIMemoryUrl=` из CLAUDE.md репозитория; токен —
 `--token-file`, иначе ZAM_TOKEN, иначе ~/.zeroaimemory/config.toml [servers."<адрес>"].
 Токен и тексты памяти в вывод не печатаются.
@@ -180,10 +182,13 @@ def run_prompt(api, n, sol):
             'wall_ms': round(wall * 1000), 'warnings': r.get('warnings')}
 
 
-def run_deep(api, n, sol, timeout_s):
+def run_deep(api, n, sol, timeout_s, variant=None):
     t0 = time.time()
-    st, r = api.call('POST', 'recall', {'event': 'prompt', 'deep': True, 'trace': True, 'record': False,
-                                        'prompt': n['text'], 'solution': sol}, timeout=timeout_s)
+    body = {'event': 'prompt', 'deep': True, 'trace': True, 'record': False,
+            'prompt': n['text'], 'solution': sol}
+    if variant:
+        body['variant'] = variant
+    st, r = api.call('POST', 'recall', body, timeout=timeout_s)
     wall = time.time() - t0
     if st != 200 or not isinstance(r, dict):
         return {'error': st, 'wall_ms': round(wall * 1000)}
@@ -196,7 +201,7 @@ def run_deep(api, n, sol, timeout_s):
 
 def deep_metrics(n, d):
     """Мерки одного вызова deep: итог, стадии отбора по id записей expect, место и дословность в
-    справке, размер, время, отказ модели."""
+    справке, источник во «Внимании», размер, время, отказ модели."""
     pre, tr, text = d.get('pre') or {}, d.get('trace') or {}, d.get('text') or ''
     want = {ulid(x) for x in n['expect']}
     want_any = want | {ulid(x) for x in n.get('also', [])}
@@ -206,7 +211,8 @@ def deep_metrics(n, d):
          'selected': pre.get('selected'), 'seed_ms': pre.get('seed_ms'), 'model_ms': pre.get('model_ms'),
          'model_tokens': pre.get('model_tokens'), 'wall_ms': d.get('wall_ms'), 'tokens': d.get('tokens'),
          'chars': len(text), 'verdict': tr.get('verdict'), 'gate': tr.get('gate'),
-         'confident': tr.get('confident')}
+         'confident': tr.get('confident'), 'rerank': tr.get('rerank'),
+         'rerank_ms': (tr.get('stages') or {}).get('rerank_ms')}
     if d.get('error') is not None:
         m['outcome'] = f"http_{d['error']}"
     brief_ids = [u for u, reason in d.get('items', []) if reason == 'preprocess']
@@ -218,13 +224,68 @@ def deep_metrics(n, d):
     hit = ev.search(text) if is_brief else None
     m['evidence_in_brief'] = bool(hit)
     m['evidence_at'] = round(hit.start() / max(1, len(text)), 2) if hit else None
-    # «ещё найдено»: id есть в тексте справки, но выдержки нет
-    m['in_more'] = is_brief and m['brief_pos'] is None and any(u in text for u in want)
-    m['needle'] = m['brief_pos_any'] is not None and m['evidence_in_brief']
+    attention_metrics(n, m, tr, text)
     restage(n, m, tr)
     v = m['verdict']
     m['refusal'] = None if v is None or v in VERDICT_OK else v
     return m
+
+
+def attention_metrics(n, m, tr, text):
+    """Иголка — дословный ответ в справке и её источник в выдержках или во «Внимании»."""
+    want = {ulid(x) for x in n['expect']}
+    want_any = want | {ulid(x) for x in n.get('also', [])}
+    attention = {ulid(x.get('id') or x.get('ref') or '') for x in tr.get('attention', [])}
+    m['in_attention'] = bool(want_any & attention)
+    m['needle'] = m['evidence_in_brief'] and (m['brief_pos_any'] is not None or m['in_attention'])
+    if text is not None:
+        is_brief = m['outcome'] in ('ok', 'fallback')
+        m['in_more'] = (is_brief and m['brief_pos'] is None and not m['in_attention']
+                        and any(u in text for u in want))
+
+
+def control_metrics(d):
+    """Мерки контрольного запроса без ожидаемой записи: ложная справка, её разделы и круг."""
+    pre, tr, text = d.get('pre') or {}, d.get('trace') or {}, d.get('text') or ''
+    outcome = pre.get('outcome')
+    if d.get('error') is not None:
+        outcome = f"http_{d['error']}"
+    stages = tr.get('stages') or {}
+    brief = tr.get('brief') or {}
+    return {
+        'outcome': outcome,
+        'brief': outcome in ('ok', 'fallback'),
+        'attention': pre.get('attention') or 0,
+        'search_hint': bool(brief.get('search_hint')) or bool(re.search(r'(?m)^Поиск:', text)),
+        'round': bool((tr.get('round') or {}).get('ran')) or bool(pre.get('round')),
+        'tokens': d.get('tokens'), 'wall_ms': d.get('wall_ms'),
+        'rerank': tr.get('rerank'), 'rerank_ms': stages.get('rerank_ms'),
+    }
+
+
+def summarize_controls(rows):
+    calls = [r['deep'] for r in rows if r.get('deep')]
+    brief = [c for c in calls if c['brief']]
+    outcomes = {}
+    reranks = {}
+    for c in calls:
+        outcomes[c['outcome']] = outcomes.get(c['outcome'], 0) + 1
+        if c.get('rerank'):
+            reranks[c['rerank']] = reranks.get(c['rerank'], 0) + 1
+    return {
+        'queries': len(rows), 'calls': len(calls), 'outcomes': outcomes,
+        'briefs': len(brief),
+        'attention': sum(1 for c in calls if c['attention']),
+        'search_hint': sum(1 for c in calls if c['search_hint']),
+        'round': sum(1 for c in calls if c['round']),
+        'tokens_p50': pct([c['tokens'] for c in brief], 50),
+        'tokens_p95': pct([c['tokens'] for c in brief], 95),
+        'wall_ms_p50': pct([c['wall_ms'] for c in calls], 50),
+        'wall_ms_p95': pct([c['wall_ms'] for c in calls], 95),
+        'rerank': reranks,
+        'rerank_ms_p50': pct([c['rerank_ms'] for c in calls if c['rerank'] == 'ok'], 50),
+        'rerank_ms_p95': pct([c['rerank_ms'] for c in calls if c['rerank'] == 'ok'], 95),
+    }
 
 
 def restage(n, m, tr):
@@ -264,10 +325,12 @@ def restage(n, m, tr):
         m['lost_at'] = next((STAGE_TITLE[s] for s in chain if st.get(s) is False), 'нет трассы')
 
 
-def summarize(meta, rows):
+def summarize(meta, rows, controls=None):
     """Сводка без текста памяти: только числа и id."""
     P = [r for r in rows if r['present']]
     s = {'meta': meta, 'needles': len(rows), 'present': len(P), 'absent': [r['id'] for r in rows if not r['present']]}
+    if controls:
+        s['control'] = summarize_controls(controls)
     if any('search' in r for r in P):
         rk = [r['search'].get('rank') for r in P if 'search' in r]
         rka = [r['search'].get('rank_any') for r in P if 'search' in r]
@@ -294,8 +357,11 @@ def summarize(meta, rows):
     first = [r['deep'][0] for r in P if r.get('deep')]
     if calls:
         out = {}
+        reranks = {}
         for c in calls:
             out[c['outcome']] = out.get(c['outcome'], 0) + 1
+            if c.get('rerank'):
+                reranks[c['rerank']] = reranks.get(c['rerank'], 0) + 1
         brief = [c for c in calls if c['outcome'] in ('ok', 'fallback')]
         by_needle = [r for r in P if r.get('deep')]
         lost = {}
@@ -307,11 +373,12 @@ def summarize(meta, rows):
             'needle_all_reps': sum(1 for r in by_needle if all(c['needle'] for c in r['deep'])),
             'needle_any_rep': sum(1 for r in by_needle if any(c['needle'] for c in r['deep'])),
             'needles_run': len(by_needle),
-            'id_in_brief': sum(1 for c in calls if c['brief_pos_any']),
+            'id_in_brief': sum(1 for c in calls if c['brief_pos_any'] or c.get('in_attention')),
             'evidence_in_brief': sum(1 for c in calls if c['evidence_in_brief']),
             'in_more_only': sum(1 for c in calls if c['in_more']),
-            # запись в справке есть, а дословного ответа в тексте нет: выдержка его не взяла
-            'answer_cut': sum(1 for c in calls if c['brief_pos_any'] and not c['evidence_in_brief']),
+            # запись в справке есть, а дословного ответа в тексте нет: источник его не показал
+            'answer_cut': sum(1 for c in calls if (c['brief_pos_any'] or c.get('in_attention'))
+                              and not c['evidence_in_brief']),
             'stale_in_brief': sum(1 for c in calls if c['stale_in_brief']),
             'brief_pos_mean': (round(statistics.mean([c['brief_pos_any'] for c in calls if c['brief_pos_any']]), 2)
                                if any(c['brief_pos_any'] for c in calls) else None),
@@ -332,6 +399,10 @@ def summarize(meta, rows):
             'refusal_kinds': sorted({c['refusal'] for c in calls if c['refusal']}),
             'gate_fail': sum(1 for c in calls if c.get('gate') is False),
             'cand_found': sum(1 for c in calls if c['stages'].get('cands')),
+            'rerank': reranks,
+            'rerank_ok_share': (reranks.get('ok', 0) / sum(reranks.values())) if reranks else None,
+            'rerank_ms_p50': pct([c['rerank_ms'] for c in calls if c.get('rerank') == 'ok'], 50),
+            'rerank_ms_p95': pct([c['rerank_ms'] for c in calls if c.get('rerank') == 'ok'], 95),
             'lost_at': lost}
     # разрезы по форме запроса и виду записи
     cut = {}
@@ -357,7 +428,8 @@ def report_md(s, rows):
     L = [f"# Иголки справки — {m['label']} ({m['date']})", '',
          f"Сервер {m['server']} (версия {m['version']}, признак preprocess: {m['preprocess_feature']}); "
          f"набор `{m['set']}` ({s['needles']} иголок, есть на сервере {s['present']}); режимы {', '.join(m['modes'])}; "
-         f"повторов deep {m['reps']}. Только числа и id — тексты памяти в частном каталоге прогона.", '']
+         f"повторов deep {m['reps']}; профиль {m.get('variant') or 'умолчание сервера'}. "
+         f"Только числа и id — тексты памяти в частном каталоге прогона.", '']
     if s['absent']:
         L += [f"Нет на сервере (запись или дословный ответ): {', '.join(s['absent'])}.", '']
     if 'search' in s:
@@ -384,7 +456,7 @@ def report_md(s, rows):
         x = s['deep']
         L += ['## Справка препроцессинга (`/recall deep`)', '',
               f"Вызовов {x['calls']}; итоги: " + ', '.join(f'{k} {v}' for k, v in sorted(x['outcomes'].items())) + '.', '',
-              '| иголка в справке (вызовы) | во всех повторах | хоть в одном | id в справке | дословно в тексте | запись есть, ответ вырезан | только «ещё найдено» | устаревшая в справке |',
+              '| иголка в справке (вызовы) | во всех повторах | хоть в одном | источник в выдержках/«Внимании» | дословно в тексте | запись есть, ответ вырезан | только «ещё найдено» | устаревшая в справке |',
               '|---|---|---|---|---|---|---|---|',
               f"| {share(x['needle'], x['calls'])} | {share(x['needle_all_reps'], x['needles_run'])} | "
               f"{share(x['needle_any_rep'], x['needles_run'])} | {share(x['id_in_brief'], x['calls'])} | "
@@ -395,22 +467,136 @@ def report_md(s, rows):
               f"{x['brief_chars_p50']} | {x['wall_ms_p50']}/{x['wall_ms_p95']} | {x['seed_ms_p50']}/{x['seed_ms_p95']} | "
               f"{x['model_ms_p50']}/{x['model_ms_p95']} | {x['model_ms_cached_p50']} | "
               f"{x['refusals']}/{x['model_calls']} · {x['refusals_first']} {x['refusal_kinds'] or ''} | {x['gate_fail']} |", '',
+              'Реранк: ' + (', '.join(f'{k} {v}' for k, v in sorted(x['rerank'].items())) or 'нет данных')
+              + f"; успел в срок: {x['rerank_ok_share']}; время при rerank=ok, мс p50/p95: "
+              + f"{x['rerank_ms_p50']}/{x['rerank_ms_p95']}.", '',
               '¹ По первым повторам: повтор с тем же входом llama-server отвечает из кэша префикса.', '',
               'Где потеряна иголка: ' + ', '.join(f'{k} {v}' for k, v in sorted(x['lost_at'].items())) + '.', '']
+    if 'control' in s:
+        x = s['control']
+        L += ['## Контрольные запросы без ответа в памяти', '',
+              f"Запросов {x['queries']}, вызовов {x['calls']}; итоги: "
+              + ', '.join(f'{k} {v}' for k, v in sorted(x['outcomes'].items())) + '.', '',
+              '| справки | «Внимание» | «Поиск» | корректирующий круг | токены p50/p95 | время, мс p50/p95 |',
+              '|---|---|---|---|---|---|',
+              f"| {share(x['briefs'], x['calls'])} | {share(x['attention'], x['calls'])} | "
+              f"{share(x['search_hint'], x['calls'])} | {share(x['round'], x['calls'])} | "
+              f"{x['tokens_p50']}/{x['tokens_p95']} | {x['wall_ms_p50']}/{x['wall_ms_p95']} |", '',
+              'Реранк: ' + (', '.join(f'{k} {v}' for k, v in sorted(x['rerank'].items())) or 'нет данных')
+              + f"; время при rerank=ok, мс p50/p95: {x['rerank_ms_p50']}/{x['rerank_ms_p95']}.", '']
     L += ['## Разрезы', '', '| разрез | n | поиск hit@5 | подсказки | справка |', '|---|---|---|---|---|']
     for k, v in s['cuts'].items():
         L.append(f"| {k} | {v['n']} | {v.get('search_hit@5', '—')} | {v.get('prompt_hit', '—')} | {v.get('deep_needle', '—')} |")
     L += ['', '## По иголкам', '',
-          '| id | вид | запись | есть | поиск | подсказки | справка: итог · место · дословно · потеря (по повторам) |',
+          '| id | вид | запись | есть | поиск | подсказки | справка: итог · место/«В» · дословно · потеря (по повторам) |',
           '|---|---|---|---|---|---|---|']
     for r in rows:
         sr = r.get('search') or {}
         pr = r.get('prompt') or {}
-        dp = '; '.join(f"{c['outcome']}·{c['brief_pos_any'] or '—'}·{'да' if c['evidence_in_brief'] else 'нет'}·{c['lost_at']}"
+        dp = '; '.join(f"{c['outcome']}·{c['brief_pos_any'] or ('В' if c.get('in_attention') else '—')}·"
+                       f"{'да' if c['evidence_in_brief'] else 'нет'}·{c['lost_at']}"
                        for c in r.get('deep', [])) or '—'
         L.append(f"| {r['id']} | {r['kind']} | {r['record']} | {'да' if r['present'] else 'нет'} | "
                  f"{sr.get('rank') or '—'} | {pr.get('pos_any') or '—'} | {dp} |")
     return '\n'.join(L) + '\n'
+
+
+def run_pair(a, needles, controls, sol, url, api, health):
+    """Попеременный прогон m8.4/v2 на одном сервере; отдельные сводки каждого профиля."""
+    if [x.strip() for x in a.modes.split(',') if x.strip()] != ['deep']:
+        raise SystemExit('--variant both поддерживает только --modes deep')
+    variants = ['m8.4', 'v2']
+    stamp = dt.datetime.now(dt.timezone.utc).strftime('%Y%m%d-%H%M%S')
+    date = dt.datetime.now(dt.timezone.utc).strftime('%Y-%m-%d %H:%M:%S')
+    server = url if any(h in url for h in ('127.0.0.1', 'localhost')) else 'рабочий сервер (LAN)'
+    metas = {v: {'label': f'{a.label}-{v}', 'date': date, 'server': server,
+                 'version': health.get('version'), 'preprocess_feature': 'preprocess' in (health.get('features') or []),
+                 'set': pathlib.Path(a.set).relative_to(ROOT).as_posix() if pathlib.Path(a.set).is_relative_to(ROOT) else a.set,
+                 'modes': ['deep'], 'reps': a.reps, 'solution': sol, 'variant': v,
+                 'controls': len(controls), 'order': 'попеременно, порядок меняется на каждом повторе'}
+             for v in variants}
+    dirs = {v: pathlib.Path(a.out_dir) / f'{a.label}-{v}-{stamp}' for v in variants}
+    for d in dirs.values():
+        d.mkdir(parents=True, exist_ok=True)
+    pres = presence(api, needles)
+    rows = {v: [] for v in variants}
+    control_rows = {v: [] for v in variants}
+    raw = {v: open(dirs[v] / 'rows.jsonl', 'w', encoding='utf-8', newline='\n') for v in variants}
+    slow_run, deep_stopped = 0, None
+
+    for pos, n in enumerate(needles):
+        p = pres[n['id']]
+        current = {v: {'id': n['id'], 'kind': n['kind'], 'record': n['record'], 'present': p['present'],
+                       'expect_found': p['expect_found'], 'stale_found': p['stale_found'], 'deep': []}
+                   for v in variants}
+        if p['present']:
+            for rep in range(a.reps):
+                order = variants if (pos + rep) % 2 == 0 else list(reversed(variants))
+                for variant in order:
+                    d = run_deep(api, n, sol, a.timeout, variant)
+                    m = deep_metrics(n, d)
+                    current[variant]['deep'].append(m)
+                    (dirs[variant] / f"{n['id']}-{rep}.deep.md").write_text(
+                        d.get('text') or '', encoding='utf-8', newline='\n')
+                    (dirs[variant] / f"{n['id']}-{rep}.trace.json").write_text(
+                        json.dumps(d.get('trace'), ensure_ascii=False, indent=1), encoding='utf-8', newline='\n')
+                    if m['outcome'] in ('off', 'skipped'):
+                        deep_stopped = f"deep: {m['outcome']} ({'; '.join(d.get('warnings') or [])})"
+                        break
+                    slow_run = slow_run + 1 if (m['model_ms'] or 0) > a.slow_ms else 0
+                    if slow_run >= 3:
+                        deep_stopped = f'модель занята: 3 ответа подряд дольше {a.slow_ms} мс'
+                        break
+                    time.sleep(a.pause)
+                if deep_stopped:
+                    break
+        for v in variants:
+            rows[v].append(current[v])
+            raw[v].write(json.dumps(current[v], ensure_ascii=False) + '\n')
+            raw[v].flush()
+        print(n['id'], 'есть' if p['present'] else 'НЕТ',
+              {v: [(c['outcome'], c['needle']) for c in current[v]['deep']] for v in variants}, flush=True)
+        if deep_stopped:
+            break
+    if not deep_stopped:
+        for pos, c in enumerate(controls):
+            order = variants if pos % 2 == 0 else list(reversed(variants))
+            for variant in order:
+                d = run_deep(api, c, sol, a.timeout, variant)
+                m = control_metrics(d)
+                control_rows[variant].append({'id': c['id'], 'deep': m})
+                (dirs[variant] / f"{c['id']}-0.deep.md").write_text(
+                    d.get('text') or '', encoding='utf-8', newline='\n')
+                (dirs[variant] / f"{c['id']}-0.trace.json").write_text(
+                    json.dumps(d.get('trace'), ensure_ascii=False, indent=1), encoding='utf-8', newline='\n')
+                if m['outcome'] in ('off', 'skipped'):
+                    deep_stopped = f"deep: {m['outcome']} ({'; '.join(d.get('warnings') or [])})"
+                    break
+                slow_run = slow_run + 1 if (d.get('pre') or {}).get('model_ms', 0) > a.slow_ms else 0
+                if slow_run >= 3:
+                    deep_stopped = f'модель занята: 3 ответа подряд дольше {a.slow_ms} мс'
+                    break
+                time.sleep(a.pause)
+            print(c['id'], 'контроль', {v: control_rows[v][-1]['deep']['outcome']
+                  if len(control_rows[v]) > pos else '—' for v in variants}, flush=True)
+            if deep_stopped:
+                break
+    for f in raw.values():
+        f.close()
+    res = pathlib.Path(a.results)
+    res.mkdir(parents=True, exist_ok=True)
+    for v in variants:
+        if deep_stopped:
+            metas[v]['deep_stopped'] = deep_stopped
+        s = summarize(metas[v], rows[v], control_rows[v])
+        base = res / f"{dt.date.today().isoformat()}-helper-needles-{a.label}-{v.replace('.', '-')}"
+        base.with_suffix('.json').write_text(json.dumps(
+            {'summary': s, 'rows': rows[v], 'controls': control_rows[v]}, ensure_ascii=False, indent=1),
+            encoding='utf-8', newline='\n')
+        base.with_suffix('.md').write_text(report_md(s, rows[v]), encoding='utf-8', newline='\n')
+        print('сводка:', base.with_suffix('.md'), '| частные тексты:', dirs[v])
+    if deep_stopped:
+        print('deep остановлен:', deep_stopped)
 
 
 def main():
@@ -421,6 +607,8 @@ def main():
     ap.add_argument('--solution')
     ap.add_argument('--modes', default='search,prompt,deep')
     ap.add_argument('--reps', type=int, default=2)
+    ap.add_argument('--variant', choices=['m8.4', 'v2', 'both'],
+                    help='профиль справки; both — m8.4 и v2 попеременно, только --modes deep')
     ap.add_argument('--only', help='id иголок через запятую')
     ap.add_argument('--label', default='run')
     ap.add_argument('--out-dir', default=str(ROOT / '.tmp' / 'helper-v2' / 'runs'))
@@ -437,12 +625,18 @@ def main():
             spec = {n['id']: n for n in tomllib.loads(pathlib.Path(a.set).read_text(encoding='utf-8'))['needle']}
             for r in old['rows']:
                 for i, m in enumerate(r.get('deep', [])):
-                    f = pathlib.Path(a.run_dir) / f"{r['id']}-{i}.trace.json"
+                    base = pathlib.Path(a.run_dir) / f"{r['id']}-{i}"
+                    f = base.with_suffix('.trace.json')
                     tr = json.loads(f.read_text(encoding='utf-8')) if f.exists() else None
+                    if tr is not None:
+                        text_file = base.with_suffix('.deep.md')
+                        text = text_file.read_text(encoding='utf-8') if text_file.exists() else None
+                        attention_metrics(spec[r['id']], m, tr, text)
                     restage(spec[r['id']], m, tr or {})
-        s = summarize(old['summary']['meta'], old['rows'])
+        controls = old.get('controls', [])
+        s = summarize(old['summary']['meta'], old['rows'], controls)
         p = pathlib.Path(a.rebuild)
-        p.write_text(json.dumps({'summary': s, 'rows': old['rows']}, ensure_ascii=False, indent=1),
+        p.write_text(json.dumps({'summary': s, 'rows': old['rows'], 'controls': controls}, ensure_ascii=False, indent=1),
                      encoding='utf-8', newline='\n')
         p.with_suffix('.md').write_text(report_md(s, old['rows']), encoding='utf-8', newline='\n')
         print('сводка пересобрана:', p.with_suffix('.md'))
@@ -450,6 +644,7 @@ def main():
     modes = [x.strip() for x in a.modes.split(',') if x.strip()]
     spec = tomllib.loads(pathlib.Path(a.set).read_text(encoding='utf-8'))
     needles = spec['needle']
+    controls = spec.get('control', [])
     if a.only:
         keep = set(a.only.split(','))
         needles = [n for n in needles if n['id'] in keep]
@@ -459,6 +654,9 @@ def main():
     st, h = api.call('GET', 'health', timeout=10)
     if st != 200 or not isinstance(h, dict):
         raise SystemExit(f'health: {st}')
+    if a.variant == 'both':
+        run_pair(a, needles, controls, sol, url, api, h)
+        return
     stamp = dt.datetime.now(dt.timezone.utc).strftime('%Y%m%d-%H%M%S')
     run_dir = pathlib.Path(a.out_dir) / f'{a.label}-{stamp}'
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -466,9 +664,10 @@ def main():
             # адрес удалённого сервера в выдачу не пишется (хосты — только в vault памяти)
             'server': url if any(h_ in url for h_ in ('127.0.0.1', 'localhost')) else 'рабочий сервер (LAN)', 'version': h.get('version'), 'preprocess_feature': 'preprocess' in (h.get('features') or []),
             'set': pathlib.Path(a.set).relative_to(ROOT).as_posix() if pathlib.Path(a.set).is_relative_to(ROOT) else a.set,
-            'modes': modes, 'reps': a.reps if 'deep' in modes else 0, 'solution': sol}
+            'modes': modes, 'reps': a.reps if 'deep' in modes else 0, 'solution': sol,
+            'variant': a.variant, 'controls': len(controls) if 'deep' in modes else 0}
     pres = presence(api, needles)
-    rows, slow_run, deep_stopped = [], 0, None
+    rows, control_rows, slow_run, deep_stopped = [], [], 0, None
     raw = open(run_dir / 'rows.jsonl', 'w', encoding='utf-8', newline='\n')
     for n in needles:
         p = pres[n['id']]
@@ -501,7 +700,7 @@ def main():
             if 'deep' in modes and not deep_stopped:
                 row['deep'] = []
                 for rep in range(a.reps):
-                    d = run_deep(api, n, sol, a.timeout)
+                    d = run_deep(api, n, sol, a.timeout, a.variant)
                     m = deep_metrics(n, d)
                     row['deep'].append(m)
                     (run_dir / f"{n['id']}-{rep}.deep.md").write_text(d.get('text') or '', encoding='utf-8', newline='\n')
@@ -522,15 +721,34 @@ def main():
               'поиск', (row.get('search') or {}).get('rank'), 'подсказки', (row.get('prompt') or {}).get('pos_any'),
               'deep', [(c['outcome'], c['brief_pos_any'], c['evidence_in_brief'], c['lost_at']) for c in row.get('deep', [])],
               flush=True)
+    if 'deep' in modes and not deep_stopped:
+        for c in controls:
+            d = run_deep(api, c, sol, a.timeout, a.variant)
+            m = control_metrics(d)
+            control_rows.append({'id': c['id'], 'deep': m})
+            (run_dir / f"{c['id']}.deep.md").write_text(d.get('text') or '', encoding='utf-8', newline='\n')
+            (run_dir / f"{c['id']}.trace.json").write_text(
+                json.dumps(d.get('trace'), ensure_ascii=False, indent=1), encoding='utf-8', newline='\n')
+            print(c['id'], 'контроль', m['outcome'], 'справка', m['brief'],
+                  'внимание', m['attention'], 'поиск', m['search_hint'], flush=True)
+            if m['outcome'] in ('off', 'skipped'):
+                deep_stopped = f"deep: {m['outcome']} ({'; '.join(d.get('warnings') or [])})"
+                break
+            slow_run = slow_run + 1 if (d.get('pre') or {}).get('model_ms', 0) > a.slow_ms else 0
+            if slow_run >= 3:
+                deep_stopped = f'модель занята: 3 ответа подряд дольше {a.slow_ms} мс'
+                break
+            time.sleep(a.pause)
     raw.close()
     if deep_stopped:
         meta['deep_stopped'] = deep_stopped
         print('deep остановлен:', deep_stopped)
-    s = summarize(meta, rows)
+    s = summarize(meta, rows, control_rows)
     res = pathlib.Path(a.results)
     res.mkdir(parents=True, exist_ok=True)
     base = res / f"{dt.date.today().isoformat()}-helper-needles-{a.label}"
-    base.with_suffix('.json').write_text(json.dumps({'summary': s, 'rows': rows}, ensure_ascii=False, indent=1),
+    base.with_suffix('.json').write_text(
+        json.dumps({'summary': s, 'rows': rows, 'controls': control_rows}, ensure_ascii=False, indent=1),
                                          encoding='utf-8', newline='\n')
     md = report_md(s, rows)
     base.with_suffix('.md').write_text(md, encoding='utf-8', newline='\n')

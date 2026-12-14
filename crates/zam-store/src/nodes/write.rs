@@ -23,7 +23,7 @@ pub async fn create_note(db: &Db, n: NewNote) -> Result<Node, StoreError> {
     db.write(move |tx| insert_note(tx, &n)).await
 }
 
-/// [`create_note`] с `Idempotency-Key` (`key`, [`super::idempotency`]): повтор того же запроса
+/// [`create_note`] с `Idempotency-Key` (`key`, `super::idempotency`): повтор того же запроса
 /// (пространство, путь, текст, L0) — тот же узел в текущем виде и `false`, а не `Conflict` «путь
 /// занят»; другой запрос с тем же ключом — `IdempotencyMismatch`, узел удалён — `Conflict`.
 /// Иначе — новый узел и `true`.

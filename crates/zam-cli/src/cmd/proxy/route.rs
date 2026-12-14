@@ -64,6 +64,10 @@ pub enum RouteError {
     Forbidden,
     /// Неизвестный префикс — 404.
     NotFound,
+    /// Неверный путь, присланный клиентом, — 400.
+    BadRequest,
+    /// Неверный сохранённый вышестоящий адрес — 502.
+    BadUpstream,
 }
 
 impl RouteError {
@@ -72,6 +76,8 @@ impl RouteError {
         match self {
             RouteError::Forbidden => 403,
             RouteError::NotFound => 404,
+            RouteError::BadRequest => 400,
+            RouteError::BadUpstream => 502,
         }
     }
 }
@@ -161,7 +167,12 @@ pub fn upstream_base(af: &AgentsFile, k: &UpstreamKind) -> Result<String, RouteE
 /// Вышестоящий адрес запроса: [`upstream_base`] маршрута вида `k` и остаток пути `rest` (см.
 /// модуль).
 pub fn upstream_url(af: &AgentsFile, k: &UpstreamKind, rest: &str) -> Result<String, RouteError> {
-    Ok(format!("{}{rest}", upstream_base(af, k)?))
+    let base = upstream_base(af, k)?;
+    base.parse::<ureq::http::Uri>()
+        .map_err(|_| RouteError::BadUpstream)?;
+    rest.parse::<ureq::http::Uri>()
+        .map_err(|_| RouteError::BadRequest)?;
+    Ok(format!("{base}{rest}"))
 }
 
 #[cfg(test)]
@@ -262,6 +273,8 @@ mod tests {
         }
         assert_eq!(RouteError::Forbidden.status(), 403);
         assert_eq!(RouteError::NotFound.status(), 404);
+        assert_eq!(RouteError::BadRequest.status(), 400);
+        assert_eq!(RouteError::BadUpstream.status(), 502);
     }
 
     /// §7.1: умолчания; сохранённый адрес пользователя сильнее (без `/` в конце); Kimi — только
@@ -338,6 +351,28 @@ mod tests {
                 }
             ),
             Err(RouteError::Forbidden)
+        );
+    }
+
+    /// Ошибка пути клиента отличается от неверного сохранённого адреса.
+    #[test]
+    fn upstream_url_separates_client_path_and_saved_base() {
+        let empty = AgentsFile::default();
+        assert_eq!(
+            upstream_url(&empty, &UpstreamKind::Claude, "/bad path"),
+            Err(RouteError::BadRequest)
+        );
+        let mut af = AgentsFile::default();
+        af.agents.insert(
+            "claude-code".into(),
+            AgentEntry {
+                upstream: Some("not a uri".into()),
+                ..AgentEntry::default()
+            },
+        );
+        assert_eq!(
+            upstream_url(&af, &UpstreamKind::Claude, "/v1/messages"),
+            Err(RouteError::BadUpstream)
         );
     }
 

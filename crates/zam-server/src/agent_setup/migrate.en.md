@@ -12,7 +12,7 @@ Move everything accumulated for the project into memory: the agent's memory, ses
 {?codex}- Do not commit a tracked file changed by `zam init` (`AGENTS.md`, `.codex/hooks.json`, `.codex/config.toml`) — a question for the owner. `zam init` writes the Codex MCP to the project's `.codex/config.toml` (Codex reads it only in a trusted project); if the memory server is already in `~/.codex/config.toml`, it is not written to the project.
 {?agents}- Do not commit a tracked `AGENTS.md` changed by `zam init` — a question for the owner. Connect your agent's MCP per `zam guide` ("Connection").
 {?kimi}- Do not commit a tracked file changed by `zam init` (`AGENTS.md`, `.kimi-code/mcp.json`) — a question for the owner. `zam init` writes the Kimi hooks to `~/.kimi-code/config.toml` — they are shared by all the user's projects (a copy of the previous file is `config.toml.bak-zam`); Kimi picks up the MCP from `.kimi-code/mcp.json` after the project is trusted.
-- MCP tools `memory_*` appear when a session starts. If there are none — the `zam` CLI (`zam <command> --help`) or a batch through stdio `zam mcp` from the root: JSON-RPC lines `initialize` (`protocolVersion` `2025-03-26`), `notifications/initialized`, then `tools/call` `{name, arguments}`, one line per call; the answer is a line with the same `id`. Calls of a batch run in parallel: dependent ones (links to new records) go in the next batch. Give every record an `idempotency_key` (CLI `--key`) like `migrate-<kind>-<label>`: a retry after a failure creates no duplicates.
+- MCP tools `memory_*` appear when a session starts. If there are none — the brief `zam guide` protocol, the `zam` CLI or a batch through stdio `zam mcp` from the root: JSON-RPC lines `initialize` (`protocolVersion` `2025-03-26`), `notifications/initialized`, then `tools/call` `{name, arguments}`, one line per call; the answer is a line with the same `id`. Calls of a batch run in parallel: dependent ones (links to new records) go in the next batch. Give every record an `idempotency_key` (CLI `--key`) like `migrate-<kind>-<label>`: a retry after a failure creates no duplicates.
 
 ## 2. Inventory of sources
 
@@ -59,7 +59,7 @@ One piece of knowledge — one record: merge duplicates; on a contradiction the 
 
 - Digest — `memory_recall {event: "session_start"}`: overview and status, tasks with `next_step`, environment, rules, gotchas.
 - 3–5 searches on key topics (`zam search "<topic>"`): what is needed — in the first places, otherwise refine `l0`, a term, an alias.
-- A gotcha: `zam triggers sync`, then from the root feed `zam hook pre-tool` on stdin `{"hook_event_name":"PreToolUse","session_id":"migrate-check","tool_name":"Edit","tool_input":{"file_path":"<full path of a file with a gotcha>"}}`: the answer has `ZeroAIMemory: для <mask>: …`; and `memory_recall {event: "brief", task: "<a task about that file>"}` — the gotcha is in `### Ловушки`.
+- A gotcha: `zam triggers sync`, then check it on the next real edit of the matching file — the agent invokes the hook and shows the hint; do not imitate `zam hook` manually. Additionally, `memory_recall {event: "brief", task: "<a task about that file>"}` — the gotcha is in `### Ловушки`.
 
 ## 7. Report to the owner
 

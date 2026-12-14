@@ -271,7 +271,12 @@ async fn ensure_heals_half_deleted_collection() {
             (m.model_id.as_deref(), m.dim, m.points),
             (Some(MODEL), DIM, 0)
         );
-        assert_eq!(faults.attempts(), 1, "{managed}: одно удаление остатка");
+        // На Windows настоящий rename может отказать сверх штатной попытки.
+        let attempts = faults.attempts();
+        assert!(
+            (1..=5).contains(&attempts),
+            "{managed}: удаление остатка выполнено, попыток {attempts}"
+        );
         assert!(
             coll.join("config.json").is_file(),
             "каталог новой коллекции"

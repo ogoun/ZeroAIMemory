@@ -29,6 +29,9 @@ cargo build --release -p zam-server
 cargo build --release -p zam-cli                   # отдельной командой, см. ниже
 ```
 
+- `ZAM_WEB_DIST` у `cargo build -p zam-server` задаёт каталог уже собранного WebUI (по умолчанию —
+  `web/dist`); это позволяет держать сборку WebUI вместе с остальными артефактами на отдельном диске.
+  После первого `npm run build` при смене содержимого без смены пути нужен `ZAM_WEB_REBUILD=1`.
 - Тесты запускает [cargo-nextest](https://nexte.st): каждый тест — отдельный процесс, тесты
   всех бинарников идут параллельно. Он ставится готовым бинарником в тулчейн проекта:
   `curl -LsSf https://get.nexte.st/latest/windows-tar | tar zxf - -C .toolchain/cargo/bin`

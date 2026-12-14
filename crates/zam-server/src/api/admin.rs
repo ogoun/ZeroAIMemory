@@ -344,7 +344,7 @@ struct IssueToken {
     scope: Option<IssueScope>,
 }
 
-/// Поле `scope` выпуска: `{solutions: [guid], knowledge: bool}` (нет поля — пусто и `false`).
+/// Поле `scope` выпуска: `{solutions: [guid], knowledge: bool, team: bool}`.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct IssueScope {
@@ -352,6 +352,8 @@ pub(crate) struct IssueScope {
     solutions: Vec<String>,
     #[serde(default)]
     knowledge: bool,
+    #[serde(default)]
+    team: bool,
 }
 
 /// Разобранное тело выпуска токена.
@@ -366,8 +368,8 @@ pub(crate) const HUMAN_TOKEN_REMOVED: &str =
     "человеческие токены упразднены (решение владельца 2026-10-26): подтверждайте в WebUI";
 
 /// 400 выпуска токена «ни к чему» (M8.2 §1.3).
-pub(crate) const TOKEN_SCOPE_EMPTY: &str = "scope: токен ни к чему — выберите проекты или \
-     глобальную область (Knowledge); без поля scope — токен на всё";
+pub(crate) const TOKEN_SCOPE_EMPTY: &str = "scope: токен ни к чему — выберите проекты, \
+     глобальную область (Knowledge) или команду; без поля scope — токен на всё";
 
 /// Тело выпуска токена `{name, access?, scope?}` (`human: true` — 400, §11.4). Область
 /// проверяется отдельно ([`check_scope`]): ей нужен пользователь токена.
@@ -415,6 +417,7 @@ pub(crate) async fn check_scope(
     let scope = TokenScope {
         solutions,
         knowledge: raw.knowledge,
+        team: raw.team,
     };
     if scope.is_empty() {
         return Err(ApiError::BadRequest(TOKEN_SCOPE_EMPTY.into()));
@@ -686,6 +689,7 @@ async fn settings_json(st: &AppState) -> Result<Value, ApiError> {
         "preprocess": { "default_enabled": st.preprocess_default() },
         // умолчание посредника памяти «включать при подключении проекта» (M9.1 §6.1)
         "proxy": { "default_enabled": st.proxy_default() },
+        "team": super::team::server_json(st).await?,
         "agent_setup": {
             "version": agent_setup::current_version(&st.system).await?,
             "templates": templates,
@@ -735,6 +739,7 @@ struct SettingsPatch {
     rules: Option<RulesPatch>,
     preprocess: Option<PreprocessPatch>,
     proxy: Option<ProxyPatch>,
+    team: Option<super::team::ServerPatch>,
     agent_setup: Option<AgentSetupPatch>,
 }
 
@@ -788,9 +793,14 @@ pub async fn patch_settings(
         Some(p) => template_edits(p)?,
         None => Vec::new(),
     };
-    if rules_to.is_none() && pre_to.is_none() && proxy_to.is_none() && edits.is_empty() {
+    if rules_to.is_none()
+        && pre_to.is_none()
+        && proxy_to.is_none()
+        && req.team.is_none()
+        && edits.is_empty()
+    {
         return Err(ApiError::BadRequest(
-            "нужно поле rules.agent_write, preprocess.default_enabled, proxy.default_enabled или \
+            "нужно поле rules.agent_write, preprocess.default_enabled, proxy.default_enabled, team или \
              agent_setup.templates"
                 .into(),
         ));
@@ -849,6 +859,9 @@ pub async fn patch_settings(
                 )
                 .await?;
         }
+    }
+    if let Some(team) = req.team {
+        super::team::patch_server(&st, &ip, team).await?;
     }
     // шаблоны и версия — одной транзакцией; версия растёт, только если текст изменился (M-4)
     if let Some((version, changed)) = agent_setup::save_templates(&st.system, edits).await? {

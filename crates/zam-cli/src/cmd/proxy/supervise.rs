@@ -21,21 +21,26 @@
 //!   `run.json` принимается под надзор ([`Supervisor::adopt`]: pid и `serve.lock` раз в
 //!   [`TICK`], `/_zam/health`, после выхода — новый `serve`; `run.json` — с pid нового
 //!   надзирателя), иначе — неудача (решение контроллера M9.1); прочий выход — неудача.
-//! - **Проверка** `/_zam/health` раз в [`HEALTH_EVERY`] (10 с) с ключом установки, напрямую на
-//!   `127.0.0.1`: 200 с `"zam":"proxy"` и 503 (все соединения заняты) — живой (решение
-//!   контроллера M9.1); [`HEALTH_MISSES`] (3) промаха подряд — процесс убивается, неудача.
+//! - **Проверка** `/_zam/health` раз в [`HEALTH_EVERY`] (10 с) с ключом установки и случайным
+//!   nonce, напрямую на `127.0.0.1`: только подписанный HMAC-SHA256 ответ 200 с
+//!   `"zam":"proxy"` или подписанный 503 (все соединения заняты) — живой. Чужой процесс на порту
+//!   (`Foreign`) не принимается и не завершается; свой дочерний `serve` при этом останавливается
+//!   и возникает неудача. [`HEALTH_MISSES`] (3) промаха подряд — процесс убивается, неудача.
 //! - **Неудачи:** перезапуск сразу, затем с паузами [`PAUSES`] (1, 2, 5, 10, 30 с); [`FAIL_LIMIT`]
 //!   (5) неудач за [`FAIL_WINDOW`] (2 мин) — `failed.json {reason, at}`, автозапуск снимается,
-//!   выход с кодом 1. `serve`, проработавший [`FAIL_WINDOW`], обнуляет счёт и паузы. Причина —
+//!   выход с кодом 1. Неустранимый конфликт с чужим процессом (`Exit::Fatal`) — сразу возврат,
+//!   без пяти повторов. `serve`, проработавший [`FAIL_WINDOW`], обнуляет счёт и паузы. Причина —
 //!   понятная человеку строка без секретов: код 1 `serve` различается по тексту stderr
-//!   ([`reason_of`]: порт занят, ключ, блокировка, настройки), сам текст в `failed.json` не
+//!   (`reason_of`: порт занят, ключ, блокировка, настройки), сам текст в `failed.json` не
 //!   попадает. С `failed.json` надзиратель не запускается (код 1): цикл «запуск → неудачи →
 //!   возврат» заново не идёт, пока человек не включит посредник снова ([`bring_up`] снимает
 //!   отметку).
 //! - **Аварийный возврат** ([`handle_failed`], §9.4) — под `agents.lock` (решение контроллера
 //!   M9.1): `failed.json` перечитывается (возврат уже сделал другой процесс — ничего), агенты —
 //!   на прямой путь (`agents::disable_locked`), итог — [`Fallback`]: кто возвращён и кого
-//!   вернуть не удалось. Возвращены все — `failed.json` переименовывается в
+//!   вернуть не удалось. Если реестр `agents.json` не читается, установленные агенты
+//!   восстанавливаются из резервных копий настроек (`agents::disable_from_backups`), а
+//!   повреждённый реестр не перезаписывается. Возвращены все — `failed.json` переименовывается в
 //!   `failed.handled.json` с отметкой `noted` (заметка показана человеку); нет — `failed.json`
 //!   остаётся, возврат повторит следующий хук или команда, заметка называет тех и других
 //!   (решение контроллера M9.1). Автозапуск снимается. Хук ждёт `agents.lock` не дольше
@@ -73,9 +78,10 @@
 //!   [`CREATED_SLACK_MS`]). Без записи вовсе (прежний `run.json`, ОС без тиков) — по
 //!   `started_at`: надзиратель создан не позже, `serve` — не раньше чем за [`READY_WAIT`] до него.
 //!   Не совпало (другое имя, время, загрузка — [`Owned::Foreign`]) или сверить нельзя (тики только
-//!   у одной стороны, имя или время не читаются, метка загрузки неизвестна —
-//!   [`Owned::Unverified`]) — процесс не трогается, одна строка в журнал; ключ управления на порт
-//!   из такого `run.json` не отправляется ([`wait_health`]; решение контроллера M9.1: порт мог
+//!   у одной стороны, имя или время не читаются — [`Owned::Unverified`]). Если метка загрузки
+//!   неизвестна, но миллисекунды есть у обеих сторон, они — запасная сверка. Чужой или неопознанный
+//!   процесс не трогается, пишется одна строка в журнал; ключ управления на порт из такого `run.json`
+//!   не отправляется ([`wait_health`]; решение контроллера M9.1: порт мог
 //!   занять чужой процесс). Приём под надзор пишет в `run.json` pid и время создания надзирателя
 //!   с нынешней меткой загрузки (`host`).
 //! - **Тесты** (отладочная сборка и фича `test-hooks`): `ZAM_TEST_PROXY_FAST=1` делит паузы и
@@ -99,7 +105,7 @@ use serde::{Deserialize, Serialize};
 use super::agents::{self, WARN};
 use super::agents_file::read_agents;
 use super::autostart::{self, Autostart};
-use super::control::{self, KEY_HEADER, RunInfo, read_run, write_run};
+use super::control::{self, KEY_HEADER, NONCE_HEADER, PROOF_HEADER, RunInfo, read_run, write_run};
 use super::log::log;
 use super::paths::{ProxyPaths, try_lock_file};
 use crate::client::{CliError, EXIT_CONFIG, EXIT_CONFLICT};
@@ -135,8 +141,9 @@ pub const RUN_LOCK_WAIT: Duration = Duration::from_secs(2);
 pub const HOOK_LOCK_WAIT: Duration = Duration::from_millis(200);
 /// Шаг надзора: строки stdout, выход процесса, `serve.lock` принятого `serve`.
 pub const TICK: Duration = Duration::from_millis(100);
-/// Срок одного запроса к `/_zam/*` (подключение, запись, чтение).
-pub const CONTROL_TIMEOUT: Duration = Duration::from_secs(2);
+/// Общий срок запроса к `/_zam/*`: подключение, запись и чтение вместе. Три секунды оставляют
+/// Windows время вернуть `ConnectionRefused` на закрытом порту петли.
+pub const CONTROL_TIMEOUT: Duration = Duration::from_secs(3);
 /// Причина: ключ управления не читается (без пути к секрету — только имя файла).
 pub const KEY_UNREADABLE: &str = "ключ ~/.zeroaimemory/proxy/key не читается";
 /// Делитель сроков `ZAM_TEST_PROXY_FAST=1`: только там, где подмена действует ([`fast`]).
@@ -268,153 +275,11 @@ pub fn any_enabled(paths: &ProxyPaths) -> bool {
     read_agents(paths).is_ok_and(|f| f.agents.values().any(|a| a.enabled))
 }
 
-/// Процесс из `run.json`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Role {
-    /// Надзиратель (`supervisor_pid`, `supervisor_created`).
-    Supervisor,
-    /// `serve` (`serve_pid`, `serve_created`).
-    Serve,
-}
-
-/// Итог сверки процесса из `run.json` ([`own`]).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Owned {
-    /// Свой живой процесс.
-    Own,
-    /// Живого процесса с этим pid нет.
-    Gone,
-    /// pid точно у другого процесса — другое имя, другое время создания, запись другой загрузки:
-    /// свой процесс вышел, как при [`Owned::Gone`]. Не трогать; причина — для журнала.
-    Foreign(String),
-    /// Сверить нельзя — тики запуска только у одной стороны, имя или время создания не
-    /// читаются: процесс может быть своим. Не трогать; причина — для журнала, человеку —
-    /// предупреждение (решение контроллера M9.1, рецензия задачи 10).
-    Unverified(String),
-}
-
-/// Запись `run.json` о процессе для сверки ([`judge`]).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-struct Recorded {
-    /// Время создания процесса.
-    mark: StartMark,
-    /// Метка среды и загрузки записи ([`procs::host_id`]) совпала с нынешней: тики — от той же
-    /// загрузки; `None` — сравнить нельзя (метки нет в `run.json` или её не дала система).
-    same_boot: Option<bool>,
-    /// Время записи `run.json` (`started_at`), секунды Unix.
-    started: Option<i64>,
-}
-
-/// Сверка процесса `p` (`None` — его нет) с записью `run.json` `rec` (модуль, решение контроллера
-/// M9.1): имя — имя этого `zam` `me` с точностью до отложенной копии ([`old_copy_base`]); время
-/// создания — записанное ([`StartMark::same`]: тики — точное равенство, только в той же загрузке;
-/// без тиков — мс с допуском [`CREATED_SLACK_MS`]). Записи времени нет вовсе (прежний `run.json`),
-/// а тиков у процесса нет — по времени записи `started` (доли секунды отброшены): надзиратель
-/// создан не позже, `serve` — не раньше чем за [`READY_WAIT`] до неё. Другое имя, несовпавшее
-/// время, запись другой загрузки — точно чужой ([`Owned::Foreign`]); тики только у одной
-/// стороны, имя или время не прочитались, метка загрузки неизвестна (нет в `run.json` или её не
-/// дала система) — сверить нельзя ([`Owned::Unverified`]; решение контроллера M9.1, рецензия
-/// задачи 11).
-fn judge(p: Option<&ProcInfo>, me: &str, rec: &Recorded, role: Role) -> Owned {
-    let Some(p) = p else {
-        return Owned::Gone;
-    };
-    let Some(name) = p.name.as_deref() else {
-        return Owned::Unverified("имя процесса не читается".to_string());
-    };
-    fn base(n: &str) -> &str {
-        old_copy_base(n).unwrap_or(n)
-    }
-    if base(name) != base(me) {
-        return Owned::Foreign(format!("это процесс {name}"));
-    }
-    let probed = StartMark::of(p);
-    if rec.mark.ticks.is_some() && probed.ticks.is_some() {
-        // тики сравнимы только в одной загрузке; метка неизвестна — не «другая загрузка»
-        // **[решение контроллера M9.1]**
-        match rec.same_boot {
-            Some(true) => {}
-            Some(false) => return Owned::Foreign("run.json другой загрузки системы".to_string()),
-            None => {
-                return Owned::Unverified(
-                    "метка загрузки системы неизвестна (run.json или система)".to_string(),
-                );
-            }
-        }
-    }
-    let ok = if rec.mark == StartMark::default() && probed.ticks.is_none() {
-        let Some(at) = probed.ms else {
-            return Owned::Unverified("время создания процесса не читается".to_string());
-        };
-        let Some(s) = rec.started.and_then(|s| u64::try_from(s).ok()) else {
-            return Owned::Unverified("в run.json нет времени создания и записи".to_string());
-        };
-        let at_ms = s.saturating_mul(1000);
-        let latest = at_ms + 1000 + CREATED_SLACK_MS;
-        let earliest = at_ms.saturating_sub(READY_WAIT.as_millis() as u64 + CREATED_SLACK_MS);
-        match role {
-            Role::Supervisor => at <= latest,
-            Role::Serve => (earliest..=latest).contains(&at),
-        }
-    } else {
-        match rec.mark.same(&probed, CREATED_SLACK_MS) {
-            Some(same) => same,
-            None if rec.mark.ticks.is_some() != probed.ticks.is_some() => {
-                return Owned::Unverified(
-                    "тики запуска есть только у одной стороны (run.json или процесс)".to_string(),
-                );
-            }
-            None => return Owned::Unverified("время создания процесса не читается".to_string()),
-        }
-    };
-    if ok {
-        Owned::Own
-    } else {
-        Owned::Foreign("время создания не совпадает с run.json".to_string())
-    }
-}
-
-/// Процесс `role` из `run.json` `run` — свой (модуль; [`judge`] с именем этого `zam` и нынешней
-/// меткой загрузки).
-pub fn own(run: &RunInfo, role: Role) -> Owned {
-    let (pid, mark) = match role {
-        Role::Supervisor => match run.supervisor_pid {
-            Some(p) => (p, run.supervisor_mark()),
-            None => return Owned::Gone,
-        },
-        Role::Serve => (run.serve_pid, run.serve_mark()),
-    };
-    let Some(me) = procs::own_exe().ok().as_deref().and_then(procs::exe_name) else {
-        return Owned::Unverified("путь к этому zam неизвестен".to_string());
-    };
-    let rec = Recorded {
-        mark,
-        same_boot: run
-            .host
-            .as_ref()
-            .zip(procs::host_id())
-            .map(|(rec, now)| *rec == now),
-        started: zam_core::time::unix_secs(&run.started_at),
-    };
-    judge(procs::probe(pid).as_ref(), &me, &rec, role)
-}
-
-/// Причина в предупреждении человеку о процессе из `run.json`, который не тронут.
-const UNKNOWN_PROC: &str = "процесс не опознан — см. ~/.zeroaimemory/logs/proxy.log";
-
-/// Строка журнала о процессе из `run.json`, который не тронут ([`Owned::Foreign`],
-/// [`Owned::Unverified`]).
-fn untouched(paths: &ProxyPaths, what: &str, pid: u32, why: &str) {
-    log(
-        paths,
-        &format!("{what} pid {pid} из run.json не тронут: {why}"),
-    );
-}
-
-/// `run.json`, у которого `serve` — свой живой процесс ([`own`]).
-pub fn live_run(paths: &ProxyPaths) -> Option<RunInfo> {
-    read_run(paths).filter(|r| own(r, Role::Serve) == Owned::Own)
-}
+mod identity;
+pub use identity::{Owned, Role, live_run, own};
+#[cfg(test)]
+use identity::{Recorded, judge};
+use identity::{UNKNOWN_PROC, untouched};
 
 /// Включённые агенты в `agents.json`; не читается — `None`.
 fn enabled_agents(paths: &ProxyPaths) -> Option<Vec<Agent>> {
@@ -505,456 +370,10 @@ pub fn run_supervisor(home: &Path, background: bool) -> Result<(), CliError> {
     out
 }
 
-/// Исход одного запуска `serve`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Exit {
-    /// Код 0: посредник остановлен — надзиратель выходит.
-    Stopped,
-    /// `drained` (или принятый `serve` отпустил `serve.lock`): сразу новый `serve`.
-    Drained,
-    /// Код 4: `serve.lock` занят.
-    Busy,
-    /// Неудача с причиной для человека.
-    Failed(String),
-}
-
-/// Запущенный `serve`.
-struct Serve {
-    child: Child,
-    /// Строки stdout.
-    lines: Receiver<String>,
-    /// Последние строки stderr и поток их чтения.
-    stderr: Arc<Mutex<VecDeque<String>>>,
-    stderr_reader: Option<std::thread::JoinHandle<()>>,
-    started: Instant,
-    port: u16,
-}
-
-/// Состояние надзирателя.
-struct Supervisor {
-    paths: ProxyPaths,
-    home: PathBuf,
-    exe: PathBuf,
-    me: u32,
-    /// Время создания надзирателя (`run.json` после приёма `serve` под надзор).
-    mark: StartMark,
-    background: bool,
-    /// Время неудач в окне [`FAIL_WINDOW`].
-    fails: VecDeque<Instant>,
-    /// Неудач подряд (номер паузы).
-    streak: usize,
-    /// Прежние `serve` после `drained`: дообслуживают соединения, их только подбирают.
-    retired: Vec<Child>,
-}
-
-impl Supervisor {
-    /// Цикл запусков (см. модуль).
-    fn run(&mut self) -> Result<(), CliError> {
-        loop {
-            let exit = match self.start() {
-                Ok(serve) => self.watch(serve),
-                Err(exit) => exit,
-            };
-            let exit = if exit == Exit::Busy {
-                self.adopt()
-            } else {
-                exit
-            };
-            match exit {
-                Exit::Stopped => return Ok(()),
-                Exit::Drained | Exit::Busy => {}
-                Exit::Failed(reason) => {
-                    log(&self.paths, &format!("посредник: неудача — {reason}"));
-                    say(self.background, &format!("посредник памяти: {reason}"));
-                    if let Some(e) = self.note_failure(&reason) {
-                        return Err(e);
-                    }
-                }
-            }
-        }
-    }
-
-    /// Неудача `reason`: счёт в окне; предел — `failed.json`, автозапуск снят, ошибка с кодом 1;
-    /// иначе — пауза по ряду [`PAUSES`].
-    fn note_failure(&mut self, reason: &str) -> Option<CliError> {
-        let now = Instant::now();
-        // окно — без тестового делителя (решение контроллера M9.1, модуль)
-        let window = FAIL_WINDOW;
-        while self
-            .fails
-            .front()
-            .is_some_and(|t| now.duration_since(*t) > window)
-        {
-            self.fails.pop_front();
-        }
-        self.fails.push_back(now);
-        self.streak += 1;
-        if self.fails.len() >= FAIL_LIMIT {
-            let f = Failed {
-                reason: clean_reason(reason),
-                at: now_rfc3339(),
-                noted: None,
-                shown_in: None,
-            };
-            if let Err(e) = write_state(&self.paths.failed(), &f) {
-                log(&self.paths, &format!("failed.json не записан: {e}"));
-            }
-            if let Err(e) = autostart::uninstall() {
-                log(&self.paths, &format!("автозапуск не снят: {}", e.msg));
-            }
-            return Some(CliError::config(format!(
-                "посредник памяти не поднимается ({}): {FAIL_LIMIT} неудач за 2 мин — агенты \
-                 будут переключены на прямой путь (failed.json)",
-                f.reason
-            )));
-        }
-        let pause = PAUSES[(self.streak - 1).min(PAUSES.len() - 1)];
-        self.sleep(scaled(pause));
-        None
-    }
-
-    /// Пауза с подбором прежних `serve`.
-    fn sleep(&mut self, d: Duration) {
-        let until = Instant::now() + d;
-        while Instant::now() < until {
-            self.reap();
-            std::thread::sleep(TICK.min(until.saturating_duration_since(Instant::now())));
-        }
-    }
-
-    /// Подобрать вышедшие прежние `serve`.
-    fn reap(&mut self) {
-        self.retired
-            .retain_mut(|c| matches!(c.try_wait(), Ok(None)));
-    }
-
-    /// Ключ установки (его создаёт `serve`); нет — `None`.
-    fn key(&self) -> Option<String> {
-        control::read_key(&self.paths).ok().flatten()
-    }
-
-    /// Запустить `serve` и дождаться `ready`; иначе — исход.
-    fn start(&mut self) -> Result<Serve, Exit> {
-        if let Err(e) = crate::locate::home_proxy_port(&self.home) {
-            log(&self.paths, &format!("настройки посредника: {e}"));
-            return Err(Exit::Failed(
-                "настройки ~/.zeroaimemory/config.toml не читаются ([proxy] port)".to_string(),
-            ));
-        }
-        let mut c = Command::new(&self.exe);
-        c.args(["proxy", "serve", "--supervisor-pid"])
-            .arg(self.me.to_string())
-            .current_dir(&self.home)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let mut child = c.spawn().map_err(|e| {
-            log(
-                &self.paths,
-                &format!("serve не запускается ({}): {e}", self.exe.display()),
-            );
-            Exit::Failed(format!("zam не запускается ({})", self.exe.display()))
-        })?;
-        let (tx, lines) = channel();
-        if let Some(out) = child.stdout.take() {
-            std::thread::spawn(move || {
-                for l in BufReader::new(out).lines() {
-                    let Ok(l) = l else { break };
-                    if tx.send(l).is_err() {
-                        break;
-                    }
-                }
-            });
-        }
-        let stderr = Arc::new(Mutex::new(VecDeque::new()));
-        let stderr_reader = child.stderr.take().map(|err| {
-            let (tail, paths) = (Arc::clone(&stderr), self.paths.clone());
-            std::thread::spawn(move || read_stderr(err, &tail, &paths))
-        });
-        let mut s = Serve {
-            child,
-            lines,
-            stderr,
-            stderr_reader,
-            started: Instant::now(),
-            port: 0,
-        };
-        let until = Instant::now() + READY_WAIT;
-        loop {
-            match s.lines.recv_timeout(TICK) {
-                Ok(l) => {
-                    if let Some(port) = l.strip_prefix("ready ").and_then(|p| p.trim().parse().ok())
-                    {
-                        s.port = port;
-                        s.started = Instant::now();
-                        log(
-                            &self.paths,
-                            &format!("serve запущен: pid {}, порт {port}", s.child.id()),
-                        );
-                        say(
-                            self.background,
-                            &format!(
-                                "посредник памяти работает: 127.0.0.1:{port} (pid {})",
-                                s.child.id()
-                            ),
-                        );
-                        return Ok(s);
-                    }
-                }
-                Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => std::thread::sleep(TICK),
-            }
-            if let Ok(Some(st)) = s.child.try_wait() {
-                return Err(exit_of(&mut s, st, &self.home));
-            }
-            if Instant::now() >= until {
-                let _ = s.child.kill();
-                let _ = s.child.wait();
-                return Err(Exit::Failed(
-                    "посредник не ответил «ready» за 5 с".to_string(),
-                ));
-            }
-        }
-    }
-
-    /// Надзор за запущенным `serve` до его исхода.
-    fn watch(&mut self, mut s: Serve) -> Exit {
-        let every = scaled(HEALTH_EVERY);
-        let mut next = Instant::now() + every;
-        let mut misses = 0;
-        loop {
-            self.reap();
-            match s.lines.recv_timeout(TICK) {
-                Ok(l) if l.trim() == "drained" => {
-                    log(
-                        &self.paths,
-                        &format!(
-                            "serve pid {} закрыл приём (drained): новый serve, прежний \
-                             дообслуживает соединения",
-                            s.child.id()
-                        ),
-                    );
-                    self.retired.push(s.child);
-                    self.streak = 0;
-                    return Exit::Drained;
-                }
-                Ok(_) | Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => std::thread::sleep(TICK),
-            }
-            if let Ok(Some(st)) = s.child.try_wait() {
-                return exit_of(&mut s, st, &self.home);
-            }
-            // проработал окно — счёт неудач и паузы с начала
-            if s.started.elapsed() >= FAIL_WINDOW && (self.streak > 0 || !self.fails.is_empty()) {
-                self.streak = 0;
-                self.fails.clear();
-            }
-            if Instant::now() >= next {
-                next = Instant::now() + every;
-                if self.healthy(s.port) {
-                    misses = 0;
-                } else {
-                    misses += 1;
-                    log(
-                        &self.paths,
-                        &format!(
-                            "serve pid {}: /_zam/health не ответил ({misses})",
-                            s.child.id()
-                        ),
-                    );
-                }
-                if misses >= HEALTH_MISSES {
-                    let _ = s.child.kill();
-                    let _ = s.child.wait();
-                    return Exit::Failed(
-                        "посредник перестал отвечать на проверку /_zam/health".to_string(),
-                    );
-                }
-            }
-        }
-    }
-
-    /// Проверка `/_zam/health` на порту `port`; ключа нет — не живой.
-    fn healthy(&self, port: u16) -> bool {
-        self.key().is_some_and(|k| health(port, &k))
-    }
-
-    /// Код 4: `serve.lock` занят. Живой свой `serve` из `run.json` ([`own`]) принимается под
-    /// надзор до выхода или закрытия приёма (`serve.lock` свободен); нет такого — неудача (см.
-    /// модуль).
-    fn adopt(&mut self) -> Exit {
-        let foreign = || Exit::Failed("serve.lock занят процессом, которого нет в run.json".into());
-        let Some(mut run) = read_run(&self.paths) else {
-            return foreign();
-        };
-        let pid = run.serve_pid;
-        match own(&run, Role::Serve) {
-            Owned::Own => {}
-            Owned::Gone => return foreign(),
-            Owned::Foreign(why) | Owned::Unverified(why) => {
-                untouched(&self.paths, "serve", pid, &why);
-                return foreign();
-            }
-        }
-        log(
-            &self.paths,
-            &format!(
-                "serve pid {pid} уже работает (порт {}): под надзором",
-                run.port
-            ),
-        );
-        run = adopted(run, self.me, self.mark, procs::host_id());
-        if let Err(e) = write_run(&self.paths, &run) {
-            log(&self.paths, &format!("run.json не записан: {e}"));
-        }
-        let every = scaled(HEALTH_EVERY);
-        let mut next = Instant::now() + every;
-        let mut misses = 0;
-        loop {
-            self.sleep(TICK);
-            // приём закрыт (drain) или процесс вышел — `serve.lock` свободен
-            match try_lock_file(&self.paths.serve_lock()) {
-                Ok(Some(lock)) => {
-                    drop(lock);
-                    log(&self.paths, &format!("serve pid {pid} отпустил serve.lock"));
-                    return Exit::Drained;
-                }
-                Ok(None) => {}
-                Err(e) => {
-                    return Exit::Failed(format!(
-                        "блокировка ~/.zeroaimemory/proxy/serve.lock не открывается ({})",
-                        e.kind()
-                    ));
-                }
-            }
-            // процесс вышел (pid мог достаться другому) — новый `serve`
-            if own(&run, Role::Serve) != Owned::Own {
-                return Exit::Drained;
-            }
-            if Instant::now() >= next {
-                next = Instant::now() + every;
-                misses = if self.healthy(run.port) {
-                    0
-                } else {
-                    misses + 1
-                };
-                if misses >= HEALTH_MISSES {
-                    // сверка — прямо перед завершением (решение контроллера M9.1)
-                    match own(&run, Role::Serve) {
-                        Owned::Own => {
-                            if let Err(e) = procs::terminate(pid) {
-                                log(&self.paths, &format!("serve pid {pid} не завершён: {e}"));
-                            }
-                        }
-                        Owned::Gone => {}
-                        Owned::Foreign(why) | Owned::Unverified(why) => {
-                            untouched(&self.paths, "serve", pid, &why);
-                        }
-                    }
-                    return Exit::Failed(
-                        "посредник перестал отвечать на проверку /_zam/health".to_string(),
-                    );
-                }
-            }
-        }
-    }
-}
-
-/// `run.json` `run` после приёма `serve` под надзор ([`Supervisor::adopt`]): pid надзирателя
-/// `me`, время его создания `mark` и метка среды и загрузки `host` ([`procs::host_id`]) — тики
-/// надзирателя от нынешней загрузки сверяются только при совпавшей метке (решение контроллера
-/// M9.1, рецензия задачи 10).
-fn adopted(mut run: RunInfo, me: u32, mark: StartMark, host: Option<String>) -> RunInfo {
-    run.supervisor_pid = Some(me);
-    run.set_supervisor_mark(mark);
-    run.host = host;
-    run
-}
-
-/// Строки stderr `serve`: в журнал (`serve: …`, обрезаны) и в хвост для причины неудачи.
-fn read_stderr(err: impl Read, tail: &Mutex<VecDeque<String>>, paths: &ProxyPaths) {
-    for l in BufReader::new(err).lines() {
-        let Ok(l) = l else { break };
-        let l: String = l.chars().take(STDERR_LINE_MAX).collect();
-        if l.trim().is_empty() {
-            continue;
-        }
-        log(paths, &format!("serve: {l}"));
-        let mut t = tail.lock().unwrap_or_else(PoisonError::into_inner);
-        if t.len() >= STDERR_TAIL {
-            t.pop_front();
-        }
-        t.push_back(l);
-    }
-}
-
-/// Исход вышедшего `serve` по коду и stderr.
-fn exit_of(s: &mut Serve, st: ExitStatus, home: &Path) -> Exit {
-    if let Some(h) = s.stderr_reader.take() {
-        let _ = h.join();
-    }
-    match st.code() {
-        Some(0) => Exit::Stopped,
-        Some(c) if c == i32::from(EXIT_CONFLICT) => Exit::Busy,
-        code => {
-            let text = s
-                .stderr
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .iter()
-                .cloned()
-                .collect::<Vec<_>>()
-                .join("\n");
-            let port = crate::locate::home_proxy_port(home).ok();
-            Exit::Failed(reason_of(code, &text, port))
-        }
-    }
-}
-
-/// Причина неудачи `serve` для человека (решение контроллера M9.1): код 1 различается по тексту
-/// stderr `text`, сам текст в причину не попадает (без секретов); `port` — `[proxy] port`.
-pub fn reason_of(code: Option<i32>, text: &str, port: Option<u16>) -> String {
-    let port = port.map_or_else(|| "посредника".to_string(), |p| format!("127.0.0.1:{p}"));
-    if code == Some(i32::from(EXIT_CONFIG)) {
-        if text.contains("не занял порт") {
-            return format!(
-                "порт {port} занят другой программой — смените [proxy] port в \
-                 ~/.zeroaimemory/config.toml"
-            );
-        }
-        if text.contains("ключ установки посредника") || text.contains("proxy/key")
-        {
-            return "ключ посредника ~/.zeroaimemory/proxy/key не читается".to_string();
-        }
-        if text.contains("блокировка") {
-            return "блокировка ~/.zeroaimemory/proxy/serve.lock не открывается".to_string();
-        }
-        if text.contains("[proxy] port") || text.contains("config.toml") {
-            return "настройки ~/.zeroaimemory/config.toml не читаются ([proxy] port)".to_string();
-        }
-        if text.contains("поток приёма") {
-            return "поток приёма посредника упал".to_string();
-        }
-    }
-    match code {
-        Some(c) => format!("посредник завершился с кодом {c}"),
-        None => "посредник завершился аварийно".to_string(),
-    }
-}
-
-/// Причина для `failed.json`: без управляющих символов, не длиннее [`REASON_MAX`] символов.
-fn clean_reason(r: &str) -> String {
-    let r: String = r
-        .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .take(REASON_MAX)
-        .collect();
-    if r.trim().is_empty() {
-        "причина не записана".to_string()
-    } else {
-        r.trim().to_string()
-    }
-}
+mod decision;
+use decision::{Supervisor, clean_reason};
+#[cfg(test)]
+use decision::{adopted, reason_of};
 
 /// `failed.json` или `failed.handled.json` по пути `path`; нет файла — `None`; не разбирается —
 /// причина «не записана», отметки заметки нет.
@@ -1027,19 +446,32 @@ pub fn handle_failed(home: &Path, wait: Duration, to: NoteTo<'_>) -> Option<Fall
     let f = read_failed(&paths)?;
     let reason = clean_reason(&f.reason);
     let before = enabled_agents(&paths);
-    let done = agents::disable_locked(home, &agents::ALL, Some(&reason));
-    // кто остался включённым — того вернуть не удалось; `agents.json` не читается — никто
-    let left = enabled_agents(&paths)
-        .or_else(|| before.clone())
-        .unwrap_or_else(|| agents::ALL.to_vec());
     // включённых не было — возвращать некого, заметки нет (решение контроллера M9.1); `agents.json`
     // не читался — считается, что были
     let had = before.as_ref().is_none_or(|b| !b.is_empty());
-    let returned: Vec<Agent> = before
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|a| !left.contains(a))
-        .collect();
+    let (done, left, returned) = if before.is_some() {
+        let done = agents::disable_locked(home, &agents::ALL, Some(&reason));
+        // кто остался включённым — того вернуть не удалось
+        let left = enabled_agents(&paths)
+            .or_else(|| before.clone())
+            .unwrap_or_else(|| agents::ALL.to_vec());
+        let returned = before
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|a| !left.contains(a))
+            .collect();
+        (done.map(|_| ()), left, returned)
+    } else {
+        // Реестр повреждён: не выдумываем записи и не объявляем всех возвращёнными по одному Ok.
+        let error = read_agents(&paths).err().map_or_else(
+            || "неизвестная ошибка чтения".to_string(),
+            |e| e.to_string(),
+        );
+        let fallback = agents::disable_from_backups(home, &agents::ALL, &error);
+        let left = fallback.left.clone();
+        let returned = fallback.returned.clone();
+        (fallback.into_result().map(|_| ()), left, returned)
+    };
     let mut fb = Fallback {
         reason,
         returned,
@@ -1285,226 +717,125 @@ pub fn bring_up(home: &Path) -> Vec<String> {
     lines
 }
 
-/// После выключения агентов (решение контроллера M9.1): включённых не осталось — автозапуск
-/// снимается, надзиратель и `serve` останавливаются ([`stop_running`]); строки отчёта.
-pub fn wind_down(home: &Path) -> Vec<String> {
-    let paths = ProxyPaths::new(home);
-    if any_enabled(&paths) {
-        return Vec::new();
-    }
-    let mut lines = Vec::new();
-    if let Err(e) = autostart::uninstall() {
-        lines.push(format!("{WARN}{}", e.msg));
-    }
-    lines.extend(stop_running(home));
-    lines
+mod stop;
+pub use stop::{
+    DrainError, STOPPED, STOPPED_DRAIN, after_update, drain_serve, stop_running, wind_down,
+};
+
+/// Итог проверки посредника: сетевой сбой отделён от ответа чужого HTTP-сервера.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Health {
+    Alive,
+    Unavailable,
+    Foreign,
 }
 
-/// Строка отчёта: посредник остановлен (`serve` закрыл приём по `/_zam/drain`).
-pub const STOPPED_DRAIN: &str =
-    "Посредник памяти остановлен: идущие ответы агентам дообслуживаются";
-/// Строка отчёта: остановлен только надзиратель (`serve` уже не работал).
-pub const STOPPED: &str = "Посредник памяти остановлен";
-
-/// Остановить надзирателя и `serve` по `run.json` (см. модуль; общая с `zam proxy stop` —
-/// решение контроллера M9.1): строки отчёта; своего ничего не работает — пусто. Точно чужой
-/// процесс ([`Owned::Foreign`]: свой вышел, pid достался другому) — только строка в журнал, как
-/// у вышедшего; сверить нельзя ([`Owned::Unverified`]) — ещё и предупреждение человеку
-/// (решение контроллера M9.1, рецензия задачи 10). Остановка без предупреждений — `run.json`
-/// снимается ([`forget_run`]): иначе следующая остановка сверяла бы pid, доставшийся другому.
-pub fn stop_running(home: &Path) -> Vec<String> {
-    let paths = ProxyPaths::new(home);
-    let Some(run) = read_run(&paths) else {
-        return Vec::new();
-    };
-    let mut lines = Vec::new();
-    // предупреждений нет — `run.json` снимается; свой процесс остановлен этим вызовом
-    let (mut clean, mut stopped) = (true, false);
-    // надзиратель — первым: иначе после `drained` он поднял бы новый `serve`; завершается только
-    // свой процесс (решение контроллера M9.1)
-    if let Some(pid) = run.supervisor_pid.filter(|p| *p != std::process::id()) {
-        match own(&run, Role::Supervisor) {
-            Owned::Own => match procs::terminate(pid) {
-                Ok(()) => {
-                    log(&paths, &format!("надзиратель pid {pid} остановлен"));
-                    stopped = true;
-                }
-                // уже вышел сам (служба systemd остановлена `disable --now`) — остановлен
-                Err(_) if procs::probe(pid).is_none() => {
-                    log(&paths, &format!("надзиратель pid {pid} уже остановлен"));
-                }
-                Err(e) => {
-                    clean = false;
-                    lines.push(format!(
-                        "{WARN}надзиратель посредника (pid {pid}) не остановлен: {e}"
-                    ));
-                }
-            },
-            Owned::Gone => {}
-            // свой вышел, pid у другого процесса — как вышедший, только журнал
-            Owned::Foreign(why) => untouched(&paths, "надзиратель", pid, &why),
-            // сверить нельзя — не трогается, но человек узнаёт (решение контроллера M9.1)
-            Owned::Unverified(why) => {
-                untouched(&paths, "надзиратель", pid, &why);
-                clean = false;
-                lines.push(format!(
-                    "{WARN}надзиратель посредника (pid {pid}) не остановлен: {UNKNOWN_PROC}"
-                ));
-            }
-        }
-    }
-    let pid = run.serve_pid;
-    match own(&run, Role::Serve) {
-        Owned::Own => match drain_serve(&paths, &run) {
-            Ok(()) => {
-                log(&paths, &format!("serve pid {pid}: остановка (drain)"));
-                lines.push(STOPPED_DRAIN.to_string());
-            }
-            Err(e) => {
-                clean = false;
-                lines.push(format!(
-                    "{WARN}посредник памяти не остановлен: {}",
-                    e.reason()
-                ));
-            }
-        },
-        Owned::Gone => {
-            if stopped {
-                lines.push(STOPPED.to_string());
-            }
-        }
-        // свой вышел, pid у другого процесса — как вышедший, только журнал
-        Owned::Foreign(why) => {
-            untouched(&paths, "serve", pid, &why);
-            if stopped {
-                lines.push(STOPPED.to_string());
-            }
-        }
-        Owned::Unverified(why) => {
-            untouched(&paths, "serve", pid, &why);
-            clean = false;
-            lines.push(format!(
-                "{WARN}посредник памяти (pid {pid}) не остановлен: {UNKNOWN_PROC}"
-            ));
-        }
-    }
-    if clean {
-        forget_run(&paths, &run);
-    }
-    lines
+fn foreign_health(port: u16) -> String {
+    format!(
+        "порт 127.0.0.1:{port} отвечает без действительной подписи посредника — процесс не \
+         опознан и не завершён"
+    )
 }
 
-/// Почему `/_zam/drain` не прошёл ([`drain_serve`]).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum DrainError {
-    /// Ключ управления не читается.
-    Key,
-    /// `serve` не принял запрос (статус не 202) или не ответил: причина.
-    Request(String),
-}
-
-impl DrainError {
-    /// Причина для человека, без секретов.
-    pub fn reason(&self) -> String {
-        match self {
-            DrainError::Key => KEY_UNREADABLE.to_string(),
-            DrainError::Request(why) => why.clone(),
-        }
-    }
-}
-
-/// `POST /_zam/drain` своему `serve` из `run.json` `run` (общий у `zam proxy stop` и `zam proxy
-/// restart` — решение контроллера M9.1): 202 — `Ok`. Вызывающий сам проверяет, что `serve` свой.
-pub fn drain_serve(paths: &ProxyPaths, run: &RunInfo) -> Result<(), DrainError> {
-    let key = match control::read_key(paths) {
-        Ok(Some(key)) => key,
-        _ => return Err(DrainError::Key),
-    };
-    match control_request(run.port, &key, "POST", "/_zam/drain") {
-        Ok((202, _)) => Ok(()),
-        Ok((status, _)) => Err(DrainError::Request(format!("/_zam/drain ответил {status}"))),
-        Err(e) => Err(DrainError::Request(e.to_string())),
-    }
-}
-
-/// Снять `run.json` после остановки ([`stop_running`]): только если в нём всё ещё `run` — новый
-/// `serve` (поднятый хуком сразу после остановки) свою запись не теряет. Сбой — строка в журнал.
-///
-/// Окно гонки (рецензия задачи 11, решение контроллера M9.1 — описать, не закрывать): между
-/// сверкой и `remove_file` новый `serve`, поднятый хуком, может успеть записать свой `run.json`
-/// — тогда снимется уже его запись. Окно — микросекунды, а новый `serve` появляется не раньше
-/// старта нового надзирателя (сотни мс после остановки). Последствие не опасно: посредник
-/// работает, но до следующей записи `run.json` (перезапуск `serve` надзирателем) `zam proxy
-/// status` и `zam status` покажут «не запущен», а `zam proxy stop` его не найдёт; ключ чужому
-/// процессу не уходит — без `run.json` команды по сети не ходят.
-fn forget_run(paths: &ProxyPaths, run: &RunInfo) {
-    if read_run(paths).as_ref() != Some(run) {
-        return;
-    }
-    match std::fs::remove_file(paths.run_json()) {
-        Ok(()) => log(paths, "run.json снят: посредник остановлен"),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => log(paths, &format!("run.json не снят: {e}")),
-    }
-}
-
-/// После замены файла `zam update` (§9.5): работающий `serve` закрывает приём (`/_zam/drain`),
-/// надзиратель запускает новый `serve` из нового файла. Сбои — только в журнал посредника.
-pub fn after_update(home: &Path) {
-    let paths = ProxyPaths::new(home);
-    let Some(run) = live_run(&paths) else {
-        return;
-    };
-    let res = match control::read_key(&paths) {
-        Ok(Some(key)) => control_request(run.port, &key, "POST", "/_zam/drain")
-            .map(|(status, _)| status)
-            .map_err(|e| e.to_string()),
-        Ok(None) => Err("ключа нет".to_string()),
-        Err(e) => Err(e.to_string()),
-    };
-    log(
-        &paths,
-        &match res {
-            Ok(202) => format!("zam обновлён: serve pid {} закрывает приём", run.serve_pid),
-            Ok(s) => format!("zam обновлён: /_zam/drain ответил {s}"),
-            Err(e) => format!("zam обновлён: /_zam/drain не отправлен ({e})"),
-        },
-    );
-}
-
-/// `/_zam/health` на `127.0.0.1:port` с ключом `key` (см. модуль): 200 с `"zam":"proxy"` или 503
-/// — живой.
+/// `/_zam/health`: 200 с `"zam":"proxy"` или 503 считаются живыми только с действительной
+/// подписью одноразового значения запроса.
 pub fn health(port: u16, key: &str) -> bool {
-    match control_request(port, key, "GET", "/_zam/health") {
-        Ok((200, body)) => {
-            serde_json::from_slice::<serde_json::Value>(&body).is_ok_and(|v| v["zam"] == "proxy")
-        }
-        Ok((503, _)) => true,
-        _ => false,
+    health_check(port, key) == Health::Alive
+}
+
+fn health_check(port: u16, key: &str) -> Health {
+    let Ok(reply) = control_request_raw(port, key, "GET", "/_zam/health") else {
+        return Health::Unavailable;
+    };
+    if reply.proof != ProofState::Valid {
+        return Health::Foreign;
     }
+    match reply.status {
+        200 => {
+            if serde_json::from_slice::<serde_json::Value>(&reply.body)
+                .is_ok_and(|v| v["zam"] == "proxy")
+            {
+                Health::Alive
+            } else {
+                Health::Foreign
+            }
+        }
+        503 => Health::Alive,
+        _ => Health::Foreign,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProofState {
+    Valid,
+    Missing,
+    Invalid,
+}
+
+#[derive(Debug)]
+struct ControlReply {
+    status: u16,
+    body: Vec<u8>,
+    proof: ProofState,
 }
 
 /// Запрос `method path` к управляющим путям посредника на `127.0.0.1:port` с ключом `key`, без
-/// прокси, каждый шаг — не дольше [`CONTROL_TIMEOUT`]: статус и тело (до [`REPLY_MAX`] байт).
+/// прокси, с общим сроком [`CONTROL_TIMEOUT`] на подключение, запись и чтение: статус и тело (до
+/// [`REPLY_MAX`] байт). Ответ без действительной подписи не принимается.
 pub fn control_request(
     port: u16,
     key: &str,
     method: &str,
     path: &str,
 ) -> std::io::Result<(u16, Vec<u8>)> {
+    let reply = control_request_raw(port, key, method, path)?;
+    if reply.proof != ProofState::Valid {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "ответ без действительной подписи посредника",
+        ));
+    }
+    Ok((reply.status, reply.body))
+}
+
+fn control_request_raw(
+    port: u16,
+    key: &str,
+    method: &str,
+    path: &str,
+) -> std::io::Result<ControlReply> {
+    control_request_within(port, key, method, path, CONTROL_TIMEOUT)
+}
+
+fn control_request_within(
+    port: u16,
+    key: &str,
+    method: &str,
+    path: &str,
+    timeout: Duration,
+) -> std::io::Result<ControlReply> {
+    let nonce = zam_core::token::random_hex(16);
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-    let mut s = TcpStream::connect_timeout(&addr, CONTROL_TIMEOUT)?;
-    s.set_read_timeout(Some(CONTROL_TIMEOUT))?;
-    s.set_write_timeout(Some(CONTROL_TIMEOUT))?;
+    let deadline = Instant::now() + timeout;
+    let left = || {
+        let left = deadline.saturating_duration_since(Instant::now());
+        (left > Duration::ZERO)
+            .then_some(left)
+            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::TimedOut))
+    };
+    let mut s = TcpStream::connect_timeout(&addr, left()?)?;
+    s.set_read_timeout(Some(left()?))?;
+    s.set_write_timeout(Some(left()?))?;
     write!(
         s,
         "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{KEY_HEADER}: {key}\r\n\
-         Content-Length: 0\r\nConnection: close\r\n\r\n"
+         {NONCE_HEADER}: {nonce}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
     )?;
     s.flush()?;
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
     let (head_end, len) = loop {
+        s.set_read_timeout(Some(left()?))?;
         let n = s.read(&mut chunk)?;
         if n == 0 {
             return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof));
@@ -1527,12 +858,27 @@ pub fn control_request(
             return Err(std::io::Error::other("заголовки ответа больше 64 КиБ"));
         }
     };
-    let status = String::from_utf8_lossy(&buf[..head_end])
+    let head = String::from_utf8_lossy(&buf[..head_end]);
+    let status = head
         .split_whitespace()
         .nth(1)
         .and_then(|c| c.parse::<u16>().ok())
         .ok_or_else(|| std::io::Error::other("ответ не HTTP"))?;
+    let sent = head.lines().find_map(|l| {
+        let (k, v) = l.split_once(':')?;
+        k.trim()
+            .eq_ignore_ascii_case(PROOF_HEADER)
+            .then(|| v.trim().as_bytes().to_vec())
+    });
+    let proof = if sent.is_none() {
+        ProofState::Missing
+    } else if control::proof_matches(sent.as_deref(), key, &nonce) {
+        ProofState::Valid
+    } else {
+        ProofState::Invalid
+    };
     while buf.len() < head_end + len {
+        s.set_read_timeout(Some(left()?))?;
         let n = s.read(&mut chunk)?;
         if n == 0 {
             break;
@@ -1540,12 +886,132 @@ pub fn control_request(
         buf.extend_from_slice(&chunk[..n]);
     }
     let end = buf.len().min(head_end + len);
-    Ok((status, buf[head_end..end].to_vec()))
+    Ok(ControlReply {
+        status,
+        body: buf[head_end..end].to_vec(),
+        proof,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const TEST_KEY: &str = "0123456789abcdef0123456789abcdef";
+
+    fn health_server(status: u16, state: ProofState) -> (u16, std::thread::JoinHandle<()>) {
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let thread = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            let mut buf = [0u8; 1024];
+            while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = stream.read(&mut buf).unwrap();
+                if n == 0 {
+                    break;
+                }
+                request.extend_from_slice(&buf[..n]);
+            }
+            let request = String::from_utf8_lossy(&request);
+            let nonce = request
+                .lines()
+                .find_map(|line| line.strip_prefix(&format!("{NONCE_HEADER}: ")))
+                .map(str::trim)
+                .unwrap();
+            let proof = match state {
+                ProofState::Valid => Some(control::proof(TEST_KEY, nonce)),
+                ProofState::Missing => None,
+                ProofState::Invalid => Some("00".repeat(32)),
+            };
+            let body = br#"{"zam":"proxy"}"#;
+            let proof = proof
+                .map(|p| format!("{PROOF_HEADER}: {p}\r\n"))
+                .unwrap_or_default();
+            write!(
+                stream,
+                "HTTP/1.1 {status} X\r\nContent-Length: {}\r\n{proof}Connection: close\r\n\r\n",
+                body.len()
+            )
+            .unwrap();
+            stream.write_all(body).unwrap();
+        });
+        (port, thread)
+    }
+
+    /// Только подписанный ответ на новое одноразовое значение подтверждает посредник; ответ без
+    /// подписи и с чужой подписью — чужой HTTP, а не сетевой промах.
+    #[test]
+    fn health_requires_response_proof() {
+        for (status, state, expected) in [
+            (200, ProofState::Valid, Health::Alive),
+            (503, ProofState::Valid, Health::Alive),
+            (200, ProofState::Missing, Health::Foreign),
+            (503, ProofState::Missing, Health::Foreign),
+            (200, ProofState::Invalid, Health::Foreign),
+            (404, ProofState::Valid, Health::Foreign),
+        ] {
+            let (port, thread) = health_server(status, state);
+            assert_eq!(health_check(port, TEST_KEY), expected, "{status} {state:?}");
+            thread.join().unwrap();
+        }
+    }
+
+    /// Общий клиент управляющих путей не выдаёт неаутентичный ответ вызывающему.
+    #[test]
+    fn control_request_rejects_unproven_reply() {
+        let (port, thread) = health_server(200, ProofState::Valid);
+        assert_eq!(
+            control_request(port, TEST_KEY, "GET", "/_zam/health")
+                .unwrap()
+                .0,
+            200
+        );
+        thread.join().unwrap();
+        for state in [ProofState::Missing, ProofState::Invalid] {
+            let (port, thread) = health_server(200, state);
+            let e = control_request(port, TEST_KEY, "GET", "/_zam/health").unwrap_err();
+            assert_eq!(e.kind(), std::io::ErrorKind::InvalidData);
+            thread.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn control_request_has_one_total_deadline() {
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            let mut buf = [0u8; 1024];
+            while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = stream.read(&mut buf).unwrap();
+                if n == 0 {
+                    return;
+                }
+                request.extend_from_slice(&buf[..n]);
+            }
+            stream.write_all(b"HTTP/1.1 200 OK\r\n").unwrap();
+            std::thread::sleep(Duration::from_millis(150));
+            let _ = stream.write_all(b"Content-Length: 0\r\n\r\n");
+        });
+        let e = control_request_within(
+            port,
+            TEST_KEY,
+            "GET",
+            "/_zam/health",
+            Duration::from_millis(50),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                e.kind(),
+                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+            ),
+            "{e}"
+        );
+        server.join().unwrap();
+    }
 
     /// Решение контроллера M9.1: причина неудачи — по тексту stderr `serve`, сам текст (с путями
     /// и значениями) в причину не попадает.
@@ -1708,10 +1174,14 @@ mod tests {
             &p(t0, Some(500)),
             &rec(Some(500), Some(false))
         )));
-        // метка загрузки неизвестна (нет в run.json или у системы) — не «другая загрузка», а
-        // сверить нельзя (решение контроллера M9.1, рецензия задачи 11, M5)
-        assert!(unverified(judge_as(
-            &p(t0, Some(500)),
+        // метка загрузки неизвестна: пригодные миллисекунды — запасная сверка, тики без общей
+        // загрузки не используются; без миллисекунд остаётся «не опознан»
+        assert_eq!(
+            judge_as(&p(t0, Some(500)), &rec(Some(999), None)),
+            [Owned::Own, Owned::Own]
+        );
+        assert!(foreign(judge_as(
+            &p(t0 + 60_000, Some(500)),
             &rec(Some(500), None)
         )));
         // прежний `run.json` без времени создания на Linux — тики только у процесса

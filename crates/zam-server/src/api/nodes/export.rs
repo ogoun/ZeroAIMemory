@@ -18,7 +18,7 @@
 //!   текст не начинается таким же H1), строка под ним — пространство, путь, ревизия и время
 //!   правки; метаданные — Title (имя), Subject (`description`), Keywords (`tags`), дата сборки.
 //!   Картинки — вложения заметки по ссылкам `![…](_attachments/<sha16>/<имя>)`, разрешённые как в
-//!   HTML-рендере ([`crate::api::render::attach_scope`]): не больше [`zam_pdf::MAX_IMAGES`], файл
+//!   HTML-рендере (`crate::api::render::attach_scope`): не больше [`zam_pdf::MAX_IMAGES`], файл
 //!   — до [`IMAGE_MAX_BYTES`], все — до [`IMAGES_MAX_TOTAL`], растр — до
 //!   [`zam_pdf::IMAGE_MAX_PIXELS`]; остальные — подписью.
 //! - **Пределы PDF** **[решение исполнителя M8.6]** (замер: 330 МБ памяти и 1,7 с на 1 МБ

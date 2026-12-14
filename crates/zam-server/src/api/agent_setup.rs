@@ -418,15 +418,17 @@ pub async fn preview(
 #[derive(Deserialize)]
 pub struct GuideQuery {
     lang: Option<String>,
+    brief: Option<bool>,
 }
 
-/// `GET /agent-guide` — Markdown.
+/// `GET /agent-guide` — полный Markdown; `?brief=true` — краткий протокол для CLI.
 pub async fn guide(
     _: Principal,
     q: Result<Query<GuideQuery>, QueryRejection>,
 ) -> Result<Response, ApiError> {
-    let lang = parse_lang(query(q)?.lang.as_deref())?;
-    let mut r = agent_setup::guide(lang).into_response();
+    let q = query(q)?;
+    let lang = parse_lang(q.lang.as_deref())?;
+    let mut r = agent_setup::guide(lang, q.brief == Some(true)).into_response();
     r.headers_mut().insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("text/markdown; charset=utf-8"),

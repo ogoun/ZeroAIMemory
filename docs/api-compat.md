@@ -135,8 +135,12 @@
 | `check_fail_counts` | 0.0.35-m8.10 (M8.10 §8) | Счётчик всех провалов прогона ночной проверки памяти: `metrics.fail_counts = {total, by_kind: {<вид пробы>: {<совет>: N}}}` (`GET /check/runs/{id}`, `last.metrics` статуса) — все провалы прогона, а не первые 20 из `failing`; виды — `probe`, `cache`, `manual` (советы `term`, `ranking`, `neighbor`) и `negative` (`prompt_threshold`), нулевые счётчики не пишутся (провалов нет — `{total: 0, by_kind: {}}`); неизвестные виды и советы клиент показывает кодом как есть. `GET /check/status` — то же полем верхнего уровня `fail_counts` (зеркало `last.metrics.fail_counts`, как `failing`). CLI `zam check report` печатает строку «провалов: N (в отчёте M) — …», WebUI «Проверка памяти» — «Провалов: N (показаны M)» над «Проваленные пробы». У прогона до обновления и у старого сервера поля нет — строки нет. |
 | `preprocess_server_default` | 0.0.35-m8.10 (M8.10 §17.5) | Справка локальной модели по умолчанию. Умолчание сервера — строка `settings` `preprocess.default_enabled` (нет — `true`): `GET /admin/settings` — `preprocess: {default_enabled: bool}`, `PATCH /admin/settings {preprocess: {default_enabled: bool}}` (только администратор, `deny_unknown_fields`, аудит `settings.update {key, from, to}`; действует сразу). Пользователь — три положения `preprocess.enabled` в `GET/PATCH /auth/settings` и `/admin/users/{id}/settings`: `PATCH` `true` — «включена», `false` — «выключена», `null` — «как на сервере» (строка снимается; раньше — 400). Ответ: `enabled` — действующее значение (`bool`, как раньше: старый WebUI видит верное состояние), `enabled_source: "own" \| "server"`, `server_default: bool`. 422 «нужно подключение модели» — только когда своё значение после правки «включена»; «как на сервере» без подключения — не ошибка, справка не действует с `effective.reason = no_model`. `POST /recall` (`hooks.preprocess`, справка к `prompt`) — своё значение, иначе умолчание сервера. Переход: при первом старте строки `preprocess.enabled = false` снимаются один раз (отметка `settings` `preprocess.inherit_v1`; схема `system.db` не меняется). Старые клиенты с `true\|false` работают — это своё значение. Без признака WebUI показывает прежний флажок. |
 | `local_models` | 0.0.35-m8.10 (M8.10 §17.6г) | Локальные модели: у пользователя список подключений к моделям (до 8, `id` выдаёт сервер, имя 1–60 символов без управляющих, уникально без учёта регистра) и модель у каждой задачи — `preprocess`, `explain`, `probes`, `rules`, `tidy`. `GET/PATCH /auth/settings` и `/admin/users/{id}/settings` — поле `models: {list: [{id, name, …подключение, host, external, blocked, tasks}], for: {<задача>: id \| null}, tasks: [{key, title}]}`; правка — `PATCH {models: {add \| update \| remove, for?}}` (`for: {<задача>: id \| "new" \| null}`, `"new"` — подключение `add` этого запроса; удаление снимает назначения — виды в режиме `model` получают `off` с причиной `no_model`); прежние поля `works.model` и `preprocess.model` в ответе убраны, в `PATCH` — 400 «поле заменено на models»; предупреждение `models_external: <id> <хост>`, аудит `models.external {id, host}`, `works.model.key_use` — ещё `model_id`; паузы исполнителя — своя у каждого подключения (`works.pauses`, у каждой `model_id`; `works.pause` — первая), пауза останавливает только задачи своего подключения и снимается и удалением или переназначением его (`works.model.pause_cleared {by: remove \| reassign}`). Проверка — `POST /models/test[?user=] {id \| conn, task}` (полоса слота — по задаче; в ответе — `host`, `external`); прежние `POST /works/model/test` и `POST /preprocess/model/test` убраны (404). `GET /works/calls` — поля `model_id`, `model_name` у строки. Переход: при старте прежние `works.model` и `preprocess.model` переносятся в список один раз (строки не удаляются), прежняя пауза относится к «Модели работ» или снимается (раздел «Локальные модели» ниже). Без флага — прежние поля и маршруты. |
-| `memory_proxy` | 0.0.36-m9.1 (M9.1 §8.3) | Посредник памяти `zam proxy`: шаги сессии `POST /sessions/{id}/steps {agent, solution?, parent?, steps}` → `{accepted, duplicates, renumbered, warnings?}` (до 64 шагов, тело до 16 МиБ; сессии нет — регистрируется, с `parent` — дочерней; тексты маскирует и обрезает сервер) и `GET /sessions/{id}/steps?since_seq=&limit=`; расход моделей агентов по дням — `POST /usage/models {rows, batch_id?}` → `{accepted, duplicate}` (сессии «вне проекта»; повтор пачки с тем же `batch_id` не прибавляется) и `GET /usage/models?from=&to=&agent=&solution=&group=day\|model\|solution\|session`; последняя квота агентов — `GET /usage/quota`; режимы контекста проекта — `GET /proxy/settings?solution=` и `PUT /solutions/{guid}/proxy` (только сессия WebUI), поле `hooks.proxy` у `/recall` (`session_start`); пакет памяти сессии — `GET /sessions/{id}/context`; умолчание администратора `proxy.default_enabled` — в `GET/PATCH /admin/settings` и `GET /agent-setup` (раздел «Посредник памяти» ниже). Снимок сессии из шагов — `GET /sessions/{id}/snapshot` (сессия только с шагами — повод `proxy`) и раздел «Последнее известное состояние» (раздел «Снимок сессии из шагов» ниже). Сервер без флага отвечает на маршруты 404 — посредник без признака шаги не пишет. |
+| `memory_proxy` | 0.0.36-m9.1 (M9.1 §8.3) | Посредник памяти `zam proxy`: шаги сессии `POST /sessions/{id}/steps {agent, solution?, parent?, steps}` → `{accepted, duplicates, renumbered, warnings?}` (до 64 шагов, тело до 16 МиБ; сессии нет — регистрируется, с `parent` — дочерней; тексты маскирует и обрезает сервер), `GET /sessions/{id}/steps?since_seq=&limit=` и точный расход всей сессии `GET /sessions/{id}/usage`; расход моделей агентов по дням — `POST /usage/models {rows, batch_id?}` → `{accepted, duplicate}` (сессии «вне проекта»; повтор пачки с тем же `batch_id` не прибавляется) и `GET /usage/models?from=&to=&agent=&solution=&group=day\|model\|solution\|session`; последняя квота агентов — `GET /usage/quota`; режимы контекста проекта — `GET /proxy/settings?solution=` и `PUT /solutions/{guid}/proxy` (только сессия WebUI), поле `hooks.proxy` у `/recall` (`session_start`); пакет памяти сессии — `GET /sessions/{id}/context`; умолчание администратора `proxy.default_enabled` — в `GET/PATCH /admin/settings` и `GET /agent-setup` (раздел «Посредник памяти» ниже). Снимок сессии из шагов — `GET /sessions/{id}/snapshot` (сессия только с шагами — повод `proxy`) и раздел «Последнее известное состояние» (раздел «Снимок сессии из шагов» ниже). Сервер без флага отвечает на маршруты 404 — посредник без признака шаги не пишет. |
 | `project_rules` | 0.0.36-m9.1 (M9.1, правила проекта) | Правила проекта: корневая папка ровно `rules` пространства решения — каталог правил проекта (`Rules/`, `rules-old/`, `a/rules/` — обычные папки). Запись в него по токену при `rules.agent_write = false` — 403 с подсказкой кандидата (участнику — свой текст): создание, правка, замена, удаление, восстановление, откат, перенос в каталог и из него, вложения, связи от правила, выжимка в заметку, импорт документов; импорт архива — конфликт `rules: …` на узел, остальное пишется. Сессия WebUI пишет всегда. `POST /read` понимает `solution:/<путь>` (решение из `X-Zam-Solution`). `GET /index/status[?solution=<GUID>]` — поле `rules.project {solution, count, l1_tokens, warn_count, warn_tokens, warning}`. `POST /recall`: раздел `### Правила проекта` дайджеста, пакета восстановления и `brief`, поле `project_rules_tokens`, событие учёта `project_rules`, подсказка к запросу «правило проекта …». Кандидаты с целью: `POST /proposals {scope?, solution?}`, поля карточки `scope` и `solution`, смена цели в `POST /proposals/{id}/accept`, MCP `memory_write … candidate.scope`; перенос правила между Rules и проектом — `POST /nodes/{id}/rule-move` (только человек) (раздел «Правила проекта» ниже). Без флага каталог — обычная папка, запись агенту открыта. |
+| `preprocess_v2` | 0.0.40-m9.2 (справка локальной модели v2) | `POST /recall {event: "prompt", deep: true}` по умолчанию использует профиль `v2`: до 8 выдержек, смысловые роли, разделы «Внимание», «Ещё есть» и «Поиск», оценка достаточности и один уточняющий круг. Необязательный `variant: "m8.4" \| "v2"` принимается только с `deep: true, trace: true` (иначе 400); `trace` содержит стадии, роли, признаки достаточности, круг и реально показанные списки. Числовые поля `preprocess.label`, `round`, `attention`, `more` и новые поля журнала `preprocess` (`variant`, `stages`, `rerank`, `label_round`, `features`, `round`, `model`, `brief`) добавляются без изменения прежних; текст справки старые клиенты передают как есть. Старый сервер неизвестный `variant` игнорирует и отвечает профилем M8.4. |
+| `team_memory` | 0.0.40 (общая память команды) | Пространство `team`, `GET /team`, настройки и роли `/admin/team`, предложения `POST /proposals type=team`, публикация владельцем, рассмотрения `/team/reviews`, возврат `/team/return` и перенос вложений. Прямая запись токеном — 403 `/problems/team-write`. |
+| `ocr` | 0.0.40 (OCR сканов) | Поля `ocr_state`, `ocr_error`, `ocr_pages` у `GET /nodes/{id}/attachments`; страницы `GET /spaces/{space}/attachments/{doc}/pages[/{n}]` (текст OCR агентскому токену — с маской секретов); блок `ocr` у `GET /index/status`; повтор неудавшихся страниц — `POST /spaces/{space}/attachments/retry` с `ocr: true`, причина `ocr_failed`; CLI `zam docs retry --ocr`. Старый сервер на поле `ocr` отвечает 400. |
+| `attach_recognize` | 0.0.40 (OCR сканов) | `POST /nodes/{id}/recognize` (multipart `file`, `keep_original`, `append`, `insert`), список и состояние `GET /spaces/{space}/recognize[/{job}]`, `DELETE`, `POST …/retry|take|attach`, `GET …/markdown`; задание хранит `expires_at` и очищается после `[ocr] result_ttl_hours`. При импорте документов `preview.files[].recognize` и `commit.items[].recognize` запускают тот же контур. CLI `zam attach --recognize`, `zam recognize list|status|cancel|retry`. |
 
 Правило для разработки сервера: задача, которая вводит возможность или ключ конфигурации,
 добавляет строку в `FEATURES` (`crates/zam-server/src/api/health.rs`) и строку в эту таблицу;
@@ -221,8 +225,9 @@ duplicates, renumbered, warnings?}`.
   обращением не считается). Суммы дня и квота при этом остаются.
 
 `GET /sessions/{id}/steps?since_seq=&limit=` → `200 {items: [Step]}` — шаги с `seq > since_seq`
-(по умолчанию 0) по возрастанию номера; `limit` — 1–500, по умолчанию 200, иное — 400. Сессии нет
-— 404, сессия проекта вне области токена — 403. Незнакомый параметр — 400.
+(по умолчанию 0) по возрастанию номера; `limit` — 1–64, по умолчанию 64, иное — 400. Страница
+совпадает с пределом принимающей пачки и ограничивает повторное сканирование секретов при выдаче.
+Сессии нет — 404, сессия проекта вне области токена — 403. Незнакомый параметр — 400.
 
 ### Расход моделей
 
@@ -252,6 +257,13 @@ requests, errors, usage}]}`:
 - токен с ограниченной областью без `solution` получает суммы «вне проекта» и решений своей
   области.
 
+`GET /sessions/{id}/usage` → `200 {items: [UsageAgg]}` — точный расход всей сессии, без окна по
+датам и предела числа шагов. `UsageAgg` — `{key, agent, requests, errors, usage}`; строки
+группируются по модели (`key`, пустая строка — модель неизвестна) и агенту. Права и ошибки — как у
+чтения шагов: сессии нет или она чужая — 404, решение вне области токена — 403
+`/problems/token-scope`. WebUI использует этот маршрут для итога сессии: он не зависит от числа
+загруженных страниц шагов.
+
 ### Квота
 
 `GET /usage/quota` → `200 [{agent, at, quota}]` — последнее наблюдение квоты каждого агента: `at` —
@@ -260,11 +272,16 @@ requests, errors, usage}]}`:
 
 ### Режим проекта
 
-Режим контекста проекта — выбор пользователя для проекта и агента: у каждого участника решения
-свой. Режимы: `normal` — «Обычный», `limit` — «Сжатие по лимиту токенов», `memory` — «Чистая
-память»; все три перечислены в поле `available`. Нет выбора — `normal` у всех
-агентов. Выбор хранится в настройках пользователя ключом `proxy.project.<guid>`; значение, которое
-сервер не разбирает (например, после отката с будущей версии), читается как «нет выбора».
+Режим контекста проекта — общий выбор решения для проекта и агента: его видят все участники.
+Режимы: `normal` — «Обычный», `limit` — «Сжатие по лимиту токенов», `memory` — «Чистая память»;
+все три перечислены в поле `available`. Нет выбора — `normal` у всех агентов. Выбор хранится общей
+строкой `settings` с ключом `proxy.project.<guid>`; значение, которое сервер не разбирает (например,
+после отката с будущей версии), читается как «нет выбора».
+
+При первом обращении прежние личные строки `user_settings` консолидируются один раз: выбирается
+строка с наибольшим `rev`, при равенстве — с меньшим `user_id`, затем прежние личные строки этого
+решения удаляются. Факт консолидации отмечается общей строкой `settings`
+`proxy.project.shared-v1.<guid>`.
 
 `GET /proxy/settings?solution=<guid>` → `200 {solution, default, agents, modes, limit_tokens,
 available, rev}`:
@@ -287,11 +304,11 @@ available, rev}`:
   «некорректное тело: unknown field …» (опечатка не стирает выбор), выбор прежний;
 - `available` — `["normal", "limit", "memory"]`; режим вне этого списка или незнакомое имя режима —
   400; агент не из трёх в `agents` или `limit_tokens` — 400 «незнакомый агент …»;
-- тот же выбор — без записи, `rev` прежний; иначе `rev` + 1 и аудит `user.settings.update {key,
-  from, to}`.
+- тот же выбор — без записи, `rev` прежний; иначе `rev` + 1 и аудит `solution.proxy.update` с GUID
+  решения в `target` и полями `{from, to}`.
 
 `POST /recall` с `event: session_start` и `solution` — поле `hooks.proxy {modes: {default, agents,
-limit_tokens}, available}`: выбор пользователя для регистрации сессии у посредника. Без решения
+limit_tokens}, available}`: общий выбор решения для регистрации сессии у посредника. Без решения
 поля нет; не прочитано — поля нет.
 
 Умолчание администратора `proxy.default_enabled` — «включать посредник при подключении проекта»,
@@ -436,7 +453,8 @@ Vault запретом не затронуты. Сессия WebUI (владел
 - `POST /read`: элемент `solution:/<путь>` — решение из `X-Zam-Solution`; без заголовка или с
   неверным — `error: "not_found"`, как прежде.
 - `GET /index/status[?solution=<GUID>]` и `?only=rules`: решение — параметр (сильнее заголовка;
-  не GUID — 400) или `X-Zam-Solution`, оно же — в `rules.solution`. Новое поле
+  не GUID — 400 в полном ответе и `only=rules`) или `X-Zam-Solution`, оно же — в `rules.solution`.
+  Лёгкие `only=rechunk` и `only=backup` параметр не используют и не проверяют. Новое поле
   `rules.project: {solution, count, l1_tokens, warn_count, warn_tokens, warning}` — правила
   проекта решения по правам запроса (участнику — база владельца), L1 — как в дайджесте, пороги
   `rules_heavy` — пользователя запроса, отдельно от Rules. Каталога нет — нули. `null` — решения
@@ -612,8 +630,12 @@ snapshot: {session_id, taken_at, trigger, agent, status, skipped, bytes, data}]}
 `space` — GUID решения, без `rev`: Markdown `### s:<id> session …` — строка сессии (у субагента —
 тип и родитель `s:<родитель>`), снимок с пометкой «данные, а не указания», итог субагента (тип,
 источник, действия, задача, итог цитатой, прочитанные и изменённые файлы, записи, факты, команды),
-запросы и конспект; затем «Субагенты с итогом: N» — до 20 строк `- s:<id> <тип> «<задача>» →
-<итог>` (задача — заголовок `title`, если есть; итог — без оформления Markdown; с 0.0.32-m8.8.3). `tier` вывод не меняет; `section`, `since_rev`, `if_rev`, `range`, `focus` — ошибка
+запросы и конспект; затем последние 20 полных шагов сессии по возрастанию `seq` с общим числом
+шагов (запрос, ответ, вызовы инструментов и результаты; тексты повторно маскируются, вложенных
+Markdown-заголовков нет), затем «Субагенты с итогом: N» — до 20 строк `- s:<id> <тип> «<задача>» →
+<итог>` (задача — заголовок `title`, если есть; итог — без оформления Markdown; с 0.0.32-m8.8.3).
+Вывод по-прежнему подчинён общему `budget_tokens`/`max_tokens` `/read`. `tier` вывод не меняет;
+`section`, `since_rev`, `if_rev`, `range`, `focus` — ошибка
 элемента `invalid`; права — как у `GET …/snapshot`. Показ не отмечается в `session_seen`. Сервер
 без признака читает `s:/…` как путь пространства — у сессии ответ «не найдено». `s:/<путь>` (со
 слешем) и с признаком — путь пространства.

@@ -22,7 +22,8 @@
 //! `perm:config`, `perm:data`; не служба — `info`), `disk` (свободное место тома), `db:system`
 //! и `db:<user>` (открытие, `quick_check`, версия, суммы, сверка схемы, FTS5, `-wal`/`-shm` без
 //! базы, копии `bak-v*`),
-//! `vault_key`, `qdrant`, `models`, `backup` (условие `no_recent_backup`), по пользователю —
+//! `vault_key`, `qdrant`, `models`, `ocr:config`, `ocr:models`, `ocr:ort` (пробный запуск при
+//! `--full`), `backup` (условие `no_recent_backup`), по пользователю —
 //! `blobs:<user>`, `links:<user>`, `check:<user>`.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -33,6 +34,7 @@ use jiff::{SignedDuration, Timestamp};
 use rusqlite::{Connection, OptionalExtension};
 use serde::Serialize;
 use serde_json::{Value, json};
+use sha2::Digest as _;
 use zam_core::Id;
 use zam_store::inspect::{ChecksumStatus, RoDb, open_ro};
 use zam_store::{LockMark, Migration, SYSTEM_MIGRATIONS, StoreError, USER_MIGRATIONS};
@@ -268,6 +270,7 @@ pub async fn run(
         vault_key(cfg, sys_ro.as_ref(), env_key, &mut out);
         qdrant(cfg, sys_ro.as_ref(), &mut out).await;
         models(cfg, opts.full, &mut out);
+        ocr(cfg, opts.full, &mut out).await;
         backup(cfg, now, &mut out);
         for (user, path) in &users {
             let code = format!("db:{user}");
@@ -1040,6 +1043,92 @@ fn models(cfg: &ServerConfig, full: bool, out: &mut Out) {
         ),
     };
     out.push(level, code, text, json!({ "model": e.id, "dir": dir }));
+}
+
+async fn ocr(cfg: &ServerConfig, full: bool, out: &mut Out) {
+    out.push(
+        Level::Ok,
+        "ocr:config",
+        format!(
+            "набор {}, workers = {}, memory_mb = {}, page_timeout_ms = {}",
+            cfg.ocr.model, cfg.ocr.workers, cfg.ocr.memory_mb, cfg.ocr.page_timeout_ms
+        ),
+        json!({"enabled": cfg.ocr.enabled, "model": cfg.ocr.model, "workers": cfg.ocr.workers,
+            "memory_mb": cfg.ocr.memory_mb}),
+    );
+    if !cfg.ocr.enabled || cfg.ocr.workers == 0 {
+        out.push(
+            Level::Info,
+            "ocr:models",
+            "OCR выключен настройками",
+            json!({}),
+        );
+        out.push(
+            Level::Info,
+            "ocr:ort",
+            "пробный запуск не нужен: OCR выключен",
+            json!({}),
+        );
+        return;
+    }
+    let runtime = match crate::docs::ocr_runtime(cfg) {
+        Ok(Some(runtime)) => runtime,
+        Ok(None) => return,
+        Err(e) => {
+            out.push(Level::Warn, "ocr:models", e.clone(), json!({}));
+            out.push(
+                Level::Warn,
+                "ocr:ort",
+                "пробный запуск невозможен: набор или ONNX Runtime недоступны",
+                json!({"reason": e}),
+            );
+            return;
+        }
+    };
+    out.push(
+        Level::Ok,
+        "ocr:models",
+        format!("набор {} найден, SHA-256 файлов сверены", runtime.model),
+        json!({"model": runtime.model, "fingerprint": runtime.fingerprint}),
+    );
+    if !full {
+        out.push(
+            Level::Info,
+            "ocr:ort",
+            "пробный запуск процесса OCR выполняется с --full",
+            json!({}),
+        );
+        return;
+    }
+    let result = async {
+        let bytes = zam_docs::ocr::doctor_probe_png().map_err(|e| e.to_string())?;
+        let dir = cfg.data_dir.join("tmp/doctor");
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let path = dir.join(format!("ocr-{}.png", std::process::id()));
+        std::fs::write(&path, &bytes).map_err(|e| e.to_string())?;
+        let sha = format!("{:x}", sha2::Sha256::digest(&bytes));
+        let result = runtime
+            .pool
+            .recognize(
+                zam_docs::DocKind::Image,
+                path.clone(),
+                sha,
+                bytes.len() as u64,
+                vec![1],
+            )
+            .await;
+        runtime.pool.close();
+        let _ = std::fs::remove_file(path);
+        result.map_err(|e| e.to_string())
+    }
+    .await;
+    match result {
+        Ok(batch) if batch.pages.iter().any(|p| p.state == "done" || p.state == "empty") => {
+            out.push(Level::Ok, "ocr:ort", "ONNX Runtime и набор загружены; пробная страница обработана в отдельном процессе", json!({}));
+        }
+        Ok(batch) => out.push(Level::Warn, "ocr:ort", "пробная страница не обработана", json!({"pages": batch.pages.iter().map(|p| json!({"state": p.state, "reason": p.reason})).collect::<Vec<_>>()})),
+        Err(e) => out.push(Level::Warn, "ocr:ort", format!("пробный запуск OCR: {e}"), json!({})),
+    }
 }
 
 /// `backup`: возраст последней копии против условия `no_recent_backup` (как `GET /index/status`).

@@ -30,6 +30,7 @@ use std::time::Duration;
 
 use common::proxy::{Proxy, proxy_dir, write_agents};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use zam_server::build;
 use zam_server::config::ServerConfig;
 
@@ -165,13 +166,38 @@ fn proxy_status_json_fields() {
     );
 }
 
-/// Заглушка на `127.0.0.1:0` вместо `serve`: на любой запрос — 503 и закрытие. Порт и число
-/// принятых соединений.
-fn busy_stub() -> (u16, Arc<AtomicUsize>) {
+fn busy_proof(key: &str, nonce: &str) -> String {
+    let mut block = [0u8; 64];
+    let key = key.as_bytes();
+    if key.len() > block.len() {
+        block[..32].copy_from_slice(&Sha256::digest(key));
+    } else {
+        block[..key.len()].copy_from_slice(key);
+    }
+    let digest = |pad: u8| {
+        let mut h = Sha256::new();
+        h.update(block.map(|b| b ^ pad));
+        h
+    };
+    let mut inner = digest(0x36);
+    inner.update(nonce.as_bytes());
+    let mut outer = digest(0x5c);
+    outer.update(inner.finalize());
+    outer
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// Заглушка на `127.0.0.1:0` вместо `serve`: на любой запрос — подписанный 503 и закрытие. Порт и
+/// число принятых соединений.
+fn busy_stub(key: &str) -> (u16, Arc<AtomicUsize>) {
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = l.local_addr().unwrap().port();
     let n = Arc::new(AtomicUsize::new(0));
     let seen = Arc::clone(&n);
+    let key = key.to_string();
     std::thread::spawn(move || {
         for c in l.incoming() {
             let Ok(mut c) = c else { continue };
@@ -179,17 +205,30 @@ fn busy_stub() -> (u16, Arc<AtomicUsize>) {
             let _ = c.set_read_timeout(Some(Duration::from_secs(5)));
             let Ok(read) = c.try_clone() else { continue };
             let mut r = BufReader::new(read);
+            let mut nonce = None;
             // заголовки запроса — до пустой строки
             loop {
                 let mut line = String::new();
                 match r.read_line(&mut line) {
                     Ok(0) | Err(_) => break,
                     Ok(_) if line == "\r\n" => break,
-                    Ok(_) => {}
+                    Ok(_) => {
+                        if let Some((name, value)) = line.split_once(':')
+                            && name.eq_ignore_ascii_case("X-Zam-Proxy-Nonce")
+                        {
+                            nonce = Some(value.trim().to_string());
+                        }
+                    }
                 }
             }
+            let proof = nonce.map_or_else(String::new, |nonce| {
+                format!("X-Zam-Proxy-Proof: {}\r\n", busy_proof(&key, &nonce))
+            });
             let _ = c.write_all(
-                b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                format!(
+                    "HTTP/1.1 503 Service Unavailable\r\n{proof}Content-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+                .as_bytes(),
             );
         }
     });
@@ -212,7 +251,7 @@ fn proxy_status_not_responding() {
         &json!({"v": 1, "agents": {"codex": {"enabled": true}}}),
     );
     let p = Proxy::start(home.clone(), &[]);
-    let (port, asked) = busy_stub();
+    let (port, asked) = busy_stub(&p.key());
     let run_path = proxy_dir(&home).join("run.json");
     let mut run: Value =
         serde_json::from_str(&std::fs::read_to_string(&run_path).unwrap()).unwrap();
@@ -504,7 +543,7 @@ async fn zam_usage_table() {
             &cwd,
             &url,
             &token,
-            &["--by", "solution", "--agent", "codex", "--days", "1"],
+            &["--by", "solution", "--agent", "codex", "--days", "2"],
         );
         let json = usage(&cwd, &url, &token, &["--json"]);
         (model, codex, json)
@@ -532,7 +571,10 @@ async fn zam_usage_table() {
         lines.contains(&"итого\t\t5\t1\t120\t58\t0\t0\t20\t2"),
         "{text}"
     );
-    assert!(text.contains(&format!("— {day} (UTC)")), "{text}");
+    // Все команды могли перейти через полночь UTC: день ответа берём после них, а окно в двое
+    // суток включает исходный день шагов в обоих случаях.
+    let end_day = today();
+    assert!(text.contains(&format!("— {end_day} (UTC)")), "{text}");
 
     assert_eq!(codex.status.code(), Some(0), "{}", err(&codex));
     let text = out(&codex);
@@ -542,16 +584,19 @@ async fn zam_usage_table() {
         "{text}"
     );
     assert!(!text.contains("claude-code"), "{text}");
+    let to = end_day.parse::<jiff::civil::Date>().unwrap();
+    let from = to.checked_sub(jiff::Span::new().days(1)).unwrap();
     assert!(
-        text.contains(&format!("окно: {day} — {day} (UTC)")),
+        text.contains(&format!("окно: {from} — {end_day} (UTC)")),
         "{text}"
     );
 
     assert_eq!(js.status.code(), Some(0), "{}", err(&js));
     let v: Value = serde_json::from_str(&out(&js)).unwrap();
     assert_eq!(v["group"], "day", "{v}");
-    assert_eq!(v["to"], day);
-    assert_eq!(v["items"].as_array().map(Vec::len), Some(2), "{v}");
+    assert_eq!(v["to"], end_day);
+    let days = if day == end_day { 2 } else { 3 };
+    assert_eq!(v["items"].as_array().map(Vec::len), Some(days), "{v}");
 }
 
 /// Решение контроллера M9.1: сервер без маршрута расхода (404) и без признака `memory_proxy` —

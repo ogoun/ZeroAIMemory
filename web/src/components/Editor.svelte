@@ -10,6 +10,7 @@
   import '../doc.css';
   import { Dialog } from 'bits-ui';
   import { onMount, tick, untrack } from 'svelte';
+  import AttachDialog from './AttachDialog.svelte';
   import DiffView from './DiffView.svelte';
   import FormDialog from './FormDialog.svelte';
   import {
@@ -20,7 +21,6 @@
     needsCertaintyReason,
     renderPreview,
     replaceNode,
-    uploadBlob,
     type NodeInfo,
     type Preview,
   } from '../lib/api';
@@ -58,7 +58,7 @@
   let saved = '';
   let dirty = $state(false);
   let saving = $state(false);
-  let uploading = $state(false);
+  let attachDialog = $state<AttachDialog | null>(null);
   let error = $state('');
   let status = $state('');
   let preview = $state<Preview | null>(null);
@@ -315,57 +315,37 @@
     onclose();
   }
 
-  /** Markdown-ссылка на вложение: медиа — встраиванием `![…]`, остальное — ссылкой. */
-  function attachmentMarkdown(name: string, link: string, mime: string): string {
-    const alt = name.replace(/[\\[\]]/g, '\\$&');
-    const embed = /^(image|video|audio)\//i.test(mime);
-    return `${embed ? '!' : ''}[${alt}](${link})`;
-  }
+  let attachmentPos: number | null = null;
+  let attachmentCount = 0;
 
-  /** Очередь загрузок: вставки и сбросы во время загрузки ждут её конца. */
-  let uploadQueue: Promise<void> = Promise.resolve();
-
-  /** Кнопка, вставка из буфера, перетаскивание: файлы по очереди, по ссылке на строку. */
-  function attach(files: File[], pos: number | null): Promise<void> {
-    uploadQueue = uploadQueue.then(() => uploadAll(files, pos));
-    return uploadQueue;
-  }
-
-  async function uploadAll(files: File[], pos: number | null) {
-    if (!cm || !files.length) return;
-    uploading = true;
-    error = '';
-    let at = pos;
-    let first = true;
-    try {
-      for (const file of files) {
-        status = `Загрузка «${file.name}»…`;
-        try {
-          const b = await uploadBlob(user, node, file);
-          if (!cm) return;
-          const md = attachmentMarkdown(file.name, b.link, b.mime);
-          at = cm.insertAt(at, first ? md : cm.lineBreak() + md);
-          first = false;
-          status = `Файл «${file.name}» прикреплён`;
-        } catch (err) {
-          status = '';
-          if (expired(err)) return;
-          error =
-            err instanceof ApiError && err.status === 413
-              ? `Файл «${file.name}» не загружен: файл больше лимита.`
-              : `Файл «${file.name}» не загружен: ${messageOf(err)}`;
-        }
-      }
-    } finally {
-      uploading = false;
-    }
+  function attach(files: File[], pos: number | null) {
+    attachmentPos = pos;
+    attachmentCount = 0;
+    if (files.length) attachDialog?.show(files, pos);
   }
 
   function onfile(e: Event) {
     const input = e.currentTarget as HTMLInputElement;
-    const files = [...(input.files ?? [])];
+    attach([...(input.files ?? [])], null);
     input.value = '';
-    void attach(files, null);
+  }
+
+  function insertAttachment(text: string, _pos: number | null): number {
+    if (!cm) return 0;
+    const prefix = attachmentPos !== null && attachmentCount > 0 ? cm.lineBreak() : '';
+    attachmentPos = cm.insertAt(attachmentPos, prefix + text);
+    attachmentCount++;
+    return attachmentPos;
+  }
+
+  function recognized(marker: string, markdown: string, insertedRev: number | null) {
+    if (!cm) return;
+    cm.replaceMarker(marker, markdown);
+    saved = saved.replace(marker, markdown);
+    if (insertedRev !== null) rev = insertedRev;
+    dirty = isDirty();
+    status = markdown ? 'Распознанный текст вставлен' : 'Распознавание отменено';
+    schedulePreview(0);
   }
 
   // Предпросмотр: копирование кода; якорь этой же заметки — прокрутка внутри панели.
@@ -409,8 +389,8 @@
       {saving ? 'Сохранение…' : 'Сохранить'}
     </button>
     <button type="button" onclick={cancel}>Отмена</button>
-    <button type="button" onclick={() => fileInput?.click()} disabled={!ready || uploading}>
-      Прикрепить файл
+    <button type="button" onclick={() => fileInput?.click()} disabled={!ready}>
+      Прикрепить файлы
     </button>
     <input class="file" type="file" multiple bind:this={fileInput} onchange={onfile} tabindex="-1" aria-hidden="true" />
     <span class="state muted" role="status">
@@ -472,6 +452,17 @@
     </div>
   </div>
 </section>
+
+<AttachDialog
+  bind:this={attachDialog}
+  {user}
+  {space}
+  {node}
+  oninsert={insertAttachment}
+  onrecognized={recognized}
+  onerror={(message) => (error = message)}
+  {onexpired}
+/>
 
 <!-- окно открыто, пока есть конфликт: Esc и щелчок мимо закрывают его, только когда выбор не
      выполняется (`conflictBusy`), — иначе после неудачи ошибка и выбор были бы скрыты (привязка

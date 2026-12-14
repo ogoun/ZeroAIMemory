@@ -449,6 +449,7 @@ fn connect_root(
     let ctx = crate::cmd::connect_env(&common, pair, root, home).map_err(|e| e.msg)?;
     let mut client = ctx.client;
     client.set_retry(Retry::Off);
+    client.set_timeouts(crate::client::Timeouts::ProxyRecord);
     client.set_session(None);
     Ok(Target {
         client,
@@ -729,7 +730,8 @@ struct Recorder {
     no_config: HashSet<TargetKey>,
     /// Корни, у которых сервер сессии не совпал с сервером настроек (строка в журнале — одна);
     /// снимается, когда поиск нашёл другой адрес (настройки поправили).
-    mismatch: HashSet<TargetKey>,
+    /// Сервер, о несовпадении с которым уже записана строка, по ключу настроек.
+    mismatch: HashMap<TargetKey, String>,
     /// Серверы по адресу.
     servers: HashMap<String, Server>,
     /// Признак серверов ([`Features`]).
@@ -779,7 +781,7 @@ impl Recorder {
             features: servers.features,
             targets: HashMap::new(),
             no_config: HashSet::new(),
-            mismatch: HashSet::new(),
+            mismatch: HashMap::new(),
             servers: HashMap::new(),
             pending: BTreeMap::new(),
             usage: BTreeMap::new(),
@@ -967,7 +969,12 @@ impl Recorder {
         let stems: Vec<String> = self.deferred.keys().cloned().collect();
         for stem in stems {
             let wait = until.saturating_duration_since(Instant::now());
-            if !self.recording || !self.write_lines(&stem, Vec::new(), unix_now(), wait) {
+            let t = self
+                .deferred
+                .get(&stem)
+                .and_then(|lines| lines.first())
+                .map_or_else(unix_now, |line| spool::line_t(line.as_bytes()));
+            if !self.recording || !self.write_lines(&stem, Vec::new(), t, wait) {
                 break;
             }
         }
@@ -1016,7 +1023,7 @@ impl Recorder {
 
     /// Сервер и решение корня `root` для сервера сессии `want` (помнятся [`TARGET_TTL`] по
     /// [`Recorder::key`]); поиск — по настройкам, без сети. Сервер нашёлся — снимается строка
-    /// «не найден»; нашёлся другой адрес, чем прежде, — строка о несовпадении.
+    /// «не найден». Повтор строки о несовпадении контролируется по последнему адресу в `post`.
     fn target(
         &mut self,
         root: &Path,
@@ -1024,17 +1031,14 @@ impl Recorder {
         now: Instant,
     ) -> Result<Arc<Target>, String> {
         let key = self.key(root, want);
-        let before = match self.targets.get(&key) {
-            Some((t, r)) if now.duration_since(*t) < TARGET_TTL => return r.clone(),
-            Some((_, Ok(t))) => Some(t.client.base().to_string()),
-            _ => None,
-        };
+        if let Some((t, r)) = self.targets.get(&key)
+            && now.duration_since(*t) < TARGET_TTL
+        {
+            return r.clone();
+        }
         let r = (self.connect)(root, want).map(Arc::new);
-        if let Ok(t) = &r {
+        if r.is_ok() {
             self.no_config.remove(&key);
-            if before.as_deref() != Some(t.client.base()) {
-                self.mismatch.remove(&key);
-            }
         }
         self.targets.insert(key, (now, r.clone()));
         r
@@ -1137,7 +1141,7 @@ impl Recorder {
         if let Some(want) = want.filter(|_| check)
             && !same_server(want, &base)
         {
-            if self.mismatch.insert(key) {
+            if self.mismatch.get(&key).is_none_or(|old| old != &base) {
                 log(
                     &self.paths,
                     &format!(
@@ -1147,6 +1151,7 @@ impl Recorder {
                         root.display()
                     ),
                 );
+                self.mismatch.insert(key, base.clone());
             }
             return Sent::Mismatch;
         }
@@ -1456,22 +1461,51 @@ impl Recorder {
         true
     }
 
-    /// Строки `lines` файла `stem` ждут блокировки спула (решение контроллера M9.1). Ждущих больше
-    /// предела спула — окончательный сбой: все отброшены (`dropped`, строка в журнал).
+    /// Строки `lines` файла `stem` ждут блокировки спула (решение контроллера M9.1). Сверх предела
+    /// отбрасываются старейшие строки по времени записи, а не всё содержимое очереди.
     fn defer(&mut self, stem: &str, lines: Vec<String>) {
         self.deferred_bytes += bytes_of(&lines);
         self.deferred.insert(stem.to_string(), lines);
         if self.deferred_bytes > self.opts.spool_max {
-            let lost = self.drop_deferred();
+            let lost = self.trim_deferred();
             log(
                 &self.paths,
                 &format!(
                     "спул занят другим посредником, а ждущих строк больше {} байт: отброшено \
-                     записей — {lost}",
+                     старейших записей — {lost}",
                     self.opts.spool_max
                 ),
             );
         }
+    }
+
+    fn trim_deferred(&mut self) -> u64 {
+        let mut lost = 0;
+        while self.deferred_bytes > self.opts.spool_max {
+            let oldest = self
+                .deferred
+                .iter()
+                .filter_map(|(stem, lines)| {
+                    lines
+                        .first()
+                        .map(|line| (spool::line_t(line.as_bytes()), stem.clone()))
+                })
+                .min_by_key(|(t, _)| *t)
+                .map(|(_, stem)| stem);
+            let Some(stem) = oldest else { break };
+            let (line, empty) = {
+                let lines = self.deferred.get_mut(&stem).expect("строка найдена");
+                let line = lines.remove(0);
+                (line, lines.is_empty())
+            };
+            self.deferred_bytes = self.deferred_bytes.saturating_sub(line.len() as u64 + 1);
+            lost += line_records(line.as_bytes());
+            if empty {
+                self.deferred.remove(&stem);
+            }
+        }
+        self.stats.dropped.fetch_add(lost, Ordering::Relaxed);
+        lost
     }
 
     /// Отброшенные переполнением спула: счётчик и строка в журнал (не чаще [`TRIM_LOG_EVERY`]).
@@ -2000,6 +2034,7 @@ mod tests {
     fn step(seq: u64, prompt: &str) -> Step {
         Step {
             seq,
+            step_id: None,
             agent: "codex".to_string(),
             class: RequestClass::Main,
             sub_id: None,
@@ -2869,8 +2904,13 @@ mod tests {
         let home = tmp("proxy-record-mismatch");
         let stats = Arc::new(RecordStats::default());
         let found = Arc::new(Mutex::new("http://a.invalid".to_string()));
+        let fail = Arc::new(AtomicBool::new(false));
         let f2 = Arc::clone(&found);
+        let fail2 = Arc::clone(&fail);
         let connect: Connect = Box::new(move |_: &Path, _: Option<&str>| {
+            if fail2.load(Ordering::SeqCst) {
+                return Err("настройки временно не читаются".to_string());
+            }
             let mut client = Client::new(&f2.lock().unwrap(), "zam_test_token", None);
             client.set_retry(Retry::Off);
             Ok(Target {
@@ -2901,9 +2941,21 @@ mod tests {
             ));
         }
         assert_eq!(log_lines(&paths, "не сервер настроек"), 1);
+        // найден → временно не найден → тот же адрес: предупреждение не повторяется
+        fail.store(true, Ordering::SeqCst);
+        let failed_at = Instant::now() + TARGET_TTL + Duration::from_secs(1);
+        assert!(r.target(root, want, failed_at).is_err());
+        fail.store(false, Ordering::SeqCst);
+        let found_again = failed_at + TARGET_TTL + Duration::from_secs(1);
+        assert!(r.target(root, want, found_again).is_ok());
+        assert!(matches!(
+            r.post(root, want, true, "/x", &body),
+            Sent::Mismatch
+        ));
+        assert_eq!(log_lines(&paths, "не сервер настроек"), 1);
         // срок найденного вышел, настройки поправили: другой адрес — строка снова
         *found.lock().unwrap() = "http://c.invalid".to_string();
-        let later = Instant::now() + TARGET_TTL + Duration::from_secs(1);
+        let later = found_again + TARGET_TTL + Duration::from_secs(1);
         assert!(r.target(root, want, later).is_ok());
         assert!(matches!(
             r.post(root, want, true, "/x", &body),
@@ -3208,6 +3260,55 @@ mod tests {
         assert_eq!(count(&stats.dropped), 3);
         let log = std::fs::read_to_string(ProxyPaths::new(&home).log()).unwrap();
         assert_eq!(log.matches("не найден").count(), 1, "{log}");
+    }
+
+    /// Отложенные строки: переполнение отбрасывает старейшие, а повтор сохраняет их исходное время.
+    #[test]
+    fn deferred_trim_oldest_and_retry_keeps_time() {
+        let unit = |home: &Path, spool_max| {
+            let connect: Connect =
+                Box::new(|_: &Path, _: Option<&str>| Err("не задан адрес сервера".to_string()));
+            Recorder::new(
+                ProxyPaths::new(home),
+                home.to_path_buf(),
+                RecorderOpts {
+                    spool_max,
+                    ..RecorderOpts::default()
+                },
+                Arc::new(RecordStats::default()),
+                Servers {
+                    connect,
+                    env_url: None,
+                    features: Features::default(),
+                },
+            )
+        };
+        let line = |t| json!({"t": t}).to_string();
+        let all = vec![line(20), line(10), line(30)];
+        let home = tmp("proxy-record-deferred-trim");
+        let mut r = unit(&home, bytes_of(&all) - 1);
+        r.defer("b", vec![line(20)]);
+        r.defer("a", vec![line(10), line(30)]);
+        let mut left: Vec<u64> = r
+            .deferred
+            .values()
+            .flatten()
+            .map(|line| spool::line_t(line.as_bytes()))
+            .collect();
+        left.sort_unstable();
+        assert_eq!(left, vec![20, 30]);
+        assert_eq!(count(&r.stats.dropped), 1);
+
+        let home = tmp("proxy-record-deferred-time");
+        let mut r = unit(&home, 1024);
+        for (stem, t) in [("b", 10), ("a", 20)] {
+            let lines = vec![line(t)];
+            r.deferred_bytes += bytes_of(&lines);
+            r.deferred.insert(stem.to_string(), lines);
+        }
+        r.retry_deferred(Instant::now() + Duration::from_secs(1));
+        assert!(r.deferred.is_empty());
+        assert_eq!(r.spool.by_age(), vec!["b", "a"]);
     }
 
     /// Текст сбоя: значения в кавычках скрыты, переводы строк — пробелы, длина ограничена.

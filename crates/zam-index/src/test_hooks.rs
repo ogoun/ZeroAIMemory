@@ -100,6 +100,11 @@ impl DeleteFaults {
         self.state().attempts
     }
 
+    /// Попыток со взведённым сбоем, которые ещё не израсходованы.
+    pub fn left(&self) -> u32 {
+        self.state().left
+    }
+
     /// Попытка удаления: в журнал; взведённая — текст сбоя вместо запроса к Qdrant.
     pub(crate) fn attempt(&self) -> Option<String> {
         let mut s = self.state();

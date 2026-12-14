@@ -82,7 +82,7 @@ pub fn clean_sentence(s: &str) -> Option<String> {
 }
 
 /// Кандидаты в L0: предложения из [`TOP_CHUNKS`] листов, ближайших к `center`
-/// (по [`PER_CHUNK`] из каждого, в порядке текста), без повторов (перекрытие чанков),
+/// (по `PER_CHUNK` из каждого, в порядке текста), без повторов (перекрытие чанков),
 /// не больше [`MAX_CANDIDATES`].
 pub fn candidate_sentences(chunks: &[(&str, &[f32])], center: &[f32]) -> Vec<String> {
     let mut order: Vec<usize> = (0..chunks.len()).collect();

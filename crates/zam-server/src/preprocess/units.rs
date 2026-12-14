@@ -16,19 +16,107 @@ pub enum UnitKind {
     Code,
 }
 
-/// Единица текста: номер (с 1), диапазон байт в тексте, вид и путь заголовков над ней.
+/// Смысловая роль раздела, нужная отбору ответа на запрос.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum UnitRole {
+    Answer,
+    Symptom,
+    #[default]
+    Other,
+}
+
+const ANSWER_LABELS: &[&str] = &[
+    "как правильно",
+    "как надо",
+    "как делать",
+    "как избежать",
+    "решение",
+    "исправление",
+    "что делать",
+    "обход",
+    "правило",
+    "вывод",
+    "итог",
+    "ответ",
+    "рекомендация",
+    "fix",
+    "solution",
+    "workaround",
+    "resolution",
+    "rule",
+    "how to",
+    "answer",
+];
+const SYMPTOM_LABELS: &[&str] = &[
+    "симптом",
+    "симптомы",
+    "причина",
+    "контекст",
+    "проблема",
+    "symptom",
+    "cause",
+    "context",
+    "problem",
+];
+
+pub fn role(label: &str) -> UnitRole {
+    let label = label.trim().to_lowercase().replace('ё', "е");
+    if ANSWER_LABELS.iter().any(|prefix| label.starts_with(prefix)) {
+        UnitRole::Answer
+    } else if SYMPTOM_LABELS
+        .iter()
+        .any(|prefix| label.starts_with(prefix))
+    {
+        UnitRole::Symptom
+    } else {
+        UnitRole::Other
+    }
+}
+
+fn short_label(label: &str) -> String {
+    label
+        .split(['.', ':', '('])
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .trim_matches('*')
+        .trim()
+        .to_string()
+}
+
+fn bold_label(t: &str) -> Option<String> {
+    let rest = t.strip_prefix("**")?;
+    let end = rest.find("**")?;
+    let label = short_label(&rest[..end]);
+    (!label.is_empty()).then_some(label)
+}
+
+/// Единица текста: номер (с 1), диапазон байт в тексте, вид, путь и метка раздела над ней.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Unit {
     pub n: usize,
     pub range: Range<usize>,
     pub kind: UnitKind,
     pub path: String,
+    pub label: String,
+    pub role: UnitRole,
 }
 
 impl Unit {
     pub fn text<'a>(&self, src: &'a str) -> &'a str {
         &src[self.range.clone()]
     }
+
+    pub fn is_label_only(&self, src: &str) -> bool {
+        label_only(self.text(src), &self.label)
+    }
+}
+
+pub fn label_only(text: &str, label: &str) -> bool {
+    let plain = text
+        .trim()
+        .trim_matches(|c| matches!(c, '*' | '_' | '#' | ' ' | ':' | '.'));
+    plain.is_empty() || plain == label.trim()
 }
 
 /// Сокращения, после точки которых предложение не кончается (сравнение без регистра).
@@ -138,17 +226,41 @@ fn word_before(s: &str, i: usize) -> &str {
     &head[start..]
 }
 
+/// Байты внутри пар обратных кавычек на одной строке. Незакрытая кавычка не создаёт диапазон.
+fn inline_code(s: &str) -> Vec<bool> {
+    let mut protected = vec![false; s.len()];
+    for line in s.split_inclusive('\n') {
+        let base = line.as_ptr() as usize - s.as_ptr() as usize;
+        let mut rest = line;
+        let mut offset = 0;
+        while let Some(open) = rest.find('`') {
+            let after = &rest[open + 1..];
+            let Some(close) = after.find('`') else {
+                break;
+            };
+            let start = base + offset + open;
+            let end = start + 1 + close + 1;
+            protected[start..end].fill(true);
+            let used = open + 1 + close + 1;
+            offset += used;
+            rest = &rest[used..];
+        }
+    }
+    protected
+}
+
 /// Границы предложений абзаца `range`: после `.`, `!`, `?`, `…` (и закрывающих кавычек и
 /// скобок), за которыми пробел и заглавная буква, цифра или открывающая кавычка/скобка; точка
-/// после сокращения или одной буквы — не граница.
+/// после сокращения или одной буквы — не граница. Внутри пар backticks границ нет.
 fn sentences(text: &str, range: Range<usize>, out: &mut Vec<Range<usize>>) {
     let s = &text[range.clone()];
     let chars: Vec<(usize, char)> = s.char_indices().collect();
+    let code = inline_code(s);
     let mut start = 0usize;
     let mut k = 0usize;
     while k < chars.len() {
         let (i, c) = chars[k];
-        if matches!(c, '.' | '!' | '?' | '…') {
+        if matches!(c, '.' | '!' | '?' | '…') && !code.get(i).copied().unwrap_or(false) {
             // закрывающие кавычки и скобки — часть предложения
             let mut e = k + 1;
             while e < chars.len() && matches!(chars[e].1, '"' | '»' | ')' | '\'' | '”' | '’') {
@@ -201,11 +313,14 @@ pub fn split(text: &str) -> Vec<Unit> {
     };
     let push = |out: &mut Vec<Unit>, r: Range<usize>, kind: UnitKind, p: &str| {
         let n = out.len() + 1;
+        let label = short_label(p.rsplit(" › ").next().unwrap_or_default());
         out.push(Unit {
             n,
             range: r,
             kind,
             path: p.to_string(),
+            role: role(&label),
+            label,
         });
     };
     let mut i = 0;
@@ -269,8 +384,14 @@ pub fn split(text: &str) -> Vec<Unit> {
         }
         let mut rs = Vec::new();
         sentences(text, s..ls[j - 1].1, &mut rs);
+        let bold = bold_label(t);
         for r in rs {
             push(&mut out, r, UnitKind::Sentence, &p);
+            if let Some(label) = &bold {
+                let unit = out.last_mut().expect("только что добавлена единица");
+                unit.label = label.clone();
+                unit.role = role(label);
+            }
         }
         i = j;
     }
@@ -335,5 +456,46 @@ mod tests {
         assert_eq!(u[2].1, "Второе\nпредложение тут.");
         assert!(split("").is_empty());
         assert!(split("\n\n  \n").is_empty());
+    }
+
+    #[test]
+    fn paired_backticks_protect_sentence_edges() {
+        let paired =
+            split("Вызови `CAST(? AS INTEGER)` и `foo? Bar` здесь. Следующее предложение.");
+        assert_eq!(paired.len(), 2, "{paired:#?}");
+        assert!(
+            paired[0]
+                .text("Вызови `CAST(? AS INTEGER)` и `foo? Bar` здесь. Следующее предложение.")
+                .contains("foo? Bar")
+        );
+        let plain = split("Вызови CAST(? AS INTEGER) здесь. Следующее предложение.");
+        assert!(plain.len() >= 3, "{plain:#?}");
+        let unclosed = split("Вызови `foo? Bar без закрытия. Следующее предложение.");
+        assert_eq!(unclosed.len(), 3, "{unclosed:#?}");
+    }
+
+    #[test]
+    fn label_only_answer() {
+        let src = "**Что делать:**\n\n- откат мутации — `git checkout -- <файл>`;";
+        let units = split(src);
+        assert!(units[0].is_label_only(src));
+        assert!(!units[1].is_label_only(src));
+    }
+
+    #[test]
+    fn labels_and_roles() {
+        let src = "# Контекст задачи\n\nВводная строка.\n\n## Решение (a61175e)\n\nПервая строка.\n\n**Как правильно.** Делай так.\n\n**Причина:** Было иначе.";
+        let units = split(src);
+        assert_eq!(units[0].label, "Контекст задачи");
+        assert_eq!(units[0].role, UnitRole::Symptom);
+        assert_eq!(units[1].label, "Решение");
+        assert_eq!(units[1].role, UnitRole::Answer);
+        assert_eq!(units[2].label, "Как правильно");
+        assert_eq!(units[2].role, UnitRole::Answer);
+        assert_eq!(units[3].label, "Причина");
+        assert_eq!(units[3].role, UnitRole::Symptom);
+        assert_eq!(role("Workaround для Windows"), UnitRole::Answer);
+        assert_eq!(role("Проблема с сетью"), UnitRole::Symptom);
+        assert_eq!(role("Прочее"), UnitRole::Other);
     }
 }

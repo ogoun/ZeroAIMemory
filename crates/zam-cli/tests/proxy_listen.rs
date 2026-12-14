@@ -14,7 +14,7 @@ use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant};
 
 use common::proxy::{IO_WAIT, Proxy, READY_WAIT, write_agents};
-use common::upstream::{Scripted, sha256_hex, upstream};
+use common::upstream::{Scripted, SeenReqs, sha256_hex, upstream};
 use serde_json::{Value, json};
 
 /// Предел соединений посредника (§10.1).
@@ -23,6 +23,26 @@ const MAX_CONN: usize = 256;
 /// Посредник в новой песочнице `name` с дополнительными аргументами `extra`.
 fn start(name: &str, extra: &[&str]) -> Proxy {
     Proxy::start(common::sandbox("proxy-listen", name), extra)
+}
+
+/// Посредник с Claude Code, направленным на заглушку API.
+fn routed(name: &str, script: Scripted) -> (Proxy, SeenReqs) {
+    let (base, seen) = upstream(vec![script]);
+    let home = common::sandbox("proxy-listen", name);
+    write_agents(
+        &home,
+        &json!({"v": 1, "agents": {"claude-code": {"enabled": true, "upstream": base}}}),
+    );
+    (Proxy::start(home, &[]), seen)
+}
+
+fn ok_json() -> Scripted {
+    Scripted {
+        status: 200,
+        headers: vec![("Content-Type".into(), "application/json".into())],
+        chunks: vec![(br#"{"ok":true}"#.to_vec(), Duration::ZERO)],
+        content_length: true,
+    }
 }
 
 impl Proxy {
@@ -145,6 +165,10 @@ fn proxy_keepalive_two_requests() {
     let key = p.key();
     let mut c = p.conn();
     for i in 0..2 {
+        if i == 1 {
+            // Больше IDLE_POLL (250 мс): keep-alive не должен завершаться на проверке drain.
+            std::thread::sleep(Duration::from_millis(400));
+        }
         let (status, body) = c.get("/_zam/health", Some(&key));
         assert_eq!(status, 200, "запрос {i}: {body}");
         assert!(body.contains("\"zam\":\"proxy\""), "{body}");
@@ -155,6 +179,77 @@ fn proxy_keepalive_two_requests() {
     assert_eq!(v["connections_total"], 1, "{body}");
     assert_eq!(v["connections"], 1, "{body}");
     assert_eq!(v["requests"], 3, "{body}");
+}
+
+/// Chunked-тело запроса собирается по границам кусков и передаётся вверх без потерь; следующий
+/// запрос по тому же соединению тоже обслуживается.
+#[test]
+fn proxy_chunked_request_keepalive() {
+    let (p, seen) = routed("chunked-request", ok_json());
+    let key = p.key();
+    let mut c = p.conn();
+    write!(
+        c.w,
+        "POST /k/{key}/claude/v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\n\
+         Transfer-Encoding: chunked\r\n\r\n1\r\n{{\r\n1\r\n}}\r\n0\r\n\r\n"
+    )
+    .unwrap();
+    let (status, body) = c.response().unwrap();
+    assert_eq!(status, 200, "{body}");
+    let (status, body) = c.get("/_zam/health", Some(&key));
+    assert_eq!(status, 200, "{body}");
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert_eq!(seen[0].body, b"{}");
+}
+
+/// `Expect: 100-continue`: сначала промежуточный 100 без тела, затем клиент шлёт тело и получает
+/// окончательный ответ; вверх ушло именно тело после continue.
+#[test]
+fn proxy_expect_100_continue() {
+    let (p, seen) = routed("expect-continue", ok_json());
+    let key = p.key();
+    let mut c = p.conn();
+    write!(
+        c.w,
+        "POST /k/{key}/claude/v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\n\
+         Expect: 100-continue\r\nContent-Length: 2\r\n\r\n"
+    )
+    .unwrap();
+    let (status, body) = c.response().unwrap();
+    assert_eq!(status, 100, "{body}");
+    assert!(body.is_empty(), "{body}");
+    c.w.write_all(b"{}").unwrap();
+    let (status, body) = c.response().unwrap();
+    assert_eq!(status, 200, "{body}");
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert_eq!(seen[0].body, b"{}");
+}
+
+/// Drain во время незавершённого запроса закрывает приём: управляющий запрос завершается,
+/// незаконченное соединение закрывается без фиктивного ответа, процесс выходит с кодом 0.
+#[test]
+fn proxy_drain_mid_request_closes_connection() {
+    let mut p = start("drain-mid-request", &[]);
+    let key = p.key();
+    let s = TcpStream::connect(("127.0.0.1", p.port)).unwrap();
+    s.set_read_timeout(Some(IO_WAIT)).unwrap();
+    let mut w = s.try_clone().unwrap();
+    write!(
+        w,
+        "POST /k/{key}/claude/v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\n\
+         Content-Length: 100\r\n\r\n{{"
+    )
+    .unwrap();
+    let (status, body) = p.conn().send("POST", "/_zam/drain", Some(&key)).unwrap();
+    assert_eq!(status, 202, "{body}");
+    let mut rest = Vec::new();
+    let mut r = BufReader::new(s);
+    r.read_to_end(&mut rest).unwrap();
+    assert!(rest.is_empty(), "{}", String::from_utf8_lossy(&rest));
+    drop(w);
+    assert_eq!(p.exit_code(), Some(0), "{}", p.stderr());
 }
 
 /// Отправить `head` и вслед `tail` байт мусора в отдельном потоке (посредник их не читает) и

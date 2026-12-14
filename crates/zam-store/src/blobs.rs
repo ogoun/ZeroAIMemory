@@ -151,6 +151,64 @@ impl BlobStore {
         res
     }
 
+    /// Копирует неизменяемый блоб другого пользователя, предпочитая hard link; на другой файловой
+    /// системе использует обычную потоковую запись. Источник и результат сверяются с `sha256`.
+    pub async fn copy_from(
+        &self,
+        source: &BlobStore,
+        sha256: &str,
+        limit: u64,
+    ) -> Result<(String, u64), StoreError> {
+        self.copy_from_using(source, sha256, limit, |from, to| {
+            std::fs::hard_link(from, to)
+        })
+        .await
+    }
+
+    async fn copy_from_using<F>(
+        &self,
+        source: &BlobStore,
+        sha256: &str,
+        limit: u64,
+        link: F,
+    ) -> Result<(String, u64), StoreError>
+    where
+        F: FnOnce(&Path, &Path) -> std::io::Result<()> + Send + 'static,
+    {
+        let source_path = source.path_of(sha256);
+        let target = self.clone();
+        let sha = sha256.to_string();
+        tokio::task::spawn_blocking(move || {
+            let size = std::fs::metadata(&source_path)?.len();
+            if size > limit {
+                return Err(StoreError::BadInput("too large".into()));
+            }
+            if file_sha256(&source_path)? != sha {
+                return Err(StoreError::BadInput("attachment changed".into()));
+            }
+            let target_path = target.path_of(&sha);
+            let dir = target_path
+                .parent()
+                .ok_or_else(|| StoreError::BadInput("путь блоба без каталога".into()))?;
+            zam_core::fsx::create_dir_all_synced(dir)?;
+            match link(&source_path, &target_path) {
+                Ok(()) => {
+                    zam_core::fsx::sync_dir(dir)?;
+                    touch_logged(&target_path);
+                    return Ok((sha, size));
+                }
+                Err(_) if file_sha256(&target_path).is_ok_and(|h| h == sha) => {
+                    touch_logged(&target_path);
+                    return Ok((sha, size));
+                }
+                Err(_) => {}
+            }
+            target.put_blocking(std::fs::File::open(&source_path)?, limit)
+        })
+        .await
+        .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?
+    }
+
     async fn write_part<R: AsyncRead + Unpin>(
         &self,
         mut r: R,
@@ -584,5 +642,78 @@ mod tests {
         assert!(is_sha256(&"0f".repeat(32)));
         assert!(!is_sha256(&"0F".repeat(32)));
         assert!(!is_sha256(&"0f".repeat(31)));
+    }
+
+    fn copy_stores(name: &str) -> (PathBuf, BlobStore, BlobStore) {
+        let root = PathBuf::from("target/test-tmp")
+            .join(format!("team-blob-copy-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        (
+            root.clone(),
+            BlobStore::new(&root, Id::new()),
+            BlobStore::new(&root, Id::new()),
+        )
+    }
+
+    #[tokio::test]
+    async fn copy_from_falls_back_and_verifies_sha() {
+        let (root, source, target) = copy_stores("fallback");
+        let body = b"team file copy fallback";
+        let (sha, _) = source.put_blocking(&body[..], 1024).unwrap();
+        let copied = target
+            .copy_from_using(&source, &sha, 1024, |_, _| {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "forced",
+                ))
+            })
+            .await
+            .unwrap();
+        assert_eq!(copied.0, sha);
+        assert_eq!(std::fs::read(target.path_of(&sha)).unwrap(), body);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    #[ignore = "пишет 3 ГиБ; приёмочный замер — в release на свободном диске"]
+    async fn team_copy_1gib_benchmark() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let (root, source, linked) = copy_stores("1gib");
+        let copied = BlobStore::new(&root, Id::new());
+        let (sha, _) = source
+            .put_blocking(std::io::Read::take(std::io::repeat(0x5a), GIB), GIB)
+            .unwrap();
+        let before = fs4::available_space(&root).unwrap();
+        let started = std::time::Instant::now();
+        linked.copy_from(&source, &sha, GIB).await.unwrap();
+        let linked_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let after_link = fs4::available_space(&root).unwrap();
+        let started = std::time::Instant::now();
+        copied
+            .copy_from_using(&source, &sha, GIB, |_, _| {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "forced",
+                ))
+            })
+            .await
+            .unwrap();
+        let copy_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let after_copy = fs4::available_space(&root).unwrap();
+        let linked_free_delta = before as i128 - after_link as i128;
+        let copy_free_delta = after_link as i128 - after_copy as i128;
+        println!(
+            "TEAM_COPY_1GIB linked_ms={linked_ms:.1} copy_ms={copy_ms:.1} linked_free_delta={linked_free_delta} copy_free_delta={copy_free_delta}",
+        );
+        assert!(linked_ms < 1000.0, "жёсткая ссылка: {linked_ms:.1} мс");
+        assert!(
+            linked_free_delta < 16 * 1024 * 1024,
+            "жёсткая ссылка заняла {linked_free_delta} байт"
+        );
+        assert!(
+            copy_free_delta >= i128::from(GIB),
+            "копия заняла только {copy_free_delta} байт"
+        );
+        let _ = std::fs::remove_dir_all(root);
     }
 }

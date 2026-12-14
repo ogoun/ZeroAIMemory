@@ -51,6 +51,30 @@ pub enum ApiError {
         detail: String,
         guid: Option<SolutionGuid>,
     },
+    /// 409 `/problems/team-disabled`: администратор ещё не включил общую память команды.
+    #[error(
+        "общая память команды выключена — её включает администратор (WebUI, «Администрирование» → «Команда»)"
+    )]
+    TeamDisabled,
+    /// 403 `/problems/team-role`: роль не даёт предлагать записи команде.
+    #[error(
+        "ваша роль в команде — «{0}»: предлагать в общее может роль «предлагает» (её выдаёт администратор)"
+    )]
+    TeamRole(&'static str),
+    /// 403 `/problems/team-write`: агент предлагает запись, но не пишет в базу команды напрямую.
+    #[error(
+        "в знания команды агент не пишет: предложите — memory_update_entry {{id, action: \"share\", reason}} (CLI — zam team share); решает человек"
+    )]
+    TeamWrite,
+    /// 422 `/problems/team-private`: явная пометка «личное» запрещает перенос.
+    #[error("помечено «личное» — в общее не переносится; снимите пометку, если это ошибка")]
+    TeamPrivate,
+    /// 409 `/problems/team-reviews-full`: очередь модератора достигла 200 рассмотрений.
+    #[error("у модератора уже 200 предложений — дождитесь его решения")]
+    TeamReviewsFull,
+    /// 413 `code: share_too_large`: вложения заметки превышают общий предел переноса.
+    #[error("вложения заметки больше предела переноса {limit} байт")]
+    TeamShareTooLarge { limit: u64 },
     #[error("ресурс не найден")]
     NotFound,
     /// 400 `/problems/session-required` (M6 §8а): запись снимка сессии без явной сессии —
@@ -186,6 +210,12 @@ pub enum ApiError {
     PreconditionRequired(String),
     #[error("{0}")]
     Unprocessable(String),
+    /// 422 с машинным `code` и дополнительными полями.
+    #[error("{detail}")]
+    UnprocessableWith {
+        detail: String,
+        extra: serde_json::Map<String, Value>,
+    },
     /// 422 `/problems/locator-invalid` (M5 §4): `locator` в `/read` неверного формата или у цели
     /// без документа (заметка, запись журнала).
     #[error("{0}")]
@@ -320,6 +350,24 @@ impl ApiError {
             ApiError::TokenScope { .. } => {
                 (StatusCode::FORBIDDEN, "/problems/token-scope", "Forbidden")
             }
+            ApiError::TeamDisabled => (StatusCode::CONFLICT, "/problems/team-disabled", "Conflict"),
+            ApiError::TeamRole(_) => (StatusCode::FORBIDDEN, "/problems/team-role", "Forbidden"),
+            ApiError::TeamWrite => (StatusCode::FORBIDDEN, "/problems/team-write", "Forbidden"),
+            ApiError::TeamPrivate => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "/problems/team-private",
+                "Unprocessable Entity",
+            ),
+            ApiError::TeamReviewsFull => (
+                StatusCode::CONFLICT,
+                "/problems/team-reviews-full",
+                "Conflict",
+            ),
+            ApiError::TeamShareTooLarge { .. } => (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "/problems/too-large",
+                "Payload Too Large",
+            ),
             ApiError::NotFound => (StatusCode::NOT_FOUND, "about:blank", "Not Found"),
             ApiError::SessionRequired(_) => (
                 StatusCode::BAD_REQUEST,
@@ -455,7 +503,7 @@ impl ApiError {
                 "/problems/precondition-required",
                 "Precondition Required",
             ),
-            ApiError::Unprocessable(_) => (
+            ApiError::Unprocessable(_) | ApiError::UnprocessableWith { .. } => (
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "/problems/unprocessable",
                 "Unprocessable Content",
@@ -606,7 +654,9 @@ impl IntoResponse for ApiError {
             "detail": self.to_string(),
         });
         if let (
-            ApiError::Conflict { extra, .. } | ApiError::PossibleDuplicate { extra, .. },
+            ApiError::Conflict { extra, .. }
+            | ApiError::PossibleDuplicate { extra, .. }
+            | ApiError::UnprocessableWith { extra, .. },
             Value::Object(o),
         ) = (&self, &mut body)
         {
@@ -676,6 +726,13 @@ impl IntoResponse for ApiError {
         ) = (&self, &mut body)
         {
             o.insert("agent_solution_id".into(), json!(guid));
+        }
+        if let (ApiError::TeamRole(role), Value::Object(o)) = (&self, &mut body) {
+            o.insert("role".into(), json!(role));
+        }
+        if let (ApiError::TeamShareTooLarge { limit }, Value::Object(o)) = (&self, &mut body) {
+            o.insert("code".into(), json!("share_too_large"));
+            o.insert("limit".into(), json!(limit));
         }
         let mut resp = (status, Json(body)).into_response();
         let h = resp.headers_mut();

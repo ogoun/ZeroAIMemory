@@ -137,7 +137,7 @@ pub async fn settled(db: &Db, kind: WorkKind) -> Result<Sifted, StoreError> {
             s.pairs
                 .extend(zam_store::works::accepted_refs(db, kind).await?);
         }
-        WorkKind::Probes | WorkKind::Rules | WorkKind::Explain => {}
+        WorkKind::Probes | WorkKind::Rules | WorkKind::Explain | WorkKind::Team => {}
     }
     Ok(s)
 }
@@ -219,6 +219,7 @@ pub fn space_kinds(kind: WorkKind) -> &'static [SpaceKind] {
         WorkKind::Probes => &[SpaceKind::Solution, SpaceKind::Knowledge, SpaceKind::Rules],
         WorkKind::Rules => &[SpaceKind::Rules],
         WorkKind::Tidy => &[SpaceKind::Solution, SpaceKind::Knowledge],
+        WorkKind::Team => &[SpaceKind::Knowledge],
         // пространство предложения: уборки — решение или Knowledge, кандидата в Rules — Rules
         WorkKind::Explain => &[SpaceKind::Solution, SpaceKind::Knowledge, SpaceKind::Rules],
         #[cfg(feature = "test-hooks")]
@@ -237,6 +238,8 @@ pub fn label(kind: WorkKind, lang: Lang) -> &'static str {
         (WorkKind::Tidy, Lang::En) => "tidy",
         (WorkKind::Explain, Lang::Ru) => "объяснения",
         (WorkKind::Explain, Lang::En) => "explanations",
+        (WorkKind::Team, Lang::Ru) => "команда",
+        (WorkKind::Team, Lang::En) => "team",
         #[cfg(feature = "test-hooks")]
         (WorkKind::Echo, _) => "echo",
     }
@@ -260,6 +263,7 @@ pub async fn collect(
         WorkKind::Probes => super::probes::collect(ctx, user, space, limit, exclude).await,
         WorkKind::Rules => super::rules::collect(ctx, user, space, limit, exclude).await,
         WorkKind::Tidy => super::tidy::collect(ctx, user, space, limit, sifted).await,
+        WorkKind::Team => super::team::collect(ctx, user, space, limit, exclude).await,
         // сборщика нет: работу ставит кнопка «Объяснить» (M7.7 §13.4)
         WorkKind::Explain => Ok(Vec::new()),
         #[cfg(feature = "test-hooks")]
@@ -276,6 +280,7 @@ pub fn instruction(kind: WorkKind, lang: Lang) -> &'static str {
         (WorkKind::Rules, lang) => super::rules::instruction(lang),
         (WorkKind::Tidy, lang) => super::tidy::instruction(lang),
         (WorkKind::Explain, lang) => super::explain::instruction(lang),
+        (WorkKind::Team, lang) => super::team::instruction(lang),
         #[cfg(feature = "test-hooks")]
         (WorkKind::Echo, Lang::Ru) => {
             "Тестовый вид echo: для каждой записи верни элемент {n, text} — text: заголовок \
@@ -297,6 +302,7 @@ pub fn schema(kind: WorkKind) -> &'static str {
         WorkKind::Rules => super::rules::SCHEMA,
         WorkKind::Tidy => super::tidy::SCHEMA,
         WorkKind::Explain => super::explain::SCHEMA,
+        WorkKind::Team => super::team::SCHEMA,
         #[cfg(feature = "test-hooks")]
         WorkKind::Echo => r#"{"items": [{"n": 1, "text": "…"}], "skip": "<причина>"?}"#,
     }
@@ -321,6 +327,7 @@ pub async fn accept_item(
         WorkKind::Rules => super::rules::accept(ctx, n, item, prior).await,
         WorkKind::Tidy => super::tidy::accept(ctx, n, item).await,
         WorkKind::Explain => super::explain::accept(ctx, n, item),
+        WorkKind::Team => super::team::accept(ctx, n, item, prior).await,
         #[cfg(feature = "test-hooks")]
         WorkKind::Echo => echo::accept(ctx, n, item).await,
     }
@@ -356,6 +363,9 @@ pub fn kept_item(rows: &[ItemWrite]) -> Value {
         Some(ItemWrite::Explain { explanation, .. }) => {
             serde_json::json!({"explanation": explanation})
         }
+        Some(ItemWrite::Team { reason, .. }) => {
+            serde_json::json!({"share": {"reason": reason}})
+        }
         #[cfg(feature = "test-hooks")]
         Some(ItemWrite::Echo { text, .. }) => serde_json::json!({"text": text}),
         Some(ItemWrite::RuleSkip { .. }) | None => serde_json::json!({}),
@@ -375,6 +385,7 @@ pub fn skip_writes(
     match kind {
         WorkKind::Rules => super::rules::skip(ctx, item, why),
         WorkKind::Tidy => super::tidy::skip(ctx, item, why),
+        WorkKind::Team => super::team::skip(ctx, item, why),
         WorkKind::Probes | WorkKind::Explain => Vec::new(),
         #[cfg(feature = "test-hooks")]
         WorkKind::Echo => Vec::new(),
@@ -397,7 +408,7 @@ pub async fn context(
             let projects = super::rules::item_projects(db, items).await?;
             super::rules::context(db, space, &projects, budget).await
         }
-        WorkKind::Probes | WorkKind::Tidy | WorkKind::Explain => Ok(None),
+        WorkKind::Probes | WorkKind::Tidy | WorkKind::Explain | WorkKind::Team => Ok(None),
         #[cfg(feature = "test-hooks")]
         WorkKind::Echo => Ok(None),
     }
@@ -432,7 +443,7 @@ pub async fn room(
             .await
             .map(Some),
         WorkKind::Tidy => super::tidy::room(db, plan).await.map(Some),
-        WorkKind::Rules | WorkKind::Explain => Ok(None),
+        WorkKind::Rules | WorkKind::Explain | WorkKind::Team => Ok(None),
         #[cfg(feature = "test-hooks")]
         WorkKind::Echo => Ok(None),
     }

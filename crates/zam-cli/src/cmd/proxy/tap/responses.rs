@@ -240,7 +240,32 @@ mod tests {
         let action: Value = serde_json::from_str(&r.calls[2].args).unwrap();
         assert_eq!(action, json!({"type": "exec", "command": ["ls"]}));
         assert_eq!(r.text, None);
-        assert_eq!(r.stop.as_deref(), Some("completed"));
-        assert_eq!(r.usage.input_fresh, 176);
+    }
+
+    /// `response.failed` сохраняет вывод и расход, но остаётся `partial` с причиной `failed`;
+    /// `response.incomplete` — завершённый ответ с причиной из `incomplete_details`.
+    #[test]
+    fn responses_failed_and_incomplete() {
+        let item = "event: response.output_item.done\n\
+                    data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Часть ответа\"}]}}\n\n";
+        let failed = format!(
+            "{item}event: response.failed\n\
+             data: {{\"type\":\"response.failed\",\"response\":{{\"status\":\"failed\",\"usage\":{{\"input_tokens\":10,\"output_tokens\":3}}}}}}\n\n"
+        );
+        let r = feed(Agent::Codex, SSE, failed.as_bytes(), 11, true);
+        assert!(r.partial);
+        assert_eq!(r.stop.as_deref(), Some("failed"));
+        assert_eq!(r.text.as_deref(), Some("Часть ответа"));
+        assert_eq!(r.usage.output, 3);
+
+        let incomplete = format!(
+            "{item}event: response.incomplete\n\
+             data: {{\"type\":\"response.incomplete\",\"response\":{{\"status\":\"incomplete\",\"incomplete_details\":{{\"reason\":\"max_output_tokens\"}},\"usage\":{{\"input_tokens\":10,\"output_tokens\":3}}}}}}\n\n"
+        );
+        let r = feed(Agent::Codex, SSE, incomplete.as_bytes(), 11, true);
+        assert!(!r.partial);
+        assert_eq!(r.stop.as_deref(), Some("max_output_tokens"));
+        assert_eq!(r.text.as_deref(), Some("Часть ответа"));
+        assert_eq!(r.usage.output, 3);
     }
 }

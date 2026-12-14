@@ -58,6 +58,11 @@ pub static SYSTEM_MIGRATIONS: &[Migration] = &[
         sql: include_str!("../migrations/system/0008_token_scope.sql"),
         rebuild: false,
     },
+    Migration {
+        version: 9,
+        sql: include_str!("../migrations/system/0009_team.sql"),
+        rebuild: false,
+    },
 ];
 
 /// База пользователя, исключённая из пересборки векторного индекса (`index_skipped`).
@@ -80,7 +85,121 @@ pub const SESSION_RENEW_EVERY: SignedDuration = SignedDuration::from_mins(10);
 /// Не чаще одного обновления `last_used_at`/`last_ip` на токен.
 const LAST_USED_THROTTLE_SECS: i64 = 60;
 
-/// Пользователь.
+/// Вид базы пользователя.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UserKind {
+    Person,
+    Team,
+}
+
+impl ToSql for UserKind {
+    fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
+        Ok(match self {
+            UserKind::Person => "person",
+            UserKind::Team => "team",
+        }
+        .into())
+    }
+}
+
+impl FromSql for UserKind {
+    fn column_result(v: ValueRef<'_>) -> FromSqlResult<Self> {
+        match v.as_str()? {
+            "person" => Ok(UserKind::Person),
+            "team" => Ok(UserKind::Team),
+            other => Err(rusqlite::types::FromSqlError::Other(
+                format!("неизвестный вид пользователя: {other}").into(),
+            )),
+        }
+    }
+}
+
+/// Роль пользователя в общей памяти команды.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TeamRole {
+    None,
+    Read,
+    Write,
+    Moderate,
+}
+
+impl TeamRole {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TeamRole::None => "none",
+            TeamRole::Read => "read",
+            TeamRole::Write => "write",
+            TeamRole::Moderate => "moderate",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        [Self::None, Self::Read, Self::Write, Self::Moderate]
+            .into_iter()
+            .find(|role| role.as_str() == value)
+    }
+
+    pub fn can_read(self) -> bool {
+        self >= TeamRole::Read
+    }
+
+    pub fn can_propose(self) -> bool {
+        self >= TeamRole::Write
+    }
+
+    pub fn can_moderate(self) -> bool {
+        self >= TeamRole::Moderate
+    }
+}
+
+/// Настройки единственной общей памяти команды (`system.db/settings`, ключ `team`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TeamSettings {
+    pub rev: u64,
+    pub enabled: bool,
+    pub name: String,
+    pub default_role: TeamRole,
+    pub review_all: bool,
+}
+
+impl Default for TeamSettings {
+    fn default() -> Self {
+        Self {
+            rev: 0,
+            enabled: false,
+            name: "Команда".into(),
+            default_role: TeamRole::Write,
+            review_all: false,
+        }
+    }
+}
+
+/// Пользователь и его действующая роль в команде.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TeamMember {
+    pub user: Id,
+    pub name: String,
+    pub role: TeamRole,
+    pub explicit: bool,
+}
+
+impl ToSql for TeamRole {
+    fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
+        Ok(self.as_str().into())
+    }
+}
+
+impl FromSql for TeamRole {
+    fn column_result(v: ValueRef<'_>) -> FromSqlResult<Self> {
+        Self::parse(v.as_str()?)
+            .ok_or_else(|| rusqlite::types::FromSqlError::Other("неизвестная роль команды".into()))
+    }
+}
+
+/// Пользователь или служебная база команды.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct User {
     pub id: Id,
@@ -92,6 +211,7 @@ pub struct User {
     pub has_password: bool,
     /// При следующем входе пользователь обязан сменить пароль.
     pub must_change_password: bool,
+    pub kind: UserKind,
 }
 
 /// Режим доступа токена или участника решения.
@@ -140,6 +260,9 @@ pub struct TokenScope {
     pub solutions: Vec<SolutionGuid>,
     /// Глобальная область Knowledge (и записи личного Vault, `scope = 'knowledge'`).
     pub knowledge: bool,
+    /// Предложения в общую память команды.
+    #[serde(default)]
+    pub team: bool,
 }
 
 impl TokenScope {
@@ -149,9 +272,9 @@ impl TokenScope {
             .is_ok_and(|g| self.solutions.contains(&g))
     }
 
-    /// Область «ни к чему»: без решений и без Knowledge (такой выпуск — 400 у сервера).
+    /// Область «ни к чему»: без решений, Knowledge и команды (такой выпуск — 400 у сервера).
     pub fn is_empty(&self) -> bool {
-        self.solutions.is_empty() && !self.knowledge
+        self.solutions.is_empty() && !self.knowledge && !self.team
     }
 
     /// JSON колонки `tokens.scope`.
@@ -251,11 +374,11 @@ fn user_row(r: &Row) -> rusqlite::Result<User> {
         disabled_at: ts_opt(r, 4)?,
         has_password: r.get(5)?,
         must_change_password: r.get(6)?,
+        kind: r.get(7)?,
     })
 }
 
-const USER_COLS: &str =
-    "id, name, is_admin, created_at, disabled_at, password_hash IS NOT NULL, must_change_password";
+const USER_COLS: &str = "id, name, is_admin, created_at, disabled_at, password_hash IS NOT NULL, must_change_password, kind";
 
 fn token_row(r: &Row) -> rusqlite::Result<TokenInfo> {
     Ok(TokenInfo {
@@ -408,6 +531,11 @@ impl SystemStore {
     // ---- пользователи ----
 
     pub async fn create_user(&self, name: &str, is_admin: bool) -> Result<User, StoreError> {
+        if name.trim_start().starts_with('@') {
+            return Err(StoreError::BadInput(
+                "имя пользователя не может начинаться с @".into(),
+            ));
+        }
         let name = name.to_string();
         self.db
             .write(move |tx| {
@@ -419,6 +547,7 @@ impl SystemStore {
                     disabled_at: None,
                     has_password: false,
                     must_change_password: false,
+                    kind: UserKind::Person,
                 };
                 tx.execute(
                     "INSERT INTO users (id, name, is_admin, created_at) VALUES (?1, ?2, ?3, ?4)",
@@ -439,8 +568,204 @@ impl SystemStore {
     pub async fn list_users(&self) -> Result<Vec<User>, StoreError> {
         self.db
             .read(|c| {
+                let mut st = c.prepare(&format!(
+                    "SELECT {USER_COLS} FROM users WHERE kind = 'person' ORDER BY id"
+                ))?;
+                Ok(st.query_map([], user_row)?.collect::<Result<_, _>>()?)
+            })
+            .await
+    }
+
+    /// Все базы, включая служебную базу общей памяти команды.
+    pub async fn list_bases(&self) -> Result<Vec<User>, StoreError> {
+        self.db
+            .read(|c| {
                 let mut st = c.prepare(&format!("SELECT {USER_COLS} FROM users ORDER BY id"))?;
                 Ok(st.query_map([], user_row)?.collect::<Result<_, _>>()?)
+            })
+            .await
+    }
+
+    /// Создаёт единственную служебную базу команды и назначает администратору модерацию.
+    pub async fn ensure_team(&self) -> Result<User, StoreError> {
+        self.db
+            .write(|tx| {
+                let now = fmt_ts(crate::time::now());
+                let existing = tx
+                    .query_row(
+                        &format!("SELECT {USER_COLS} FROM users WHERE kind = 'team' LIMIT 1"),
+                        [],
+                        user_row,
+                    )
+                    .optional()?;
+                let team = match existing {
+                    Some(team) => team,
+                    None => {
+                        let team = User {
+                            id: Id::new(),
+                            name: "@team".into(),
+                            is_admin: false,
+                            created_at: crate::time::now(),
+                            disabled_at: None,
+                            has_password: false,
+                            must_change_password: false,
+                            kind: UserKind::Team,
+                        };
+                        tx.execute(
+                            "INSERT INTO users (id, name, is_admin, created_at, kind)
+                             VALUES (?1, ?2, 0, ?3, 'team')",
+                            params![team.id, team.name, now],
+                        )?;
+                        team
+                    }
+                };
+                if let Some(admin) = tx
+                    .query_row(
+                        "SELECT id FROM users WHERE is_admin = 1 AND kind = 'person'
+                         ORDER BY created_at, id LIMIT 1",
+                        [],
+                        |row| row.get::<_, Id>(0),
+                    )
+                    .optional()?
+                {
+                    tx.execute(
+                        "INSERT INTO team_members (user_id, role, updated_at, updated_by)
+                         VALUES (?1, 'moderate', ?2, ?1)
+                         ON CONFLICT(user_id) DO NOTHING",
+                        params![admin, now],
+                    )?;
+                }
+                Ok(team)
+            })
+            .await
+    }
+
+    pub async fn team_access(
+        &self,
+        user_id: Id,
+    ) -> Result<(TeamSettings, Option<User>, TeamRole), StoreError> {
+        self.db
+            .read(move |c| {
+                let mut st = c.prepare_cached(&format!(
+                    "SELECT (SELECT value FROM settings WHERE key = 'team'), u.*,
+                            (SELECT role FROM team_members WHERE user_id = ?1)
+                     FROM (SELECT 1) AS one
+                     LEFT JOIN (
+                         SELECT {USER_COLS} FROM users WHERE kind = 'team' LIMIT 1
+                     ) AS u ON 1 = 1"
+                ))?;
+                let (raw, team, role) = st.query_row([user_id], |r| {
+                    let raw = r.get::<_, Option<String>>(0)?;
+                    let team = match r.get::<_, Option<Id>>(1)? {
+                        Some(id) => Some(User {
+                            id,
+                            name: r.get(2)?,
+                            is_admin: r.get(3)?,
+                            created_at: ts_at(r, 4)?,
+                            disabled_at: ts_opt(r, 5)?,
+                            has_password: r.get(6)?,
+                            must_change_password: r.get(7)?,
+                            kind: r.get(8)?,
+                        }),
+                        None => None,
+                    };
+                    Ok((raw, team, r.get::<_, Option<TeamRole>>(9)?))
+                })?;
+                let settings: TeamSettings = raw
+                    .map(|s| serde_json::from_str(&s).map_err(json_err))
+                    .transpose()?
+                    .unwrap_or_default();
+                let role = role.unwrap_or(settings.default_role);
+                Ok((settings, team, role))
+            })
+            .await
+    }
+
+    pub async fn team_user(&self) -> Result<Option<User>, StoreError> {
+        self.db
+            .read(|c| {
+                Ok(c.query_row(
+                    &format!("SELECT {USER_COLS} FROM users WHERE kind = 'team' LIMIT 1"),
+                    [],
+                    user_row,
+                )
+                .optional()?)
+            })
+            .await
+    }
+
+    /// Действующая роль: явная строка `none` отличается от отсутствия строки.
+    pub async fn team_role(
+        &self,
+        user_id: Id,
+        default_role: TeamRole,
+    ) -> Result<TeamRole, StoreError> {
+        self.db
+            .read(move |c| {
+                Ok(c.query_row(
+                    "SELECT role FROM team_members WHERE user_id = ?1",
+                    [user_id],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .unwrap_or(default_role))
+            })
+            .await
+    }
+
+    pub async fn set_team_role(
+        &self,
+        user_id: Id,
+        role: TeamRole,
+        updated_by: Id,
+    ) -> Result<(), StoreError> {
+        self.db
+            .write(move |tx| {
+                let changed = tx.execute(
+                    "INSERT INTO team_members (user_id, role, updated_at, updated_by)
+                     SELECT id, ?2, ?3, ?4 FROM users WHERE id = ?1 AND kind = 'person'
+                     ON CONFLICT(user_id) DO UPDATE SET role = excluded.role,
+                         updated_at = excluded.updated_at, updated_by = excluded.updated_by",
+                    params![user_id, role, fmt_ts(crate::time::now()), updated_by],
+                )?;
+                if changed == 0 {
+                    return Err(StoreError::NotFound);
+                }
+                Ok(())
+            })
+            .await
+    }
+
+    pub async fn team_members(
+        &self,
+        default_role: TeamRole,
+    ) -> Result<Vec<TeamMember>, StoreError> {
+        self.db
+            .read(move |c| {
+                let mut st = c.prepare_cached(
+                    "SELECT u.id, u.name, m.role, m.user_id IS NOT NULL
+                     FROM users u LEFT JOIN team_members m ON m.user_id = u.id
+                     WHERE u.kind = 'person' ORDER BY u.name, u.id",
+                )?;
+                let rows = st.query_map([], |r| {
+                    Ok((
+                        r.get::<_, Id>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<TeamRole>>(2)?,
+                        r.get::<_, bool>(3)?,
+                    ))
+                })?;
+                Ok(rows
+                    .map(|r| {
+                        let (user, name, explicit_role, explicit) = r?;
+                        Ok(TeamMember {
+                            user,
+                            name,
+                            role: explicit_role.unwrap_or(default_role),
+                            explicit,
+                        })
+                    })
+                    .collect::<Result<Vec<_>, rusqlite::Error>>()?)
             })
             .await
     }
@@ -482,6 +807,11 @@ impl SystemStore {
 
     /// Переименовывает пользователя; нет такого — `NotFound`, занятое имя — `Conflict`.
     pub async fn rename_user(&self, id: Id, name: &str) -> Result<(), StoreError> {
+        if name.trim_start().starts_with('@') {
+            return Err(StoreError::BadInput(
+                "имя пользователя не может начинаться с @".into(),
+            ));
+        }
         let name = name.to_string();
         self.db
             .write(move |tx| {
@@ -535,7 +865,7 @@ impl SystemStore {
                     "SELECT {USER_COLS}, password_hash FROM users
                      WHERE password_hash IS NOT NULL ORDER BY id"
                 ))?;
-                let rows = st.query_map([], |r| Ok((user_row(r)?, r.get::<_, String>(7)?)))?;
+                let rows = st.query_map([], |r| Ok((user_row(r)?, r.get::<_, String>(8)?)))?;
                 Ok(rows.collect::<Result<Vec<_>, _>>()?)
             })
             .await?;
@@ -1123,6 +1453,104 @@ impl SystemStore {
                     params![version_key, next.to_string()],
                 )?;
                 Ok(Some((next, changed)))
+            })
+            .await
+    }
+
+    /// Правка общей настройки `key` по текущему значению одной транзакцией записи. `f` возвращает
+    /// новое значение (`Some(null)` — удалить строку) или `None` — ничего не писать, и итог для
+    /// вызывающего. Значение, равное сохранённому, не пишется.
+    pub async fn update_setting<R: Send + 'static>(
+        &self,
+        key: &str,
+        f: impl FnOnce(Option<serde_json::Value>) -> (Option<serde_json::Value>, R) + Send + 'static,
+    ) -> Result<R, StoreError> {
+        let key = key.to_string();
+        self.db
+            .write(move |tx| {
+                let raw: Option<String> = tx
+                    .query_row("SELECT value FROM settings WHERE key = ?1", [&key], |r| {
+                        r.get(0)
+                    })
+                    .optional()?;
+                let old = raw
+                    .map(|s| serde_json::from_str(&s).map_err(json_err))
+                    .transpose()?;
+                let (value, out) = f(old.clone());
+                match value {
+                    None => {}
+                    Some(v) if Some(&v) == old.as_ref() => {}
+                    Some(v) if v.is_null() => {
+                        tx.execute("DELETE FROM settings WHERE key = ?1", [&key])?;
+                    }
+                    Some(v) => {
+                        let json = serde_json::to_string(&v).map_err(json_err)?;
+                        tx.execute(
+                            "INSERT INTO settings (key, value) VALUES (?1, ?2)
+                             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                            params![key, json],
+                        )?;
+                    }
+                }
+                Ok(out)
+            })
+            .await
+    }
+
+    /// Переносит одноимённые личные настройки всех пользователей в общую строку `settings` под
+    /// одноразовой отметкой `mark`. Побеждает наибольший числовой `rev`, при равенстве — наименьший
+    /// `user_id`, поэтому исход не зависит от первого обратившегося. Старые строки удаляются;
+    /// если их нет, общая строка не создаётся, а отметка всё равно ставится.
+    pub async fn consolidate_user_setting(
+        &self,
+        mark: &str,
+        key: &str,
+    ) -> Result<Option<usize>, StoreError> {
+        let (mark, key) = (mark.to_string(), key.to_string());
+        self.db
+            .write(move |tx| {
+                let done: Option<i64> = tx
+                    .query_row("SELECT 1 FROM settings WHERE key = ?1", [&mark], |r| {
+                        r.get(0)
+                    })
+                    .optional()?;
+                if done.is_some() {
+                    return Ok(None);
+                }
+                let raw: Vec<(Id, String)> = {
+                    let mut st = tx.prepare(
+                        "SELECT user_id, value FROM user_settings WHERE key = ?1 ORDER BY user_id",
+                    )?;
+                    st.query_map([&key], |r| Ok((r.get(0)?, r.get(1)?)))?
+                        .collect::<Result<_, _>>()?
+                };
+                let mut selected: Option<(Id, u64, serde_json::Value)> = None;
+                for (user, raw) in &raw {
+                    let value: serde_json::Value = serde_json::from_str(raw).map_err(json_err)?;
+                    let rev = value
+                        .get("rev")
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or(0);
+                    if selected.as_ref().is_none_or(|(id, old_rev, _)| {
+                        rev > *old_rev || (rev == *old_rev && user < id)
+                    }) {
+                        selected = Some((*user, rev, value));
+                    }
+                }
+                if let Some((_, _, value)) = selected {
+                    let json = serde_json::to_string(&value).map_err(json_err)?;
+                    tx.execute(
+                        "INSERT INTO settings (key, value) VALUES (?1, ?2)
+                         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                        params![key, json],
+                    )?;
+                }
+                let n = tx.execute("DELETE FROM user_settings WHERE key = ?1", [&key])?;
+                tx.execute(
+                    "INSERT INTO settings (key, value) VALUES (?1, 'true')",
+                    [&mark],
+                )?;
+                Ok(Some(n))
             })
             .await
     }

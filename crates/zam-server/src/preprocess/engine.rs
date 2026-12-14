@@ -8,7 +8,7 @@
 //! - Срок — жёсткий: вызов не дольше срока, ошибка у срока (или оборванный вызов) — `timed_out`.
 //! - Правило слияния с детерминированным выбором ([`merge`]): сильные выдержки
 //!   ([`super::rank::strong`], первая из них — и уверенный первый [`super::rank::confident`]) —
-//!   первыми, по счёту; затем добавленные моделью, в её порядке. Снять сильную модель не может —
+//!   первыми, по счёту; затем добавленные моделью, в её порядке (в v2 — не больше двух). Снять сильную модель не может —
 //!   и вытеснить из бюджета справки своими добавлениями тоже: на стенде её выбор ставил первыми
 //!   выдержки без факта, и бюджет справки отрезал сильные **[решение исполнителя M8.4]**. Не
 //!   ответила или не уложилась — сильные (страховка).
@@ -23,7 +23,7 @@ use super::prompts;
 use crate::works::model::{CallClass, CallError, ChatMessage};
 
 /// Выдержек модели — не больше.
-pub const SHOWN_MAX: usize = 5;
+pub const SHOWN_MAX: usize = 18;
 
 /// Ответ модели на один вызов: текст или ошибка, длительность.
 #[derive(Debug, Clone)]
@@ -58,6 +58,7 @@ pub struct Output {
     pub verdict: Verdict,
     pub chosen: Vec<usize>,
     pub calls: usize,
+    pub retried: bool,
 }
 
 /// Неудача вызова с разбором.
@@ -66,30 +67,81 @@ enum Fail {
     Json,
 }
 
-/// Вызов с разбором JSON и одним повтором (см. модуль).
-async fn ask_json<M: Model>(m: &M, msg: String, deadline: Instant) -> Result<Reply, Fail> {
+struct Parsed {
+    result: Result<Reply, Fail>,
+    calls: usize,
+    retried: bool,
+}
+
+/// Вызов с разбором JSON, одним исправлением JSON и тремя повторами HTTP 502/503/504. Общее
+/// число обращений — не больше четырёх: после повтора HTTP запасного исправления JSON уже нет.
+async fn ask_json<M: Model>(m: &M, msg: String, deadline: Instant) -> Parsed {
     let mut convo = vec![ChatMessage::system(prompts::SYSTEM), ChatMessage::user(msg)];
-    for attempt in 0..2 {
+    let mut calls = 0;
+    let mut retried = false;
+    for attempt in 0..4 {
+        let pause = Duration::from_secs(1_u64 << attempt);
         let a = m.ask(convo.clone(), deadline).await;
+        if !matches!(&a.reply, Err(e) if e.class == CallClass::Busy) {
+            calls += 1;
+        }
         let text = match a.reply {
             Ok(t) => t,
+            Err(e)
+                if attempt < 3
+                    && matches!(e.http_status, Some(502..=504))
+                    && Instant::now() + pause + Duration::from_millis(8_000.max(2 * a.ms))
+                        <= deadline =>
+            {
+                tokio::time::sleep(pause).await;
+                retried = true;
+                continue;
+            }
             // повтор не дождался слота: ответ модели так и остался не по схеме
-            Err(e) if attempt > 0 && e.class == CallClass::Busy => return Err(Fail::Json),
-            Err(e) => return Err(Fail::Call(e)),
+            Err(e) if attempt > 0 && e.class == CallClass::Busy && !retried => {
+                return Parsed {
+                    result: Err(Fail::Json),
+                    calls,
+                    retried,
+                };
+            }
+            Err(e) => {
+                return Parsed {
+                    result: Err(Fail::Call(e)),
+                    calls,
+                    retried,
+                };
+            }
         };
         let parsed = crate::works::exec::extract_json(&text)
             .map_err(|f| f.message().to_string())
             .and_then(|v| plan::parse(&v));
         match parsed {
-            Ok(r) => return Ok(r),
+            Ok(r) => {
+                return Parsed {
+                    result: Ok(r),
+                    calls,
+                    retried,
+                };
+            }
             Err(e) if attempt == 0 => {
                 convo.push(ChatMessage::assistant(text));
                 convo.push(ChatMessage::user(prompts::repair(&e)));
             }
-            Err(_) => return Err(Fail::Json),
+            Err(_) => {
+                return Parsed {
+                    result: Err(Fail::Json),
+                    calls,
+                    retried,
+                };
+            }
         }
     }
-    Err(Fail::Json)
+    Parsed {
+        result: Err(Fail::Json),
+        calls,
+        retried,
+    }
 }
 
 /// Неудача вызова → итог: `busy` (M8.10 §3.1: слота не дождались, запроса не было) — всегда
@@ -118,12 +170,34 @@ pub async fn verdict<M: Model>(
     shown: &[(String, String)],
     deadline: Instant,
 ) -> Output {
+    verdict_with_preview(m, task, shown, deadline, prompts::PREVIEW_TOKENS).await
+}
+
+pub async fn verdict_with_preview<M: Model>(
+    m: &M,
+    task: &str,
+    shown: &[(String, String)],
+    deadline: Instant,
+    preview_tokens: usize,
+) -> Output {
+    verdict_with_limits(m, task, shown, deadline, preview_tokens, preview_tokens).await
+}
+
+pub async fn verdict_with_limits<M: Model>(
+    m: &M,
+    task: &str,
+    shown: &[(String, String)],
+    deadline: Instant,
+    first_four_tokens: usize,
+    other_tokens: usize,
+) -> Output {
     let shown = &shown[..shown.len().min(SHOWN_MAX)];
     if shown.is_empty() {
         return Output {
             verdict: Verdict::NotAsked,
             chosen: Vec::new(),
             calls: 0,
+            retried: false,
         };
     }
     if Instant::now() >= deadline {
@@ -131,10 +205,14 @@ pub async fn verdict<M: Model>(
             verdict: Verdict::TimedOut,
             chosen: Vec::new(),
             calls: 0,
+            retried: false,
         };
     }
-    let msg = prompts::user_message(task, shown);
-    match ask_json(m, msg, deadline).await {
+    let msg = prompts::user_message_with_limits(task, shown, first_four_tokens, other_tokens);
+    let parsed = ask_json(m, msg, deadline).await;
+    let calls = parsed.calls;
+    let retried = parsed.retried;
+    match parsed.result {
         Ok(r) => {
             let chosen: Vec<usize> = r
                 .relevant
@@ -149,7 +227,8 @@ pub async fn verdict<M: Model>(
             Output {
                 verdict,
                 chosen,
-                calls: 1,
+                calls,
+                retried,
             }
         }
         Err(f) => {
@@ -157,9 +236,8 @@ pub async fn verdict<M: Model>(
             Output {
                 verdict,
                 chosen: Vec::new(),
-                // `busy` — запрос не уходил (M8.10 §3.1): обращений к модели 0 **[решение
-                // исполнителя M8.10]**; `busy` повтора — `bad_json` ([`ask_json`])
-                calls: usize::from(verdict != Verdict::Failed(CallClass::Busy)),
+                calls,
+                retried,
             }
         }
     }
@@ -169,15 +247,40 @@ pub async fn verdict<M: Model>(
 /// справки и признак «страховка» (модель не выбрала сама). `shown` — сколько показано модели,
 /// `protected` — уверенный первый, `strong` — сильные выдержки (номера с 0).
 pub fn merge(out: &Output, shown: usize, protected: bool, strong: &[usize]) -> (Vec<usize>, bool) {
+    merge_limit(out, shown, protected, strong, None)
+}
+
+/// V2: к сильным выдержкам добавляется не больше двух выбранных моделью.
+pub fn merge_v2(
+    out: &Output,
+    shown: usize,
+    protected: bool,
+    strong: &[usize],
+) -> (Vec<usize>, bool) {
+    merge_limit(out, shown, protected, strong, Some(2))
+}
+
+fn merge_limit(
+    out: &Output,
+    shown: usize,
+    protected: bool,
+    strong: &[usize],
+    add_max: Option<usize>,
+) -> (Vec<usize>, bool) {
     let mut order: Vec<usize> = strong.to_vec();
     if protected && shown > 0 && !order.contains(&0) {
         order.insert(0, 0);
     }
     if out.verdict == Verdict::Selected {
+        let mut added = 0;
         for n in &out.chosen {
             let i = n - 1;
             if i < shown && !order.contains(&i) {
+                if add_max.is_some_and(|max| added >= max) {
+                    break;
+                }
                 order.push(i);
+                added += 1;
             }
         }
     }
@@ -237,16 +340,24 @@ mod tests {
         }
     }
 
-    /// Модель по списку итогов: текст или класс ошибки.
-    struct Sequence(Mutex<Vec<Result<String, CallClass>>>);
+    /// Модель по списку итогов: текст или ошибка вызова.
+    struct Sequence(Mutex<Vec<Result<String, CallError>>>);
 
     impl Model for Sequence {
         async fn ask(&self, _convo: Vec<ChatMessage>, _until: Instant) -> Asked {
             let next = self.0.lock().unwrap().remove(0);
-            Asked {
-                reply: next.map_err(CallError::new),
-                ms: 1,
-            }
+            Asked { reply: next, ms: 1 }
+        }
+    }
+
+    fn error(class: CallClass) -> CallError {
+        CallError::new(class)
+    }
+
+    fn http(class: CallClass, status: u16) -> CallError {
+        CallError {
+            http_status: Some(status),
+            ..CallError::new(class)
         }
     }
 
@@ -254,7 +365,7 @@ mod tests {
     /// не дождался слота — `failed(bad_json)` с одним обращением: модель ответила, `busy` нет.
     #[tokio::test]
     async fn busy_first_vs_repair() {
-        let m = Sequence(Mutex::new(vec![Err(CallClass::Busy)]));
+        let m = Sequence(Mutex::new(vec![Err(error(CallClass::Busy))]));
         let out = verdict(&m, "задача", &shown(2), deadline(5_000)).await;
         assert_eq!(
             (out.verdict, out.calls),
@@ -262,7 +373,7 @@ mod tests {
         );
         let m = Sequence(Mutex::new(vec![
             Ok("не объект".to_string()),
-            Err(CallClass::Busy),
+            Err(error(CallClass::Busy)),
         ]));
         let out = verdict(&m, "задача", &shown(2), deadline(5_000)).await;
         assert_eq!(
@@ -270,6 +381,83 @@ mod tests {
             (Verdict::Failed(CallClass::BadJson), 1)
         );
         assert!(m.0.lock().unwrap().is_empty(), "оба обращения сделаны");
+    }
+
+    #[tokio::test]
+    async fn http_retry_only_for_transient_statuses() {
+        for status in [502, 503, 504] {
+            let m = Sequence(Mutex::new(vec![
+                Err(http(CallClass::Unavailable, status)),
+                Ok(json!({"relevant": [1]}).to_string()),
+            ]));
+            let out = verdict(&m, "задача", &shown(2), deadline(20_000)).await;
+            assert_eq!(out.verdict, Verdict::Selected, "HTTP {status}");
+            assert_eq!((out.calls, out.retried), (2, true), "HTTP {status}");
+            assert!(m.0.lock().unwrap().is_empty());
+        }
+        let m = Sequence(Mutex::new(vec![
+            Err(http(CallClass::Unavailable, 502)),
+            Err(http(CallClass::Unavailable, 503)),
+            Err(http(CallClass::Unavailable, 504)),
+            Ok(json!({"relevant": [1]}).to_string()),
+        ]));
+        let out = verdict(&m, "задача", &shown(2), deadline(30_000)).await;
+        assert_eq!(out.verdict, Verdict::Selected);
+        assert_eq!((out.calls, out.retried), (4, true));
+        assert!(m.0.lock().unwrap().is_empty());
+        for (err, expected) in [
+            (
+                http(CallClass::Unavailable, 500),
+                Verdict::Failed(CallClass::Unavailable),
+            ),
+            (http(CallClass::Rate, 429), Verdict::Failed(CallClass::Rate)),
+            (
+                error(CallClass::Refused),
+                Verdict::Failed(CallClass::Refused),
+            ),
+            (error(CallClass::Timeout), Verdict::TimedOut),
+        ] {
+            let m = Sequence(Mutex::new(vec![Err(err)]));
+            let out = verdict(&m, "задача", &shown(2), deadline(20_000)).await;
+            assert_eq!(out.verdict, expected);
+            assert_eq!((out.calls, out.retried), (1, false));
+            assert_eq!(m.0.lock().unwrap().len(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn http_retry_respects_deadline_and_call_limit() {
+        let m = Sequence(Mutex::new(vec![Err(http(CallClass::Unavailable, 502))]));
+        let out = verdict(&m, "задача", &shown(2), deadline(5_000)).await;
+        assert_eq!(out.verdict, Verdict::Failed(CallClass::Unavailable));
+        assert_eq!((out.calls, out.retried), (1, false));
+
+        let m = Sequence(Mutex::new(vec![
+            Err(http(CallClass::Unavailable, 502)),
+            Ok("не объект".to_string()),
+        ]));
+        let out = verdict(&m, "задача", &shown(2), deadline(20_000)).await;
+        assert_eq!(out.verdict, Verdict::Failed(CallClass::BadJson));
+        assert_eq!((out.calls, out.retried), (2, true));
+        assert!(m.0.lock().unwrap().is_empty());
+
+        let m = Sequence(Mutex::new(vec![
+            Err(http(CallClass::Unavailable, 502)),
+            Err(error(CallClass::Busy)),
+        ]));
+        let out = verdict(&m, "задача", &shown(2), deadline(20_000)).await;
+        assert_eq!(out.verdict, Verdict::Failed(CallClass::Busy));
+        assert_eq!((out.calls, out.retried), (1, true));
+
+        let m = Sequence(Mutex::new(vec![
+            Err(http(CallClass::Unavailable, 502)),
+            Err(http(CallClass::Unavailable, 502)),
+            Err(http(CallClass::Unavailable, 502)),
+            Err(http(CallClass::Unavailable, 502)),
+        ]));
+        let out = verdict(&m, "задача", &shown(2), deadline(30_000)).await;
+        assert_eq!(out.verdict, Verdict::Failed(CallClass::Unavailable));
+        assert_eq!((out.calls, out.retried), (4, true));
     }
 
     fn shown(n: usize) -> Vec<(String, String)> {
@@ -292,7 +480,8 @@ mod tests {
             Output {
                 verdict: Verdict::Selected,
                 chosen: vec![3, 1],
-                calls: 1
+                calls: 1,
+                retried: false,
             }
         );
         assert!(m.seen.lock().unwrap()[0].contains("[3] docs/3.md: Выдержка 3."));
@@ -353,6 +542,7 @@ mod tests {
             verdict: Verdict::Selected,
             chosen,
             calls: 1,
+            retried: false,
         };
         assert_eq!(
             merge(&sel(vec![3, 2]), 5, true, &[0, 1]),
@@ -362,10 +552,24 @@ mod tests {
             merge(&sel(vec![3, 5, 9]), 5, false, &[0, 1]),
             (vec![0, 1, 2, 4], false)
         );
+        assert_eq!(
+            merge_v2(&sel(vec![3, 5, 9]), 5, false, &[0, 1]),
+            (vec![0, 1, 2, 4], false)
+        );
+        assert_eq!(
+            merge_v2(&sel(vec![9, 2]), 18, false, &[0]),
+            (vec![0, 8, 1], false),
+            "второй выбор модели не должен отбрасываться"
+        );
+        assert_eq!(
+            merge_v2(&sel(vec![2, 3, 4]), 18, false, &[0]),
+            (vec![0, 1, 2], false)
+        );
         let none = Output {
             verdict: Verdict::NoneSelected,
             chosen: Vec::new(),
             calls: 1,
+            retried: false,
         };
         assert_eq!(merge(&none, 5, true, &[0, 1]), (vec![0, 1], false));
         assert_eq!(merge(&none, 5, false, &[0, 1]), (vec![0, 1], true));
@@ -373,6 +577,7 @@ mod tests {
             verdict: Verdict::TimedOut,
             chosen: Vec::new(),
             calls: 1,
+            retried: false,
         };
         assert_eq!(merge(&failed, 5, true, &[0, 1, 2]), (vec![0, 1, 2], true));
     }

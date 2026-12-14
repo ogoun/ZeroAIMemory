@@ -429,7 +429,7 @@ unsafe fn aces(acl: *const ACL) -> io::Result<Vec<Ace>> {
 /// администраторы. Владелец файла и `OWNER RIGHTS` доверенные, только если владелец — сам
 /// сервер или администраторы; иначе (ключ восстановлен из бэкапа другим пользователем и тот
 /// остался владельцем) владелец читает ключ как чужой и попадает в ответ — см.
-/// [`untrusted_readers`].
+/// `untrusted_readers`.
 pub fn foreign_readers(path: &Path) -> io::Result<Vec<String>> {
     let me = process_user_sid()?;
     let s = security(path)?;
@@ -475,7 +475,7 @@ pub fn trusted_owner(sid: &str) -> bool {
 }
 
 /// SID доверенный ([`trusted_owner`]) или это учётная запись процесса — правило
-/// [`untrusted_readers`]: помощник обновления, запущенный администратором из консоли, и сервер
+/// `untrusted_readers`: помощник обновления, запущенный администратором из консоли, и сервер
 /// под LocalSystem доверяют себе.
 pub fn process_is_owner_or_trusted(sid: &str) -> bool {
     trusted_owner(sid) || process_sid() == Some(sid)

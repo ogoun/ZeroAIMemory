@@ -332,7 +332,16 @@ mod tests {
         let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("../deploy/models.toml");
         let m = ModelsManifest::load(&p).unwrap();
         let ids: Vec<&str> = bundle_models(&m).iter().map(|e| e.id.as_str()).collect();
-        assert_eq!(ids, ["bge-m3-int8", "bge-m3-fp16", "bge-reranker-v2-m3"]);
+        assert_eq!(
+            ids,
+            [
+                "bge-m3-int8",
+                "bge-m3-fp16",
+                "bge-reranker-v2-m3",
+                "ppocr-ru-medium",
+                "ppocr-ru-paddle"
+            ]
+        );
         assert!(!ids.iter().any(|id| id.contains("jina")));
         for e in bundle_models(&m) {
             // zip со сжатием не больше исходных данных (+ заголовки): запас до 2 ГиБ

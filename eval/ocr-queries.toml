@@ -1,0 +1,99 @@
+# Поиск по страницам OCR: цель — файл и страница, дословный признак — проверка правильной выдачи.
+
+[[query]]
+id = "ru-processor"
+text = "В документе RU-CLEAN какой процессор указан в таблице скорости индексации?"
+file = "ru_clean.png"
+page = 1
+evidence = "5900X"
+
+[[query]]
+id = "ru-scan-token"
+text = "В документе RU-SCAN по какому токену агенты читают и пишут через командную строку zam?"
+file = "ru_scan.jpg"
+page = 1
+evidence = "zam"
+
+[[query]]
+id = "ru-150-timeout"
+text = "В документе RU-150DPI-SCAN какой timeout_ms задан для рабочего процесса doc-worker?"
+file = "ru_150dpi_scan.jpg"
+page = 1
+evidence = "600000"
+
+[[query]]
+id = "ru-200-memory"
+text = "В документе RU-200DPI-SCAN сколько worker_memory_mb выделено рабочему процессу?"
+file = "ru_200dpi_scan.jpg"
+page = 1
+evidence = "2048"
+
+[[query]]
+id = "ru-rot90-signature"
+text = "В документе RU-ROT90 какой телефон указан в расшифровке электронной подписи Иванова?"
+file = "ru_rot90.png"
+page = 1
+evidence = "+7 (495) 123-45-67"
+
+[[query]]
+id = "ru-rot180-update"
+text = "В документе RU-ROT180 какая версия обновления ставится кнопкой в веб-интерфейсе?"
+file = "ru_rot180.png"
+page = 1
+evidence = "0.0.34"
+
+[[query]]
+id = "ru-columns-ctc"
+text = "В документе RU-TWO-COLUMNS что превращает вероятности в символы при распознавании?"
+file = "ru_two_columns.png"
+page = 1
+evidence = "CTC"
+
+[[query]]
+id = "ru-small-invoice"
+text = "В документе RU-SMALL-8PT на какую сумму выставлен счёт 2026-114?"
+file = "ru_small_8pt.png"
+page = 1
+evidence = "1 234 567,89"
+
+[[query]]
+id = "table-switch"
+text = "В документе TABLE-SCAN какова цена коммутатора 10 Гбит/с в спецификации?"
+file = "table_scan.jpg"
+page = 1
+evidence = "64 300,00"
+
+[[query]]
+id = "table-warranty"
+text = "В документе TABLE-SCAN какой гарантийный срок указан поставщиком оборудования?"
+file = "table_scan.jpg"
+page = 1
+evidence = "36 месяцев"
+
+[[query]]
+id = "en-apache-license"
+text = "Which license grants copyright and patent rights?"
+file = "en_scan.jpg"
+page = 1
+evidence = "Apache License"
+
+[[query]]
+id = "scan-pdf-cer"
+text = "В документе SCAN-PDF какие метрики качества распознавания считаются по эталону?"
+file = "scan.pdf"
+page = 1
+evidence = "CER"
+
+[[query]]
+id = "mixed-pdf-ru"
+text = "В документе MIXED-PDF-RU какая пометка появляется у PDF без текстового слоя?"
+file = "mixed.pdf"
+page = 1
+evidence = "ocr_needed"
+
+[[query]]
+id = "mixed-pdf-table"
+text = "В документе MIXED-PDF-TABLE сколько стоит монтаж и настройка за час?"
+file = "mixed.pdf"
+page = 2
+evidence = "3 500,00"

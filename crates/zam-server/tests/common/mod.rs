@@ -102,12 +102,7 @@ pub const TABLES_0028: [&str; 4] = [
     "usage_batches",
 ];
 
-/// Столбец 0028 у прежней таблицы `sessions`: `ALTER TABLE ADD COLUMN` дописывает его последним,
-/// перед закрывающей скобкой (ограничений таблицы у `sessions` нет).
-pub const SESSIONS_COLUMN_0028: &str = "last_step_at TEXT";
-
-/// Индекс 0028 на прежней таблице `sessions`.
-pub const SESSIONS_INDEX_0028: &str = "sessions_open_root";
+pub use zam_store::{SESSIONS_COLUMN_0028, SESSIONS_INDEX_0028};
 
 /// Объект схемы базы до 0028 — `(тип, имя, SQL без лишних пробелов)` — каким его оставляет 0028:
 /// у таблицы `sessions` — столбец [`SESSIONS_COLUMN_0028`] в конце, прочие объекты — как есть.
@@ -140,6 +135,24 @@ pub async fn objects_0028(db: &zam_store::Db) -> Vec<(String, String)> {
     objs.push(index);
     objs.sort();
     objs
+}
+
+/// Объекты 0029, которых нет в старых базах или чей SQL меняет миграция. Столбец 0030 у
+/// `session_steps` уже покрыт [`objects_0028`]: функция берёт и индекс этой таблицы.
+pub async fn objects_0029(db: &zam_store::Db) -> Vec<(String, String)> {
+    objects_of(
+        db,
+        &[
+            "attachment_docs",
+            "blob_extract",
+            "blob_ocr_pages",
+            "proposals",
+            "recognize_jobs",
+            "team_review_files",
+            "team_sources",
+        ],
+    )
+    .await
 }
 
 /// `(тип, имя)` объектов `sqlite_master` таблиц `tables` базы `db` по порядку.

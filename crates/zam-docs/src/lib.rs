@@ -18,6 +18,8 @@ mod docx;
 mod locator;
 pub mod markdown;
 mod numfmt;
+#[cfg(feature = "ocr")]
+pub mod ocr;
 mod ods;
 mod ooxml;
 #[cfg(feature = "pdfium")]
@@ -69,6 +71,8 @@ pub enum DocKind {
     Ods,
     Csv,
     Text,
+    Image,
+    Tiff,
 }
 
 impl DocKind {
@@ -83,6 +87,8 @@ impl DocKind {
             DocKind::Ods => "ods",
             DocKind::Csv => "csv",
             DocKind::Text => "text",
+            DocKind::Image => "image",
+            DocKind::Tiff => "tiff",
         }
     }
 }
@@ -143,7 +149,9 @@ pub struct Extracted {
     pub units: Vec<Unit>,
     /// Предупреждения: `truncated: <лимит>` при частичном результате, `skipped: <часть>`.
     pub warnings: Vec<String>,
-    /// Есть страницы без текстового слоя с изображением (OCR — вне M5).
+    /// Страницы без текстового слоя, которым нужно OCR (с 1).
+    pub scan_pages: Vec<u32>,
+    /// Есть незавершённые страницы OCR.
     pub ocr_needed: bool,
 }
 
@@ -202,12 +210,31 @@ pub fn extract(
         return Err(DocError::TooLarge);
     }
     let mut ctx = ctx::Ctx::new(limits, deadline);
+    let mut scan_pages = Vec::new();
     let units = match kind {
         DocKind::Docx => docx::extract(bytes, &mut ctx)?,
         DocKind::Pptx => pptx::extract(bytes, &mut ctx)?,
         DocKind::Text => text::extract(bytes, &mut ctx),
         DocKind::Xlsx | DocKind::Xls | DocKind::Ods | DocKind::Csv => {
             sheet::extract(kind, bytes, &mut ctx)?
+        }
+        DocKind::Image => {
+            if !matches!(
+                sniff_image(bytes),
+                Some(ImageKind::Png | ImageKind::Jpeg | ImageKind::Webp)
+            ) {
+                return Err(DocError::Malformed("image: неизвестная сигнатура".into()));
+            }
+            scan_pages.push(1);
+            Vec::new()
+        }
+        DocKind::Tiff => {
+            let pages = tiff_pages(bytes)?;
+            if pages > limits.max_pages {
+                ctx.truncated("max_pages");
+            }
+            scan_pages.extend(1..=pages.min(limits.max_pages));
+            Vec::new()
         }
         // PDF — только рабочий процесс (задача 3)
         DocKind::Pdf => return Err(DocError::Unsupported),
@@ -216,6 +243,78 @@ pub fn extract(
         kind,
         units,
         warnings: ctx.into_warnings(),
-        ocr_needed: false,
+        ocr_needed: !scan_pages.is_empty(),
+        scan_pages,
     })
+}
+
+/// Число основных IFD в TIFF/BigTIFF без декодирования пикселей.
+fn tiff_pages(bytes: &[u8]) -> Result<u32, DocError> {
+    use std::collections::HashSet;
+
+    if bytes.len() < 8 {
+        return Err(DocError::Malformed("tiff: короткий заголовок".into()));
+    }
+    let little = match &bytes[..2] {
+        b"II" => true,
+        b"MM" => false,
+        _ => return Err(DocError::Malformed("tiff: порядок байт".into())),
+    };
+    let number = |at: usize, width: usize| -> Option<u64> {
+        let b = bytes.get(at..at.checked_add(width)?)?;
+        Some(match (little, width) {
+            (true, 2) => u16::from_le_bytes(b.try_into().ok()?) as u64,
+            (false, 2) => u16::from_be_bytes(b.try_into().ok()?) as u64,
+            (true, 4) => u32::from_le_bytes(b.try_into().ok()?) as u64,
+            (false, 4) => u32::from_be_bytes(b.try_into().ok()?) as u64,
+            (true, 8) => u64::from_le_bytes(b.try_into().ok()?),
+            (false, 8) => u64::from_be_bytes(b.try_into().ok()?),
+            _ => return None,
+        })
+    };
+    let magic = number(2, 2).ok_or_else(|| DocError::Malformed("tiff: заголовок".into()))?;
+    let big = match magic {
+        42 => false,
+        43 if number(4, 2) == Some(8) && number(6, 2) == Some(0) => true,
+        _ => return Err(DocError::Malformed("tiff: версия".into())),
+    };
+    let (mut offset, count_width, entry_width, next_at) = if big {
+        (number(8, 8), 8usize, 20u64, 8u64)
+    } else {
+        (number(4, 4), 2usize, 12u64, 2u64)
+    };
+    let mut seen = HashSet::new();
+    let mut pages = 0u32;
+    while let Some(at) = offset.filter(|&v| v != 0) {
+        let at =
+            usize::try_from(at).map_err(|_| DocError::Malformed("tiff: смещение IFD".into()))?;
+        if !seen.insert(at) {
+            return Err(DocError::Malformed("tiff: цикл IFD".into()));
+        }
+        let entries = number(at, count_width)
+            .ok_or_else(|| DocError::Malformed("tiff: каталог IFD".into()))?;
+        let next = (at as u64)
+            .checked_add(count_width as u64)
+            .and_then(|v| {
+                entries
+                    .checked_mul(entry_width)
+                    .and_then(|n| v.checked_add(n))
+            })
+            .and_then(|v| v.checked_add(next_at))
+            .ok_or_else(|| DocError::Malformed("tiff: размер IFD".into()))?;
+        if next > bytes.len() as u64 {
+            return Err(DocError::Malformed("tiff: усечённый IFD".into()));
+        }
+        pages = pages
+            .checked_add(1)
+            .ok_or_else(|| DocError::Malformed("tiff: слишком много страниц".into()))?;
+        offset = number(
+            usize::try_from(next - next_at).unwrap_or(usize::MAX),
+            if big { 8 } else { 4 },
+        );
+    }
+    if pages == 0 {
+        return Err(DocError::Malformed("tiff: нет страниц".into()));
+    }
+    Ok(pages)
 }

@@ -42,6 +42,7 @@ use common::upstream::{Scripted, sha256_hex, upstream};
 use serde_json::{Value, json};
 
 const CLAUDE: &str = include_str!("fixtures/proxy/agents/claude_settings.json");
+const CODEX: &str = include_str!("fixtures/proxy/agents/codex_config.toml");
 const KIMI: &str = include_str!("fixtures/proxy/agents/kimi_config.toml");
 /// Срок подъёма посредника с нуля (запуск надзирателя и `serve` отладочной сборки).
 const UP_WAIT: Duration = Duration::from_secs(30);
@@ -626,6 +627,81 @@ fn hook_failed_json_disables_agents() {
     assert!(!out(&o).contains("zam proxy enable"), "{}", out(&o));
 }
 
+/// Повреждённый `agents.json` не подменяется пустым: аварийный возврат восстанавливает Codex и
+/// Kimi Code из их копий, удаляет использованные копии и не сообщает об успешно возвращённых как
+/// о невозвращённых. Сам повреждённый реестр остаётся нетронутым для разбора человеком.
+#[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release: нет тестовых подмен — настоящий автозапуск (см. шапку файла)"
+)]
+fn failed_json_with_broken_registry_restores_copies() {
+    let s = Sandbox::new("failed-broken-registry");
+    let _g = s.guard(None);
+    let codex = s.home.join(".codex").join("config.toml");
+    let kimi = s.home.join(".kimi-code").join("config.toml");
+    for (path, text) in [(&codex, CODEX), (&kimi, KIMI)] {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text.replace("\r\n", "\n")).unwrap();
+    }
+    let bin = s.home.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    #[cfg(windows)]
+    let stub = {
+        let path = bin.join("codex.cmd");
+        std::fs::write(&path, "@echo off\r\necho Logged in using ChatGPT 1>&2\r\n").unwrap();
+        path
+    };
+    #[cfg(not(windows))]
+    let stub = {
+        use std::os::unix::fs::PermissionsExt;
+        let path = bin.join("codex");
+        std::fs::write(&path, "#!/bin/sh\necho 'Logged in using ChatGPT' >&2\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    };
+    for agent in ["codex", "kimi"] {
+        let o = s
+            .cmd()
+            .env("ZAM_CODEX_BIN", &stub)
+            .args(["proxy", "enable", agent])
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{agent}: {}\n{}", out(&o), err(&o));
+    }
+    let before_codex = CODEX.replace("\r\n", "\n").into_bytes();
+    let before_kimi = KIMI.replace("\r\n", "\n").into_bytes();
+    let backup = |path: &Path| {
+        let mut name = path.as_os_str().to_os_string();
+        name.push(".zam-proxy.bak");
+        PathBuf::from(name)
+    };
+    let backups = [backup(&codex), backup(&kimi)];
+    assert!(backups.iter().all(|p| p.is_file()));
+    let broken = b"{ broken agents registry\r\n";
+    std::fs::write(s.path("agents.json"), broken).unwrap();
+    put_failed(&s, "посредник завершился с кодом 1");
+
+    let o = s
+        .cmd()
+        .env(common::PROXY_RUN_ON.0, common::PROXY_RUN_ON.1)
+        .args(["proxy", "mode", "codex"])
+        .output()
+        .unwrap();
+    assert!(
+        err(&o).contains("Посредник памяти не запустился"),
+        "{}",
+        err(&o)
+    );
+    assert_eq!(std::fs::read(&codex).unwrap(), before_codex);
+    assert_eq!(std::fs::read(&kimi).unwrap(), before_kimi);
+    assert!(backups.iter().all(|p| !p.exists()));
+    assert_eq!(std::fs::read(s.path("agents.json")).unwrap(), broken);
+    assert!(!s.path("failed.json").exists());
+    assert!(s.path("failed.handled.json").exists());
+    assert!(!s.log().contains("не переключены"), "{}", s.log());
+}
+
 /// §9.4 (решение контроллера M9.1): без хуков возврат делает команда человека — одна строка в
 /// stderr. stderr команды не терминал — заметка отложена (`failed.handled.json` с `noted:
 /// false`): первый хук `prompt` её показывает, второй — нет.
@@ -842,6 +918,11 @@ fn proxy_ensure_race_single_supervisor() {
         "надзиратель работает"
     );
     assert!(s.is_zam(pid));
+    assert_eq!(
+        _g.alive().len(),
+        2,
+        "остались только надзиратель и serve, короткоживущие проигравшие вышли"
+    );
 }
 
 /// §9.2: `zam proxy enable` ставит автозапуск (заглушка: значение `Run` с `conhost.exe

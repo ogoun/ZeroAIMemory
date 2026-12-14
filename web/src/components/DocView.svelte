@@ -43,6 +43,7 @@
   import { hasFeature } from '../lib/features.svelte';
   import { projectRuleRel, type RuleScope } from '../lib/projectRules';
   import type { TreeRefresh } from './Tree.svelte';
+  import { teamInfo } from '../lib/teamApi';
 
   interface Props {
     user: string;
@@ -81,6 +82,9 @@
   let editing = $state(false);
   /** Открыто окно «Экспорт заметки» (M8.6; ленивый чанк `NoteExportDialog`). */
   let exporting = $state(false);
+  let sharing = $state(false);
+  let canShare = $state(false);
+  teamInfo().then((t) => (canShare = t.enabled && t.can_propose), () => {});
   /** Открыто окно переноса правила (M9.1 §10.3; ленивый чанк `RuleMoveDialog`): цель. */
   let moving = $state<RuleScope | null>(null);
   /** Итог переноса — строкой над новой заметкой, пока она открыта. */
@@ -370,6 +374,9 @@
         {#if hasFeature('note_export')}
           <button type="button" class="edit" onclick={() => (exporting = true)}>Экспорт…</button>
         {/if}
+        {#if canShare && ['knowledge', 'solution'].includes(spaceIn(user, space)?.kind ?? '')}
+          <button type="button" class="edit" onclick={() => (sharing = true)}>Предложить команде</button>
+        {/if}
         {#if moveTarget}
           <button type="button" class="edit" onclick={() => (moving = moveTarget)}>{moveTarget === 'project' ? 'В проект…' : 'В общие'}</button>
         {/if}
@@ -392,6 +399,14 @@
         load={() => import('./NoteExportDialog.svelte')}
         props={{ user, node: info.id, path: info.path, onclose: () => (exporting = false), onexpired }}
         oncancel={() => (exporting = false)}
+      />
+    {/if}
+    {#if sharing && info}
+      <Lazy
+        what="Предложение команде"
+        load={() => import('./ShareTeamDialog.svelte')}
+        props={{ source: `n:${info.id}`, title: info.path, onclose: () => (sharing = false), onexpired }}
+        oncancel={() => (sharing = false)}
       />
     {/if}
     {#if moving && info}

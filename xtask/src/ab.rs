@@ -8,11 +8,18 @@
 //!   (файлы субагентов той же сессии складываются с ней);
 //!   Codex — последний накопленный в файле `token_count.info.total_token_usage` (итоги файлов
 //!   одной сессии складываются; `input_tokens` с кэшем,
-//!   `cached_input_tokens`, `output_tokens`), сессия — `session_meta.payload.id`. Вызовы
-//!   инструментов — по **типу** блоков (`tool_use` у Claude Code; `function_call`,
-//!   `custom_tool_call`, `local_shell_call` у Codex). Строки разбираются в типы только с этими
-//!   полями: текст сообщений, команды и ответы инструментов не сохраняются, файлы не копируются
-//!   и не меняются (тест `xtask/tests/ab.rs`).
+//!   `cached_input_tokens`, `output_tokens`), сессия — `session_meta.payload.id`;
+//!   Kimi — каждая строка `usage.record.usage` (`inputOther`, `inputCacheRead`,
+//!   `inputCacheCreation`, `output`) в `sessions/<проект>/<сессия>/agents/<агент>/wire.jsonl`,
+//!   основной агент и субагенты складываются. Вызовы инструментов — по **типу** блоков
+//!   (`tool_use` у Claude Code; `function_call`, `custom_tool_call`, `local_shell_call` у Codex;
+//!   `tool.call` в `context.append_loop_event.event` у Kimi). Строки разбираются в типы только с
+//!   этими полями: текст сообщений, команды и ответы инструментов не сохраняются, файлы не
+//!   копируются и не меняются (тест `xtask/tests/ab.rs`).
+//! - **Оплачиваемый эквивалент** — в единицах свежего входного токена: `input + r*cache_read +
+//!   w*cache_creation + o*output`; Kimi `(r,w,o) = (0.1,1,5)`, Codex `(0.05,1.25,5)`. У Claude
+//!   Code тариф не задан — `equivalent = null`, а не ноль. Агент задаётся полем `agent` метки или
+//!   однозначно определяется по журналу; неоднозначность требует явного `agent`.
 //! - **Прогоны без журнала** — ошибка; с `--allow-missing` — в `missing`, в агрегаты и сравнения
 //!   не входят. Предупреждения — плечо `holdout` без метки сервера, `main` с меткой, `off` с
 //!   выдачей памяти.
@@ -107,6 +114,25 @@ pub enum Outcome {
     Fail,
 }
 
+/// Агент, журнал которого разобран; задаёт и тариф оплачиваемого эквивалента.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum AgentKind {
+    Claude,
+    Codex,
+    Kimi,
+}
+
+impl AgentKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            AgentKind::Claude => "claude",
+            AgentKind::Codex => "codex",
+            AgentKind::Kimi => "kimi",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RunLabel {
@@ -115,6 +141,9 @@ struct RunLabel {
     rep: u32,
     session: String,
     outcome: Outcome,
+    /// Агент и тариф; без поля формат должен определяться по журналу однозначно.
+    #[serde(default)]
+    agent: Option<AgentKind>,
     /// Заметка владельца (в отчёт не идёт).
     #[serde(default)]
     #[allow(dead_code)]
@@ -159,6 +188,21 @@ impl Usage {
     fn total(&self) -> u64 {
         self.input + self.cache_read + self.cache_creation + self.output
     }
+
+    /// Эквивалент в единицах свежего входного токена; у Claude тариф не назначен.
+    fn equivalent(&self, agent: AgentKind) -> Option<f64> {
+        let (r, w, o) = match agent {
+            AgentKind::Kimi => (0.1, 1.0, 5.0),
+            AgentKind::Codex => (0.05, 1.25, 5.0),
+            AgentKind::Claude => return None,
+        };
+        Some(
+            self.input as f64
+                + r * self.cache_read as f64
+                + w * self.cache_creation as f64
+                + o * self.output as f64,
+        )
+    }
 }
 
 // ---- разбор строк: только нужные поля (остальное serde пропускает, не сохраняя) ----
@@ -171,6 +215,9 @@ struct Line {
     session_id: Option<String>,
     message: Option<Message>,
     payload: Option<Payload>,
+    /// Kimi: `usage.record.usage` и `context.append_loop_event.event`.
+    usage: Option<KimiUsage>,
+    event: Option<KimiEvent>,
 }
 
 #[derive(Deserialize)]
@@ -233,6 +280,25 @@ struct CodexUsage {
     output_tokens: u64,
 }
 
+#[derive(Deserialize, Clone, Copy, Default)]
+#[serde(rename_all = "camelCase")]
+struct KimiUsage {
+    #[serde(default)]
+    input_other: u64,
+    #[serde(default)]
+    input_cache_read: u64,
+    #[serde(default)]
+    input_cache_creation: u64,
+    #[serde(default)]
+    output: u64,
+}
+
+#[derive(Deserialize)]
+struct KimiEvent {
+    #[serde(rename = "type")]
+    kind: Option<String>,
+}
+
 /// Вызовы инструментов Codex — типы `response_item.payload.type`.
 const CODEX_TOOL_ITEMS: [&str; 3] = ["function_call", "custom_tool_call", "local_shell_call"];
 
@@ -250,6 +316,16 @@ struct Scan {
     tools: HashMap<String, u64>,
     /// Сессия → файлы с её строками.
     files: HashMap<String, BTreeSet<PathBuf>>,
+    /// Сессия → форматы, обнаруженные по содержимому (для выбора тарифа без поля `agent`).
+    formats: HashMap<String, BTreeSet<AgentKind>>,
+}
+
+/// Итог разбора сессии.
+#[derive(Debug, Clone, Default)]
+struct SessionUsage {
+    usage: Usage,
+    files: usize,
+    formats: BTreeSet<AgentKind>,
 }
 
 /// Состояние разбора одного файла.
@@ -261,11 +337,27 @@ struct FileState {
     codex: HashMap<String, CodexUsage>,
 }
 
+/// `<...>/sessions/<проект>/<сессия>/agents/<агент>/wire.jsonl` → `<сессия>`.
+fn kimi_session(path: &Path) -> Option<String> {
+    if path.file_name()?.to_str()? != "wire.jsonl" {
+        return None;
+    }
+    let agent = path.parent()?;
+    if agent.parent()?.file_name()?.to_str()? != "agents" {
+        return None;
+    }
+    let session = agent.parent()?.parent()?;
+    if session.parent()?.parent()?.file_name()?.to_str()? != "sessions" {
+        return None;
+    }
+    Some(session.file_name()?.to_string_lossy().into_owned())
+}
+
 impl FileState {
     fn new(path: &Path) -> FileState {
         FileState {
             path: path.to_path_buf(),
-            current: None,
+            current: kimi_session(path),
             codex: HashMap::new(),
         }
     }
@@ -290,12 +382,29 @@ fn claude_usage(u: &ClaudeUsage) -> Usage {
     }
 }
 
+fn kimi_usage(u: &KimiUsage) -> Usage {
+    Usage {
+        input: u.input_other,
+        cache_read: u.input_cache_read,
+        cache_creation: u.input_cache_creation,
+        output: u.output,
+        tool_calls: 0,
+    }
+}
+
 impl Scan {
     fn touch(&mut self, session: &str, f: &FileState) {
         self.files
             .entry(session.to_string())
             .or_default()
             .insert(f.path.clone());
+    }
+
+    fn format(&mut self, session: &str, agent: AgentKind) {
+        self.formats
+            .entry(session.to_string())
+            .or_default()
+            .insert(agent);
     }
 
     fn line(&mut self, f: &mut FileState, l: Line) {
@@ -338,6 +447,7 @@ impl Scan {
                 counted = true;
             }
             if counted {
+                self.format(&session, AgentKind::Claude);
                 self.touch(&session, f);
             }
         }
@@ -346,15 +456,34 @@ impl Scan {
                 (Some("event_msg"), Some("token_count")) => {
                     if let Some(t) = p.info.and_then(|i| i.total_token_usage) {
                         f.codex.insert(session.clone(), t);
+                        self.format(&session, AgentKind::Codex);
                         self.touch(&session, f);
                     }
                 }
                 (Some("response_item"), Some(k)) if CODEX_TOOL_ITEMS.contains(&k) => {
                     *self.tools.entry(session.clone()).or_default() += 1;
+                    self.format(&session, AgentKind::Codex);
                     self.touch(&session, f);
                 }
                 _ => {}
             }
+        }
+        if l.kind.as_deref() == Some("usage.record")
+            && let Some(u) = l.usage
+        {
+            self.plain
+                .entry(session.clone())
+                .or_default()
+                .add(&kimi_usage(&u));
+            self.format(&session, AgentKind::Kimi);
+            self.touch(&session, f);
+        }
+        if l.kind.as_deref() == Some("context.append_loop_event")
+            && l.event.and_then(|e| e.kind).as_deref() == Some("tool.call")
+        {
+            *self.tools.entry(session.clone()).or_default() += 1;
+            self.format(&session, AgentKind::Kimi);
+            self.touch(&session, f);
         }
     }
 
@@ -371,20 +500,25 @@ impl Scan {
         }
     }
 
-    /// Сессия → (usage, число файлов).
-    fn finish(self) -> BTreeMap<String, (Usage, usize)> {
-        let mut out: BTreeMap<String, (Usage, usize)> = BTreeMap::new();
+    fn finish(self) -> BTreeMap<String, SessionUsage> {
+        let mut out: BTreeMap<String, SessionUsage> = BTreeMap::new();
         for ((s, _), u) in &self.claude {
-            out.entry(s.clone()).or_default().0.add(&claude_usage(u));
+            out.entry(s.clone())
+                .or_default()
+                .usage
+                .add(&claude_usage(u));
         }
         for (s, u) in &self.plain {
-            out.entry(s.clone()).or_default().0.add(u);
+            out.entry(s.clone()).or_default().usage.add(u);
         }
         for (s, n) in &self.tools {
-            out.entry(s.clone()).or_default().0.tool_calls += n;
+            out.entry(s.clone()).or_default().usage.tool_calls += n;
         }
         for (s, f) in &self.files {
-            out.entry(s.clone()).or_default().1 = f.len();
+            out.entry(s.clone()).or_default().files = f.len();
+        }
+        for (s, formats) in self.formats {
+            out.entry(s).or_default().formats = formats;
         }
         out
     }
@@ -430,8 +564,8 @@ fn jsonl_files(dir: &Path) -> Result<Vec<PathBuf>> {
     Ok(out)
 }
 
-/// Учёт по сессиям: (usage, число файлов).
-fn transcripts(dir: &Path) -> Result<BTreeMap<String, (Usage, usize)>> {
+/// Учёт по сессиям: токены, число файлов и обнаруженные форматы.
+fn transcripts(dir: &Path) -> Result<BTreeMap<String, SessionUsage>> {
     let mut scan = Scan::default();
     for p in jsonl_files(dir)? {
         scan.file(&p)?;
@@ -730,6 +864,7 @@ struct RunRow {
     rep: u32,
     session: String,
     outcome: Outcome,
+    agent: AgentKind,
     transcripts: usize,
     input: u64,
     cache_read: u64,
@@ -737,6 +872,8 @@ struct RunRow {
     output: u64,
     total: u64,
     tool_calls: u64,
+    /// Стоимость в единицах свежего входного токена; `null` — тариф не назначен (Claude).
+    equivalent: Option<f64>,
     /// Выдано памятью сессии и её субагентам; `null` — без `--server`.
     memory: Option<u64>,
     /// Выдано памятью только сессии (`GET /sessions/{id}`, как в отчётах 0.0.14).
@@ -791,6 +928,21 @@ fn per_task(rows: &[&RunRow], name: &str) -> BTreeMap<String, f64> {
         .collect()
 }
 
+/// Средний эквивалент по повторам, только среди прогонов с назначенным тарифом.
+fn equivalent_per_task(rows: &[&RunRow]) -> BTreeMap<String, f64> {
+    let mut acc: BTreeMap<String, (f64, usize)> = BTreeMap::new();
+    for r in rows {
+        if let Some(v) = r.equivalent {
+            let e = acc.entry(r.task.clone()).or_default();
+            e.0 += v;
+            e.1 += 1;
+        }
+    }
+    acc.into_iter()
+        .map(|(k, (s, n))| (k, s / n as f64))
+        .collect()
+}
+
 /// Доля открытых подсказок плеча (M7.5 §8.8 п. 2): суммы по прогонам с данными сервера —
 /// `{runs, shown, opened, share}` (`share` — `opened / shown`, без показов — `null`); ни у одного
 /// прогона данных нет (без `--server`, сервер без признака) — `null`.
@@ -832,10 +984,32 @@ fn arm_json(rows: &[&RunRow]) -> Value {
         let v: Vec<f64> = per_task(rows, m).into_values().collect();
         avg.insert(m.into(), json!(estimate_with(&v, BOOTSTRAP_M6)));
     }
+    let equivalent = equivalent_per_task(rows);
+    let equivalent_runs = rows.iter().filter(|r| r.equivalent.is_some()).count();
+    sum.insert(
+        "equivalent".into(),
+        if equivalent_runs == 0 {
+            Value::Null
+        } else {
+            json!(rows.iter().filter_map(|r| r.equivalent).sum::<f64>())
+        },
+    );
+    avg.insert(
+        "equivalent".into(),
+        if equivalent.is_empty() {
+            Value::Null
+        } else {
+            json!(estimate_with(
+                &equivalent.into_values().collect::<Vec<_>>(),
+                BOOTSTRAP_M6
+            ))
+        },
+    );
     let pass: Vec<f64> = per_task(rows, "pass").into_values().collect();
     json!({
         "runs": rows.len(),
         "tasks": tasks.len(),
+        "equivalent_runs": equivalent_runs,
         "sum": sum,
         "per_task": avg,
         "pass_rate": estimate_with(&pass, BOOTSTRAP_M6),
@@ -861,6 +1035,12 @@ fn compare_json(base: &str, arm: &str, rows: &[RunRow]) -> Option<Value> {
         let pairs: Vec<(f64, f64)> = common.iter().map(|t| (pa[t], pb[t])).collect();
         ratio_estimate_with(&pairs, BOOTSTRAP_M6, SEED)
     };
+    let (ea, eb) = (equivalent_per_task(&a), equivalent_per_task(&b));
+    let equivalent_pairs: Vec<(f64, f64)> = common
+        .iter()
+        .filter_map(|t| ea.get(t).zip(eb.get(t)).map(|(a, b)| (*a, *b)))
+        .collect();
+    let r_equivalent = ratio_estimate_with(&equivalent_pairs, BOOTSTRAP_M6, SEED);
     let (pa, pb) = (per_task(&a, "pass"), per_task(&b, "pass"));
     let d: Vec<f64> = common.iter().map(|t| pa[t] - pb[t]).collect();
     Some(json!({
@@ -872,6 +1052,8 @@ fn compare_json(base: &str, arm: &str, rows: &[RunRow]) -> Option<Value> {
         "r_cache_read": ratio("cache_read"),
         "r_output": ratio("output"),
         "r_tool_calls": ratio("tool_calls"),
+        "r_equivalent": r_equivalent,
+        "equivalent_tasks": equivalent_pairs.len(),
         "d_pass_rate": estimate_with(&d, BOOTSTRAP_M6),
     }))
 }
@@ -960,16 +1142,16 @@ fn markdown(j: &Value) -> String {
         "# Агентный A/B (M6 §12)\n\nпрогонов {}, задач {}; интервалы — 95 % бутстреп задач \
          ({BOOTSTRAP_M6} выборок); память — сессия с субагентами, память сессии — без них\n\n\
          ## Плечи (среднее на задачу)\n\n\
-         | плечо | прогонов | задач | вход | кэш чтение | кэш запись | выход | всего | память | \
-         память сессии | инструменты | доля успешных | открыто |\n\
-         |---|---|---|---|---|---|---|---|---|---|---|---|---|\n",
+         | плечо | прогонов | задач | вход | кэш чтение | кэш запись | выход | всего | эквивалент | \
+         память | память сессии | инструменты | доля успешных | открыто |\n\
+         |---|---|---|---|---|---|---|---|---|---|---|---|---|---|\n",
         j["runs"], j["tasks"]
     );
     if let Some(arms) = j["arms"].as_object() {
         for (name, a) in arms {
             let pt = &a["per_task"];
             s.push_str(&format!(
-                "| {name} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |\n",
+                "| {name} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |\n",
                 a["runs"],
                 a["tasks"],
                 est0(&pt["input"]),
@@ -977,6 +1159,7 @@ fn markdown(j: &Value) -> String {
                 est0(&pt["cache_creation"]),
                 est0(&pt["output"]),
                 est0(&pt["total"]),
+                est0(&pt["equivalent"]),
                 est0(&pt["memory"]),
                 est0(&pt["memory_session"]),
                 est(&pt["tool_calls"]),
@@ -995,13 +1178,15 @@ fn markdown(j: &Value) -> String {
             );
             s.push_str(&format!(
                 "- R {a} / {b} (задач {}): всего {}, вход {}, кэш чтение {}, выход {}, \
-                 инструменты {}; Δ доли успешных {}\n",
+                 инструменты {}, эквивалент {} (задач с тарифом {}); Δ доли успешных {}\n",
                 c["tasks"],
                 est(&c["r_total"]),
                 est(&c["r_input"]),
                 est(&c["r_cache_read"]),
                 est(&c["r_output"]),
                 est(&c["r_tool_calls"]),
+                est(&c["r_equivalent"]),
+                c["equivalent_tasks"],
                 est(&c["d_pass_rate"]),
             ));
         }
@@ -1073,12 +1258,31 @@ pub fn main(a: AbArgs) -> Result<()> {
     // прогоны без журнала (ревью задачи 12, I3): в агрегаты не входят, перечисляются отдельно
     let mut missing: Vec<Value> = Vec::new();
     for r in &file.run {
-        let (u, n) = usage.get(&r.session).copied().unwrap_or_default();
-        if n == 0 {
+        let Some(found) = usage.get(&r.session).filter(|s| s.files > 0) else {
             missing.push(json!({"task": r.task, "arm": r.arm, "rep": r.rep,
                                 "session": r.session, "outcome": r.outcome}));
             continue;
-        }
+        };
+        let agent = match (r.agent, found.formats.len()) {
+            (Some(agent), _) => agent,
+            (None, 1) => *found.formats.iter().next().unwrap(),
+            _ => bail!(
+                "сессия {}: формат журнала неоднозначен (обнаружено: {}); задайте в [[run]] \
+                 agent = \"kimi\"|\"codex\"|\"claude\"",
+                r.session,
+                if found.formats.is_empty() {
+                    "нет".to_string()
+                } else {
+                    found
+                        .formats
+                        .iter()
+                        .map(|a| a.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                }
+            ),
+        };
+        let u = found.usage;
         let mem = match server.as_mut() {
             Some(s) => Some(s.run(&r.session)?),
             None => None,
@@ -1089,13 +1293,15 @@ pub fn main(a: AbArgs) -> Result<()> {
             rep: r.rep,
             session: r.session.clone(),
             outcome: r.outcome,
-            transcripts: n,
+            agent,
+            transcripts: found.files,
             input: u.input,
             cache_read: u.cache_read,
             cache_creation: u.cache_creation,
             output: u.output,
             total: u.total(),
             tool_calls: u.tool_calls,
+            equivalent: u.equivalent(agent),
             memory: mem.map(|m| m.session + m.subagent_tokens),
             memory_session: mem.map(|m| m.session),
             subagents: mem.map(|m| m.subagents),
@@ -1219,21 +1425,19 @@ mod tests {
         scan_file(&mut sc, "b.jsonl", &[claude("s", "m", 6, "text")]);
         let got = sc.finish();
         assert_eq!(
-            got["s"],
-            (
-                Usage {
-                    input: 3,
-                    cache_read: 4,
-                    cache_creation: 5,
-                    output: 6,
-                    tool_calls: 1
-                },
-                2
-            )
+            got["s"].usage,
+            Usage {
+                input: 3,
+                cache_read: 4,
+                cache_creation: 5,
+                output: 6,
+                tool_calls: 1
+            }
         );
-        assert_eq!(got["s"].0.total(), 18);
-        assert_eq!(got["t"].0.output, 1);
-        assert_eq!(got["t"].1, 1);
+        assert_eq!(got["s"].files, 2);
+        assert_eq!(got["s"].usage.total(), 18);
+        assert_eq!(got["t"].usage.output, 1);
+        assert_eq!(got["t"].files, 1);
     }
 
     /// Codex: последний итог файла, вход без кэша; `info: null` итог не сбрасывает; итоги двух
@@ -1265,9 +1469,15 @@ mod tests {
                 tc(3, 0, 1),
             ],
         );
-        let u = sc.finish()["c1"];
+        let u = &sc.finish()["c1"];
         assert_eq!(
-            (u.0.input, u.0.cache_read, u.0.output, u.0.tool_calls, u.1),
+            (
+                u.usage.input,
+                u.usage.cache_read,
+                u.usage.output,
+                u.usage.tool_calls,
+                u.files
+            ),
             (9, 4, 3, 1, 2)
         );
     }
@@ -1337,6 +1547,7 @@ mod tests {
             rep: 1,
             session: format!("s-{arm}"),
             outcome: Outcome::Pass,
+            agent: AgentKind::Claude,
             transcripts: 1,
             input: 0,
             cache_read: 0,
@@ -1344,6 +1555,7 @@ mod tests {
             output: 0,
             total: 0,
             tool_calls: 0,
+            equivalent: None,
             memory,
             memory_session: memory,
             subagents: memory.map(|_| 0),
@@ -1376,6 +1588,7 @@ mod tests {
             rep: 1,
             session: format!("s-{arm}-{task}"),
             outcome: Outcome::Pass,
+            agent: AgentKind::Claude,
             transcripts: 1,
             input: 1,
             cache_read: 0,
@@ -1383,6 +1596,7 @@ mod tests {
             output: 1,
             total: 2,
             tool_calls: 0,
+            equivalent: None,
             memory: Some(0),
             memory_session: Some(0),
             subagents: Some(0),

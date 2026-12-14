@@ -9,7 +9,7 @@
 //!   назначение незнакомой задачи (записала более новая версия) хранится, но не действует.
 //!   Правит строку только `PATCH /auth/settings {models}` ([`crate::api::user_settings`]).
 //! - **Задачи** — серверный перечень [`ModelTask`] (порядок показа — [`ModelTask::ALL`]):
-//!   справка к запросу агента и четыре вида внутренних работ. Назначение `for` — задача → id
+//!   справка к запросу агента и шесть видов внутренних работ. Назначение `for` — задача → id
 //!   подключения; нет ключа (или подключения с таким id) — модель задачи не выбрана. Работа и
 //!   справка берут подключение своей задачи в момент вызова
 //!   ([`super::settings::UserWorks::model_for`]).
@@ -90,13 +90,15 @@ pub enum ModelTask {
     Rules,
     /// Уборка памяти.
     Tidy,
+    /// Предложения личных знаний в общую память команды.
+    Team,
     /// Тестовый вид работ `echo` (только `test-hooks`).
     #[cfg(feature = "test-hooks")]
     Echo,
 }
 
 impl ModelTask {
-    /// Все задачи в порядке показа (последние три вида — группа «Саморефлексия памяти» WebUI).
+    /// Все задачи в порядке показа (последние пять видов — группа «Саморефлексия памяти» WebUI).
     #[cfg(not(feature = "test-hooks"))]
     pub const ALL: &'static [ModelTask] = &[
         ModelTask::Preprocess,
@@ -104,6 +106,7 @@ impl ModelTask {
         ModelTask::Probes,
         ModelTask::Rules,
         ModelTask::Tidy,
+        ModelTask::Team,
     ];
     /// Все задачи в порядке показа и тестовая `echo`.
     #[cfg(feature = "test-hooks")]
@@ -113,6 +116,7 @@ impl ModelTask {
         ModelTask::Probes,
         ModelTask::Rules,
         ModelTask::Tidy,
+        ModelTask::Team,
         ModelTask::Echo,
     ];
 
@@ -123,6 +127,7 @@ impl ModelTask {
             ModelTask::Probes => "probes",
             ModelTask::Rules => "rules",
             ModelTask::Tidy => "tidy",
+            ModelTask::Team => "team",
             #[cfg(feature = "test-hooks")]
             ModelTask::Echo => "echo",
         }
@@ -136,6 +141,7 @@ impl ModelTask {
             ModelTask::Probes => "Пробные вопросы ночной проверки",
             ModelTask::Rules => "Кандидаты в Rules",
             ModelTask::Tidy => "Уборка памяти",
+            ModelTask::Team => "Предложения в общую память команды",
             #[cfg(feature = "test-hooks")]
             ModelTask::Echo => "Тестовый вид работ",
         }
@@ -152,6 +158,7 @@ impl ModelTask {
             WorkKind::Rules => ModelTask::Rules,
             WorkKind::Tidy => ModelTask::Tidy,
             WorkKind::Explain => ModelTask::Explain,
+            WorkKind::Team => ModelTask::Team,
             #[cfg(feature = "test-hooks")]
             WorkKind::Echo => ModelTask::Echo,
         }
@@ -361,8 +368,9 @@ impl UserModels {
 }
 
 /// Перенос прежних подключений одного пользователя (§17.6г п. 5) по его строкам `user_settings`:
-/// `works.model` → «Модель работ», назначена видам работ (`explain`, `probes`, `rules`, `tidy`);
-/// своё `preprocess.model` → «Модель справки», назначена `preprocess` (совпадает с `works.model`
+/// `works.model` → «Модель работ», назначена прежним видам работ (`explain`, `probes`, `rules`,
+/// `tidy`); новая работа `team` и тестовая `echo` прежнее подключение не наследуют. Своё
+/// `preprocess.model` → «Модель справки», назначена `preprocess` (совпадает с `works.model`
 /// целиком — все поля подключения: предел ответа, `body_extra`, способ ключа, — одно подключение
 /// «Модель работ»; иначе два: собственные настройки справки не теряются — поправка спецификации
 /// 2026-12-06 по рецензии T13г); без своего
@@ -384,7 +392,12 @@ pub fn migrate(rows: &[(String, Value)], mut new_id: impl FnMut() -> Id) -> User
             name: WORKS_MODEL_NAME.into(),
             conn,
         });
-        for t in ModelTask::ALL.iter().filter(|t| t.kind().is_some()) {
+        for t in ModelTask::ALL.iter().filter(|t| {
+            matches!(
+                **t,
+                ModelTask::Explain | ModelTask::Probes | ModelTask::Rules | ModelTask::Tidy
+            )
+        }) {
             out.assign(*t, Some(id));
         }
         id
@@ -581,13 +594,27 @@ mod tests {
             .collect()
     }
 
+    /// Виды работ, существовавшие до появления `team`.
+    fn legacy_work_tasks() -> Vec<ModelTask> {
+        ModelTask::ALL
+            .iter()
+            .copied()
+            .filter(|t| {
+                matches!(
+                    *t,
+                    ModelTask::Explain | ModelTask::Probes | ModelTask::Rules | ModelTask::Tidy
+                )
+            })
+            .collect()
+    }
+
     /// §17.6г п. 5, четыре случая: только `works.model`; своё `preprocess.model` (другое);
     /// оба одинаковые — одно подключение; нет ни одного — пусто. Записи Vault — те же.
     #[test]
     fn migrate_four_cases() {
         let w = conn("192.168.1.5", "qwen");
         let p = conn("192.168.1.6", "gemma");
-        // только works.model: «Модель работ» у всех задач, справка — тоже
+        // только works.model: «Модель работ» у прежних работ и справки; team и echo — без модели
         let (id, next) = ids();
         let m = migrate(&[row(WORKS_MODEL, &w)], next);
         assert_eq!(m.list.len(), 1);
@@ -596,7 +623,9 @@ mod tests {
             (id[0], WORKS_MODEL_NAME, &w)
         );
         for t in ModelTask::ALL {
-            assert_eq!(m.for_task(*t).map(|x| x.id), Some(id[0]), "{t:?}");
+            let expected =
+                (*t == ModelTask::Preprocess || legacy_work_tasks().contains(t)).then_some(id[0]);
+            assert_eq!(m.for_task(*t).map(|x| x.id), expected, "{t:?}");
         }
         // своё preprocess.model: второе подключение — только справке
         let (id, next) = ids();
@@ -607,8 +636,13 @@ mod tests {
             (id[1], PRE_MODEL_NAME, p.vault)
         );
         assert_eq!(m.for_task(ModelTask::Preprocess).map(|x| x.id), Some(id[1]));
-        for t in work_tasks() {
+        for t in legacy_work_tasks() {
             assert_eq!(m.for_task(t).map(|x| x.id), Some(id[0]), "{t:?}");
+        }
+        for t in work_tasks() {
+            if !legacy_work_tasks().contains(&t) {
+                assert_eq!(m.for_task(t), None, "{t:?}");
+            }
         }
         assert!(m.executor(id[0]) && !m.executor(id[1]));
         // одинаковые целиком — одно подключение
@@ -785,10 +819,11 @@ mod tests {
     fn tasks_order_and_kinds() {
         let keys: Vec<&str> = ModelTask::ALL.iter().map(|t| t.as_str()).collect();
         assert_eq!(
-            &keys[..5],
-            ["preprocess", "explain", "probes", "rules", "tidy"]
+            &keys[..6],
+            ["preprocess", "explain", "probes", "rules", "tidy", "team"]
         );
         assert_eq!(ModelTask::parse("tidy"), Some(ModelTask::Tidy));
+        assert_eq!(ModelTask::parse("team"), Some(ModelTask::Team));
         assert_eq!(ModelTask::parse("works"), None);
         assert_eq!(ModelTask::Preprocess.kind(), None);
         for k in WorkKind::ALL {

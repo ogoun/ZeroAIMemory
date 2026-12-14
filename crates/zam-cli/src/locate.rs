@@ -165,13 +165,52 @@ enum Read {
     Failed(String),
 }
 
-fn read_limited(path: &Path) -> Read {
-    let meta = match std::fs::metadata(path) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Read::Skip,
+/// Метаданные обычного файла `path` ниже доверенного `trusted`, без перехода по ссылкам внутри.
+/// Сам `trusted` может быть ссылкой: его выбрал поиск проекта или профиль пользователя.
+fn regular_under(trusted: &Path, path: &Path) -> std::io::Result<Option<std::fs::Metadata>> {
+    let rel = path.strip_prefix(trusted).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "путь вне доверенного каталога",
+        )
+    })?;
+    let mut cur = trusted.to_path_buf();
+    let mut parts = rel.components().peekable();
+    let mut meta = None;
+    while let Some(part) = parts.next() {
+        match part {
+            Component::Normal(name) => cur.push(name),
+            Component::CurDir => continue,
+            _ => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "относительный путь выходит из доверенного каталога",
+                ));
+            }
+        }
+        let m = match std::fs::symlink_metadata(&cur) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        if m.file_type().is_symlink()
+            || (parts.peek().is_some() && !m.is_dir())
+            || (parts.peek().is_none() && !m.is_file())
+        {
+            return Ok(None);
+        }
+        meta = Some(m);
+    }
+    Ok(meta)
+}
+
+fn read_limited_under(trusted: &Path, path: &Path) -> Read {
+    let meta = match regular_under(trusted, path) {
+        Ok(Some(m)) => m,
+        Ok(None) => return Read::Skip,
         Err(e) => return Read::Failed(e.to_string()),
     };
-    if !meta.is_file() || meta.len() > MAX_FILE {
+    if meta.len() > MAX_FILE {
         return Read::Skip;
     }
     match std::fs::read(path) {
@@ -182,6 +221,10 @@ fn read_limited(path: &Path) -> Read {
         Ok(_) => Read::Skip,
         Err(e) => Read::Failed(e.to_string()),
     }
+}
+
+fn read_limited(path: &Path) -> Read {
+    read_limited_under(path.parent().unwrap_or(Path::new(".")), path)
 }
 
 /// Адрес сервера должен быть http(s)://. Адрес в кавычках — подсказка: cmd.exe одинарные
@@ -356,8 +399,11 @@ fn home_config_path(home: &Path) -> PathBuf {
 /// `T::default()`; не читается или не разбирается — ошибка с путём. BOM в начале файла допустим
 /// (fix round 3). Один разбор на поиск настроек ([`resolve`]) и секции клиента
 /// ([`home_update_auto`]).
-fn read_home_config<T: serde::de::DeserializeOwned + Default>(path: &Path) -> Result<T, String> {
-    match read_limited(path) {
+fn read_home_config<T: serde::de::DeserializeOwned + Default>(
+    home: &Path,
+    path: &Path,
+) -> Result<T, String> {
+    match read_limited_under(home, path) {
         Read::Skip => Ok(T::default()),
         Read::Failed(e) => Err(format!("не удалось прочитать {}: {e}", path.display())),
         Read::Text(t) => toml::from_str(t.strip_prefix('\u{feff}').unwrap_or(&t))
@@ -383,7 +429,7 @@ struct UpdateSection {
 /// ошибка с путём. Поиск настроек ([`resolve`]) секцию не читает: ошибка в ней выключает только
 /// чтение этого ключа, а не команды `zam`.
 pub fn home_update_auto(home: &Path) -> Result<Option<bool>, String> {
-    read_home_config::<HomeUpdate>(&home_config_path(home)).map(|c| c.update.auto)
+    read_home_config::<HomeUpdate>(home, &home_config_path(home)).map(|c| c.update.auto)
 }
 
 /// Порт посредника памяти по умолчанию (M9.1 §10.3).
@@ -408,7 +454,7 @@ struct ProxySection {
 /// и не может меняться от запуска к запуску **[решение исполнителя M9.1]**.
 pub fn home_proxy_port(home: &Path) -> Result<u16, String> {
     let path = home_config_path(home);
-    match read_home_config::<HomeProxy>(&path)?.proxy.port {
+    match read_home_config::<HomeProxy>(home, &path)?.proxy.port {
         None => Ok(PROXY_PORT_DEFAULT),
         Some(0) => Err(format!("{}: [proxy] port — от 1 до 65535", path.display())),
         Some(p) => Ok(p),
@@ -501,7 +547,7 @@ pub fn resolve(
     //    токен другого сервера на этот не отправляется
     if r.url.is_none() || r.token.is_none() {
         let path = home_config_path(home);
-        let cfg: HomeConfig = read_home_config(&path)?;
+        let cfg: HomeConfig = read_home_config(home, &path)?;
         if r.url.is_none()
             && let Some(value) = nonempty(cfg.url.as_deref())
         {
@@ -568,7 +614,7 @@ pub enum TopUrl {
 /// битый файл или не та форма (`servers` не таблица) — ошибка, а не тихая чистка.
 fn home_doc(home: &Path) -> Result<(PathBuf, toml::Table, HomeConfig), String> {
     let path = home.join(".zeroaimemory").join("config.toml");
-    let t: toml::Table = match read_limited(&path) {
+    let t: toml::Table = match read_limited_under(home, &path) {
         Read::Skip => toml::Table::new(),
         Read::Failed(e) => return Err(format!("не удалось прочитать {}: {e}", path.display())),
         Read::Text(s) => toml::from_str(s.strip_prefix('\u{feff}').unwrap_or(&s))
@@ -807,14 +853,17 @@ pub fn plan_home_url(home: &Path, url: &str, token: &str) -> Result<HomeUrlPlan,
 /// Ближайший вверх от `start` файл решения: в каждом каталоге сначала
 /// `.zeroaimemory/solution.toml` (§11.1), затем `solution.toml` (совместимость с M0).
 pub fn find_solution(start: &Path) -> Option<PathBuf> {
-    ancestors(start)
-        .flat_map(|d| {
-            [
-                d.join(".zeroaimemory").join("solution.toml"),
-                d.join("solution.toml"),
-            ]
-        })
-        .find(|p| p.is_file())
+    for d in ancestors(start) {
+        for p in [
+            d.join(".zeroaimemory").join("solution.toml"),
+            d.join("solution.toml"),
+        ] {
+            if matches!(regular_under(d, &p), Ok(Some(_))) {
+                return Some(p);
+            }
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -1019,6 +1068,48 @@ mod tests {
         let f = mid.join(".zeroaimemory").join("solution.toml");
         std::fs::write(&f, "").unwrap();
         assert_eq!(find_solution(&cwd), Some(f));
+    }
+
+    #[test]
+    fn settings_links_outside_are_ignored() {
+        let root = tmp("settings-links");
+        let cwd = root.join("project/sub");
+        let outside = root.join("outside");
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let target = outside.join("solution.toml");
+        std::fs::write(&target, "id = 'outside'").unwrap();
+        let link = root.join("project/solution.toml");
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_file(&target, &link);
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&target, &link);
+        if let Err(e) = linked {
+            eprintln!("ссылка не создана, проверка пропущена: {e}");
+            return;
+        }
+        assert_eq!(find_solution(&cwd), None);
+        std::fs::remove_file(&link).unwrap();
+
+        let dir_target = root.join("project/.zeroaimemory");
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_dir(&outside, &dir_target);
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&outside, &dir_target);
+        linked.unwrap();
+        assert_eq!(find_solution(&cwd), None);
+
+        let home = root.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(outside.join("config.toml"), "url = 'http://outside:1'\n").unwrap();
+        let home_link = home.join(".zeroaimemory");
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_dir(&outside, &home_link);
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&outside, &home_link);
+        linked.unwrap();
+        let r = res(&Flags::default(), &[], &cwd, &home);
+        assert!(r.url.is_none() && r.token.is_none(), "{r:?}");
     }
 
     #[test]

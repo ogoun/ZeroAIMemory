@@ -11,7 +11,15 @@ pub const SETTINGS: &str = "/api/v1/auth/settings";
 pub const TEST: &str = "/api/v1/models/test";
 /// Задачи перечня (порядок показа сервера) и тестовая `echo` (интеграционные тесты собираются с
 /// `test-hooks`: вид работ `echo` — своя задача).
-pub const TASKS: [&str; 6] = ["preprocess", "explain", "probes", "rules", "tidy", "echo"];
+pub const TASKS: [&str; 7] = [
+    "preprocess",
+    "explain",
+    "probes",
+    "rules",
+    "tidy",
+    "team",
+    "echo",
+];
 /// Имя подключения, которое добавляют помощники.
 pub const NAME: &str = "Модель";
 

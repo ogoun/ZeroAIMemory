@@ -34,15 +34,37 @@ fn one_line(s: &str) -> String {
 
 /// Пользовательское сообщение вызова: `shown` — `(заголовок источника, превью с подсветкой)`.
 pub fn user_message(task: &str, shown: &[(String, String)]) -> String {
+    user_message_with_preview(task, shown, PREVIEW_TOKENS)
+}
+
+pub fn user_message_with_preview(
+    task: &str,
+    shown: &[(String, String)],
+    preview_tokens: usize,
+) -> String {
+    user_message_with_limits(task, shown, preview_tokens, preview_tokens)
+}
+
+pub fn user_message_with_limits(
+    task: &str,
+    shown: &[(String, String)],
+    first_four_tokens: usize,
+    other_tokens: usize,
+) -> String {
     let mut out = String::from("REQUEST:\n");
     out.push_str(&cut(task.trim(), TASK_TOKENS));
     out.push_str("\n\nEXCERPTS:\n");
     for (i, (head, text)) in shown.iter().enumerate() {
+        let limit = if i < 4 {
+            first_four_tokens
+        } else {
+            other_tokens
+        };
         out.push_str(&format!(
             "[{}] {}: {}\n",
             i + 1,
             one_line(head),
-            cut(&one_line(text), PREVIEW_TOKENS)
+            cut(&one_line(text), limit)
         ));
     }
     out.push_str("\nReply now.");
@@ -74,5 +96,27 @@ mod tests {
         assert!(m.ends_with("Reply now."));
         let total = count_tokens(SYSTEM) + count_tokens(&m);
         assert!(total < 900, "{total}");
+    }
+
+    #[test]
+    fn preview_limit_is_per_profile() {
+        let text = "слово ".repeat(200);
+        let shown = vec![("запись".into(), text)];
+        let full = user_message("запрос", &shown);
+        let short = user_message_with_preview("запрос", &shown, 50);
+        assert!(count_tokens(&short) < count_tokens(&full));
+        assert_eq!(
+            full,
+            user_message_with_preview("запрос", &shown, PREVIEW_TOKENS)
+        );
+    }
+
+    #[test]
+    fn mixed_preview_limits_keep_flag_only_in_first_four() {
+        let text = format!("{} DisablePython", "слово ".repeat(70));
+        let shown = vec![("запись".into(), text); 5];
+        let message = user_message_with_limits("запрос", &shown, 120, 50);
+        assert_eq!(message.matches("DisablePython").count(), 4, "{message}");
+        assert!(message.contains("[5] запись:"));
     }
 }

@@ -383,6 +383,7 @@ pub fn forward_with_retry(
         let mut reader = resp_body.into_reader();
         let mut buf = vec![0u8; READ_BUF];
         let mut piece = Vec::with_capacity(READ_BUF + 16);
+        let mut copied = 0u64;
         loop {
             let n = match reader.read(&mut buf) {
                 Ok(0) => break,
@@ -398,6 +399,7 @@ pub fn forward_with_retry(
                 }
             };
             let data = &buf[..n];
+            copied = copied.saturating_add(n as u64);
             let w = if framing == Framing::Chunked {
                 piece.clear();
                 piece.extend_from_slice(format!("{n:X}\r\n").as_bytes());
@@ -412,6 +414,9 @@ pub fn forward_with_retry(
                 return Err(e);
             }
             tap.chunk(data);
+        }
+        if matches!(framing, Framing::Length(expected) if copied != expected) {
+            complete = false;
         }
         // оборванное тело не завершается: клиент увидит обрыв, а не полный ответ
         if complete

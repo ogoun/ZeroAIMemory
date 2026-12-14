@@ -24,7 +24,7 @@
 //!   `/proc/stat` (мс от эпохи). Завершившийся процесс (Windows — код выхода есть, Linux — зомби)
 //!   — «процесса нет». Метка среды ([`host_id`]): Linux — `boot_id` и пространство pid, Windows —
 //!   имя машины. Юнит-тесты (и фича `test-hooks`) — подмена списка (`set_fake_processes`, на
-//!   поток; метка среды тогда — [`FAKE_HOST`]).
+//!   поток; метка среды тогда — `FAKE_HOST`).
 //!
 //! Здесь же — запуск фоновых процессов, которых хук не ждёт: [`detach`] и [`spawn_detached`]; свой
 //! путь exe ([`own_exe`]) и завершение процесса ([`terminate`]) — надзиратель посредника памяти
@@ -190,7 +190,7 @@ pub const FAKE_HOST: &str = "test";
 /// boot_id` общий у контейнеров одного ядра, пространство pid — своё у каждого; новая загрузка —
 /// новый `boot_id`, тики поля 22 от неё); Windows — `windows:<имя машины>` (`GetComputerNameExW`,
 /// DNS-имя); прочие ОС и сбой — `None` (живость по процессу не свидетельствует). Подмена
-/// процессов — [`FAKE_HOST`].
+/// процессов — `FAKE_HOST`.
 pub fn host_id() -> Option<String> {
     #[cfg(any(test, feature = "test-hooks"))]
     if FAKE_PROCS.with(|f| f.borrow().is_some()) {
@@ -274,7 +274,7 @@ thread_local! {
 }
 
 /// Подменяет процессы машины для [`probe`] и [`info`] в текущем потоке, метку среды — на
-/// [`FAKE_HOST`] (юнит-тесты и фича `test-hooks`, M8.10 §7 п. 6).
+/// `FAKE_HOST` (юнит-тесты и фича `test-hooks`, M8.10 §7 п. 6).
 #[cfg(any(test, feature = "test-hooks"))]
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn set_fake_processes(v: Vec<ProcInfo>) {

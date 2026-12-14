@@ -41,11 +41,12 @@ use zam_core::proxy::{ProxyMode, Step};
 use super::classify::{ReqInfo, classify_body};
 use super::decode;
 use super::history::{Delta, branch_key, delta, history_items};
+use super::http::header;
 use super::log::log;
 use super::paths::{ProxyPaths, hex16};
 
 use super::state::SessionState;
-use super::step::{build_step, is_content};
+use super::step::{build_step, is_content, normalized_args};
 use super::tap::TapResult;
 use crate::cmd::hook::Agent;
 
@@ -74,6 +75,8 @@ pub struct Job {
     pub ms: u64,
     /// То же состояние, которым пользовалась пересборка запроса.
     pub state: Option<Arc<Mutex<SessionState>>>,
+    /// Корень решения из регистрации для относительных путей файловых вызовов.
+    pub root: Option<String>,
     /// Режим, выбранный до передачи на границе хода.
     pub mode: ProxyMode,
     /// Счётчик локального сжатия уже зарезервирован перехватом.
@@ -131,12 +134,12 @@ impl PipelineTx {
         let n = job.body.len();
         let before = self.queued.fetch_add(n, Ordering::SeqCst);
         let why = if before.saturating_add(n) > self.bytes_max {
-            "тела в очереди больше 256 МиБ"
+            format!("тела в очереди больше {} МиБ", self.bytes_max >> 20)
         } else {
             match self.tx.try_send(job) {
                 Ok(()) => return true,
-                Err(TrySendError::Full(_)) => "в очереди 64 задания",
-                Err(TrySendError::Disconnected(_)) => "поток разбора остановлен",
+                Err(TrySendError::Full(_)) => "в очереди 64 задания".to_string(),
+                Err(TrySendError::Disconnected(_)) => "поток разбора остановлен".to_string(),
             }
         };
         self.queued.fetch_sub(n, Ordering::SeqCst);
@@ -196,14 +199,6 @@ fn run(
     }
 }
 
-/// Значение заголовка `name` как текст.
-fn header<'a>(headers: &'a [(String, Vec<u8>)], name: &str) -> Option<&'a str> {
-    headers
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case(name))
-        .and_then(|(_, v)| std::str::from_utf8(v).ok())
-}
-
 /// Тело запроса как JSON: распаковка до [`BODY_PLAIN_MAX`]; не вышло — `None`.
 fn parse_body(headers: &[(String, Vec<u8>)], body: &[u8]) -> Option<Value> {
     let plain = decode::decode(header(headers, "content-encoding"), body, BODY_PLAIN_MAX).ok()?;
@@ -220,6 +215,7 @@ fn advance(
     tap: &TapResult,
     started_at: &str,
     ms: u64,
+    root: Option<&str>,
     mode: ProxyMode,
     compaction_reserved: bool,
 ) -> Step {
@@ -233,6 +229,14 @@ fn advance(
         }
         _ => Delta::default(),
     };
+    let normalized = root.map(|root| {
+        let mut tap = tap.clone();
+        for call in &mut tap.calls {
+            call.args = normalized_args(info.agent, &call.name, &call.args, Some(root));
+        }
+        tap
+    });
+    let tap = normalized.as_ref().unwrap_or(tap);
     build_step(info, &d, tap, st, mode, started_at, ms, compaction_reserved)
 }
 
@@ -248,6 +252,7 @@ fn process(paths: &ProxyPaths, job: Job, sink: &mut dyn FnMut(PipelineOut), save
         started_at,
         ms,
         state,
+        root,
         mode,
         compaction_reserved,
     } = job;
@@ -282,10 +287,12 @@ fn process(paths: &ProxyPaths, job: Job, sink: &mut dyn FnMut(PipelineOut), save
         &tap,
         &started_at,
         ms,
+        root.as_deref(),
         mode,
         compaction_reserved,
     );
     step.partial |= json.is_none();
+    step.step_id = Some(zam_core::token::random_hex(16));
     drop(json);
     // [решение контроллера M9.1] приём закрыт — состояние сессии ведёт новый `serve`
     if let Some(h) = session_hex.as_ref().filter(|_| save)
@@ -417,6 +424,7 @@ mod tests {
             &tap1,
             "2026-12-07T10:00:00Z",
             5,
+            None,
             ProxyMode::Normal,
             false,
         );
@@ -440,6 +448,7 @@ mod tests {
             &tap2,
             "2026-12-07T10:00:01Z",
             7,
+            None,
             ProxyMode::Normal,
             false,
         );
@@ -511,6 +520,7 @@ mod tests {
             &reply(Some("Готово."), &[]),
             "2026-12-07T10:00:00Z",
             3,
+            None,
             ProxyMode::Normal,
             false,
         );
@@ -546,6 +556,7 @@ mod tests {
             &tap1,
             "2026-12-07T10:00:00Z",
             5,
+            None,
             ProxyMode::Normal,
             false,
         );
@@ -562,6 +573,7 @@ mod tests {
             &reply(Some("Два файла."), &[]),
             "2026-12-07T10:00:01Z",
             7,
+            None,
             ProxyMode::Normal,
             false,
         );
@@ -608,6 +620,7 @@ mod tests {
             &reply(None, &[]),
             "t",
             1,
+            None,
             ProxyMode::Normal,
             false,
         );
@@ -639,6 +652,7 @@ mod tests {
                 &reply(None, &calls),
                 "t",
                 1,
+                None,
                 ProxyMode::Normal,
                 false,
             ));
@@ -651,6 +665,66 @@ mod tests {
         assert_eq!(st.branches.len(), 3, "{:?}", st.branches.keys());
         assert_eq!(st.compactions_in_turn, 0);
         assert_eq!(st.seq, 5);
+    }
+
+    /// Текущий Codex шлёт `thread-id`: две ветки с одинаковым заданием не сливаются даже без
+    /// различий в первом сообщении. Старый запасной ключ по хешу задания здесь не участвует.
+    #[test]
+    fn codex_parallel_identical_subagents_no_reset() {
+        let mut st = SessionState::default();
+        let body = |call: Option<&str>| {
+            let mut input = vec![json!({"type": "message", "role": "user",
+                "content": [{"type": "input_text", "text": "одинаковое задание"}]})];
+            if let Some(id) = call {
+                input.push(json!({"type": "function_call", "call_id": id,
+                    "name": "shell", "arguments": "{}"}));
+                input.push(json!({"type": "function_call_output", "call_id": id,
+                    "output": "текст"}));
+            }
+            json!({"model": "gpt-x", "input": input})
+        };
+        let mut steps = Vec::new();
+        for (thread, call) in [
+            ("child-a", None),
+            ("child-b", None),
+            ("child-a", Some("call_a")),
+            ("child-b", Some("call_b")),
+        ] {
+            let b = body(call);
+            let meta = json!({"session_id": "parent-fx", "turn_id": "turn-fx"});
+            let h = vec![
+                ("x-codex-turn-metadata", meta.to_string()),
+                ("x-openai-subagent", "collab_spawn".to_string()),
+                ("thread-id", thread.to_string()),
+            ];
+            let i = req(Agent::Codex, &h, &b);
+            let id = if thread == "child-a" {
+                "call_a"
+            } else {
+                "call_b"
+            };
+            let calls = if call.is_none() {
+                vec![(id, "shell", "{}")]
+            } else {
+                Vec::new()
+            };
+            steps.push(advance(
+                &mut st,
+                &i,
+                Some(&b),
+                &reply(None, &calls),
+                "t",
+                1,
+                None,
+                ProxyMode::Normal,
+                false,
+            ));
+        }
+        assert!(steps.iter().all(|s| !s.history_reset), "{steps:?}");
+        assert_eq!(st.branches.len(), 2, "{:?}", st.branches.keys());
+        assert_eq!(steps[2].calls.len(), 1);
+        assert_eq!(steps[3].calls.len(), 1);
+        assert_eq!(st.seq, 4);
     }
 
     /// Задание с телом `body` агента Codex сессии `sess`.
@@ -679,6 +753,7 @@ mod tests {
             started_at: "2026-12-07T10:00:00Z".to_string(),
             ms: 3,
             state: None,
+            root: None,
             mode: ProxyMode::Normal,
             compaction_reserved: false,
         }

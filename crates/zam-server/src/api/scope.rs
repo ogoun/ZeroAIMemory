@@ -56,7 +56,7 @@ use zam_core::space::is_project_rules_path;
 use zam_core::{Id, SolutionGuid, TargetKind};
 use zam_store::{
     Access, Db, EdgeView, Entry, EntryKind, Node, SolutionInfo, SolutionRole, Space, SpaceKind,
-    StoreError, TokenScope, User, get_edge, get_entry, get_node, get_solution, get_space,
+    StoreError, TeamRole, TokenScope, User, get_edge, get_entry, get_node, get_solution, get_space,
     list_spaces, space_of_kind,
 };
 
@@ -83,6 +83,8 @@ pub enum Role {
     Owner,
     /// Одобренный участник чужого решения с режимом.
     Member(Access),
+    /// Участник общей памяти команды с его ролью.
+    Team(TeamRole),
     /// Администратор (cookie WebUI) — без ограничений.
     Admin,
 }
@@ -93,6 +95,7 @@ impl Role {
             Role::Personal => "personal",
             Role::Owner => "owner",
             Role::Member(_) => "member",
+            Role::Team(_) => "team",
             Role::Admin => "admin",
         }
     }
@@ -102,6 +105,8 @@ impl Role {
     pub fn access_str(self) -> &'static str {
         match self {
             Role::Member(a) => a.as_str(),
+            Role::Team(role) if role.can_moderate() => "rw",
+            Role::Team(_) => "ro",
             Role::Admin => "admin",
             Role::Personal | Role::Owner => "rw",
         }
@@ -113,6 +118,7 @@ impl Role {
 pub enum SpaceRef {
     Fixed(SpaceKind),
     Solution(SolutionGuid),
+    Team,
     Id(Id),
 }
 
@@ -124,6 +130,7 @@ impl SpaceRef {
             "rules" => SpaceRef::Fixed(SpaceKind::Rules),
             "human" => SpaceRef::Fixed(SpaceKind::Human),
             "knowledge" => SpaceRef::Fixed(SpaceKind::Knowledge),
+            "team" => SpaceRef::Team,
             _ => match s.parse::<SolutionGuid>() {
                 Ok(g) => SpaceRef::Solution(g),
                 // `Id::from_str` принимает и формы UUID — здесь только 26 символов
@@ -141,6 +148,7 @@ pub async fn find_space(db: &Db, r: &SpaceRef) -> Result<Space, ApiError> {
         SpaceRef::Solution(g) => get_solution(db, g.as_str())
             .await?
             .ok_or(ApiError::NotFound),
+        SpaceRef::Team => Err(ApiError::NotFound),
         SpaceRef::Id(id) => get_space(db, *id).await?.ok_or(ApiError::NotFound),
     }
 }
@@ -218,6 +226,23 @@ pub fn scope_allows_solution(p: &Principal, guid: &str) -> bool {
 /// Глобальная область Knowledge — в области токена запроса (токен «всё» и сессии — всегда).
 pub fn scope_allows_knowledge(p: &Principal) -> bool {
     token_scope(p).is_none_or(|s| s.knowledge)
+}
+
+/// Общая память команды — в области токена запроса (токен «всё» и сессии — всегда).
+pub fn scope_allows_team(p: &Principal) -> bool {
+    token_scope(p).is_none_or(|s| s.team)
+}
+
+fn require_team_scope(p: &Principal) -> Result<(), ApiError> {
+    if scope_allows_team(p) {
+        return Ok(());
+    }
+    Err(ApiError::TokenScope {
+        detail: "токен без доступа к памяти команды: включите «Знания команды» при выпуске токена \
+                 (WebUI, «Аккаунт» → «Мои токены»)"
+            .into(),
+        guid: None,
+    })
 }
 
 /// 403 `/problems/token-scope`, если решение `guid` вне области токена запроса (маршруты, где
@@ -320,6 +345,13 @@ pub fn check_access(
 /// Действующее право записи (§11.6): токен `rw` (сессия пользователя — как `rw`-токен) и
 /// роль `Personal | Owner | Member(Rw)`; администратор — всегда.
 pub fn effective_write(p: &Principal, role: Role) -> Result<(), ApiError> {
+    if let Role::Team(team_role) = role {
+        return match p {
+            Principal::Token(_) => Err(ApiError::TeamWrite),
+            Principal::Admin { .. } | Principal::User { .. } if team_role.can_moderate() => Ok(()),
+            Principal::Admin { .. } | Principal::User { .. } => Err(ApiError::TeamWrite),
+        };
+    }
     match p {
         Principal::Admin { .. } => return Ok(()),
         Principal::Token(t) if t.access == Access::Ro => return Err(ApiError::Forbidden),
@@ -355,15 +387,14 @@ pub async fn authorize(
 ) -> Result<(), ApiError> {
     let needs_setting =
         matches!(p, Principal::Token(_)) && mode == Mode::Write && space.kind == SpaceKind::Rules;
-    let allowed = needs_setting && rules_agent_write(st).await?;
+    let allowed = needs_setting && rules_agent_write(&st.system).await?;
     check_access(p, space, mode, allowed)
 }
 
 /// Серверная настройка [`RULES_AGENT_WRITE`] (нет — `false`): читается на каждом запросе,
 /// который она решает (Rules и правила проекта).
-async fn rules_agent_write(st: &AppState) -> Result<bool, ApiError> {
-    Ok(st
-        .system
+async fn rules_agent_write(system: &zam_store::SystemStore) -> Result<bool, ApiError> {
+    Ok(system
         .get_setting::<bool>(RULES_AGENT_WRITE)
         .await?
         .unwrap_or(false))
@@ -386,7 +417,7 @@ fn project_rules_guarded(p: &Principal, space: &Space, path: &str) -> bool {
 /// `rules.agent_write`): токен без флага в каталоге `rules/` решения — 403
 /// [`PROJECT_RULES_WRITE_DENIED`], участнику чужого решения (`role` — `Member`) —
 /// [`PROJECT_RULES_WRITE_DENIED_MEMBER`]; иначе `Ok`. Отказы `ro`, участника `ro` и области
-/// токена — раньше, своими проверками ([`authorize_role`]): здесь они не повторяются.
+/// токена — раньше, своими проверками (`authorize_role`): здесь они не повторяются.
 pub fn check_project_rules(
     p: &Principal,
     space: &Space,
@@ -399,7 +430,7 @@ pub fn check_project_rules(
     }
     let detail = match role {
         Role::Member(_) => PROJECT_RULES_WRITE_DENIED_MEMBER,
-        Role::Personal | Role::Owner | Role::Admin => PROJECT_RULES_WRITE_DENIED,
+        Role::Personal | Role::Owner | Role::Team(_) | Role::Admin => PROJECT_RULES_WRITE_DENIED,
     };
     Err(ApiError::Denied(detail.into()))
 }
@@ -415,10 +446,20 @@ pub async fn guard_project_rules(
     role: Role,
     path: &str,
 ) -> Result<(), ApiError> {
+    guard_project_rules_with(&st.system, p, space, role, path).await
+}
+
+async fn guard_project_rules_with(
+    system: &zam_store::SystemStore,
+    p: &Principal,
+    space: &Space,
+    role: Role,
+    path: &str,
+) -> Result<(), ApiError> {
     if !project_rules_guarded(p, space, path) {
         return Ok(());
     }
-    check_project_rules(p, space, role, path, rules_agent_write(st).await?)
+    check_project_rules(p, space, role, path, rules_agent_write(system).await?)
 }
 
 /// Запись в правила проекта пространства `space` принципалу `p` закрыта (§5.4: импорт архива
@@ -429,7 +470,7 @@ pub async fn project_rules_closed(
     p: &Principal,
     space: &Space,
 ) -> Result<bool, ApiError> {
-    Ok(project_rules_applies(p, space) && !rules_agent_write(st).await?)
+    Ok(project_rules_applies(p, space) && !rules_agent_write(&st.system).await?)
 }
 
 /// Политика пространства и роли для режима `mode`.
@@ -440,7 +481,11 @@ async fn authorize_role(
     role: Role,
     mode: Mode,
 ) -> Result<(), ApiError> {
-    authorize(st, p, space, mode).await?;
+    if matches!(role, Role::Team(_)) {
+        require_team_scope(p)?;
+    } else {
+        authorize(st, p, space, mode).await?;
+    }
     if mode == Mode::Write {
         effective_write(p, role)?;
     }
@@ -607,6 +652,43 @@ fn personal_scope(p: &Principal, user: User, db: Db, space: Space) -> MemScope {
     }
 }
 
+/// Единственное пространство Knowledge служебного пользователя `@team`.
+pub(crate) async fn team_scope(
+    st: &AppState,
+    p: &Principal,
+    user: User,
+    mode: Mode,
+) -> Result<MemScope, ApiError> {
+    require_team_scope(p)?;
+    let (settings, team, member_role) = st.system.team_access(user.id).await?;
+    if !settings.enabled {
+        return Err(ApiError::NotFound);
+    }
+    let team = match team {
+        Some(team) => team,
+        None => st.system.ensure_team().await?,
+    };
+    let team_role = if is_admin(p) {
+        TeamRole::Moderate
+    } else {
+        member_role
+    };
+    if !team_role.can_read() {
+        return Err(ApiError::NotFound);
+    }
+    let db = st.users.get(team.id).await?;
+    let space = space_of_kind(&db, SpaceKind::Knowledge).await?;
+    let role = Role::Team(team_role);
+    authorize_role(st, p, &space, role, mode).await?;
+    Ok(MemScope {
+        user,
+        owner: team.id,
+        db,
+        space,
+        role,
+    })
+}
+
 /// Пространство по сырой ссылке с проверкой доступа.
 pub async fn space_scope(
     st: &AppState,
@@ -632,6 +714,7 @@ pub async fn space_scope(
                 .ok_or(ApiError::NotFound)?;
             solution_scope(st, p, user, &info, mode).await
         }
+        SpaceRef::Team => team_scope(st, p, user, mode).await,
         SpaceRef::Id(id) => {
             let db = st.users.get(user.id).await?;
             if let Some(space) = get_space(&db, id).await? {
@@ -639,12 +722,16 @@ pub async fn space_scope(
                 return Ok(personal_scope(p, user, db, space));
             }
             // чужая база — только пространство решения из реестра
-            let info = st
-                .system
-                .solution_by_space(id)
-                .await?
-                .ok_or(ApiError::NotFound)?;
-            solution_scope(st, p, user, &info, mode).await
+            if let Some(info) = st.system.solution_by_space(id).await? {
+                return solution_scope(st, p, user, &info, mode).await;
+            }
+            if scope_allows_team(p) {
+                let team = team_scope(st, p, user, mode).await?;
+                if team.space.id == id {
+                    return Ok(team);
+                }
+            }
+            Err(ApiError::NotFound)
         }
     }
 }
@@ -652,7 +739,7 @@ pub async fn space_scope(
 /// Чужие решения, в базах владельцев которых ищется узел или вложение: токену — решения с
 /// его запросом доступа в любом состоянии (отказ — ошибкой роли), администратору — все
 /// решения других владельцев. Область токена (M8.2) здесь не отбирается: найденный по id объект
-/// решения вне области получает 403 `token-scope` в [`authorize_role`]; списки, которые идут по
+/// решения вне области получает 403 `token-scope` в `authorize_role`; списки, которые идут по
 /// этим решениям, отбирают их сами ([`scope_allows_solution`]).
 pub async fn foreign_solutions(
     st: &AppState,
@@ -786,6 +873,28 @@ async fn locate<T>(
             item,
             role,
         });
+    }
+    if scope_allows_team(p) {
+        let team = match team_scope(st, p, user.clone(), Mode::Read).await {
+            Ok(team) => team,
+            Err(ApiError::NotFound) => return Err(ApiError::NotFound),
+            Err(e) => return Err(e),
+        };
+        match get(&team.db, id).await {
+            Ok(item) if space_of(&item) == team.space.id && !hidden(&item) => {
+                authorize_role(st, p, &team.space, team.role, mode).await?;
+                return Ok(Located {
+                    user,
+                    owner: team.owner,
+                    db: team.db,
+                    space: team.space,
+                    item,
+                    role: team.role,
+                });
+            }
+            Ok(_) | Err(StoreError::NotFound) => {}
+            Err(e) => return Err(e.into()),
+        }
     }
     Err(ApiError::NotFound)
 }
@@ -926,7 +1035,7 @@ pub async fn graph_spaces(
     space: &Space,
     role: Role,
 ) -> Result<Vec<Id>, ApiError> {
-    if let Role::Member(_) = role {
+    if matches!(role, Role::Member(_) | Role::Team(_)) {
         return Ok(vec![space.id]);
     }
     Ok(list_spaces(db)
@@ -974,6 +1083,18 @@ pub async fn readable_areas(
             // пространство решения пропало у владельца — решение пропускается
             Err(ApiError::NotFound) => {}
             Err(e) => skip_foreign(&info, &e),
+        }
+    }
+    if scope_allows_team(p) {
+        match team_scope(st, p, user.clone(), Mode::Read).await {
+            Ok(team) => out.push(Readable {
+                owner: team.owner,
+                db: team.db,
+                spaces: vec![team.space],
+                role: team.role,
+            }),
+            Err(ApiError::NotFound) => {}
+            Err(e) => return Err(e),
         }
     }
     Ok(out)
@@ -1176,6 +1297,7 @@ mod tests {
             scope: Some(std::sync::Arc::new(TokenScope {
                 solutions,
                 knowledge,
+                team: false,
             })),
         })
     }
@@ -1333,6 +1455,55 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn team_write_matrix() {
+        let admin = Principal::Admin {
+            session_id: "s".into(),
+        };
+        let user = Principal::User {
+            session_id: "s".into(),
+            user_id: Id::new(),
+        };
+        for role in [TeamRole::Read, TeamRole::Write] {
+            assert!(matches!(
+                effective_write(&user, Role::Team(role)),
+                Err(ApiError::TeamWrite)
+            ));
+            assert_eq!(Role::Team(role).access_str(), "ro");
+        }
+        assert!(effective_write(&user, Role::Team(TeamRole::Moderate)).is_ok());
+        assert!(effective_write(&admin, Role::Team(TeamRole::Moderate)).is_ok());
+        assert_eq!(Role::Team(TeamRole::Moderate).access_str(), "rw");
+        for principal in [token(Access::Ro), token(Access::Rw), scoped(vec![], false)] {
+            assert!(matches!(
+                effective_write(&principal, Role::Team(TeamRole::Moderate)),
+                Err(ApiError::TeamWrite)
+            ));
+        }
+        assert!(matches!(
+            require_team_scope(&scoped(vec![], false)),
+            Err(ApiError::TokenScope { .. })
+        ));
+        let mut team_token = TokenScope {
+            solutions: vec![],
+            knowledge: false,
+            team: true,
+        };
+        assert!(scope_allows_team(&Principal::Token(AuthToken {
+            token_id: Id::new(),
+            user_id: Id::new(),
+            access: Access::Rw,
+            scope: Some(std::sync::Arc::new(team_token.clone())),
+        })));
+        team_token.team = false;
+        assert!(!scope_allows_team(&Principal::Token(AuthToken {
+            token_id: Id::new(),
+            user_id: Id::new(),
+            access: Access::Rw,
+            scope: Some(std::sync::Arc::new(team_token)),
+        })));
+    }
+
     /// Таблица §5.1 (M9.1, правила проекта) без сервера: сессии WebUI и администратор пишут
     /// всегда (участник `ro` — 403 раньше, `effective_write`); токен `rw` с флагом пишет, без
     /// флага — 403 [`PROJECT_RULES_WRITE_DENIED`] в своём решении и `_MEMBER` участнику; токен
@@ -1432,6 +1603,29 @@ mod tests {
         assert!(project_rules_applies(&rw, &sol) && !project_rules_applies(&user, &sol));
     }
 
+    /// Асинхронный guard действительно читает `rules.agent_write` из системной базы на каждом
+    /// применимом запросе: умолчание запрещает, включение разрешает, выключение снова запрещает.
+    #[tokio::test]
+    async fn guard_project_rules_async_setting() {
+        let dir = crate::test_util::dir_in_target("guard-project-rules-setting");
+        let dd = zam_store::DataDir::open(&dir).unwrap();
+        let system = zam_store::SystemStore::open(&dd).unwrap();
+        let sol = solution(&SolutionGuid::new_v7(), "Проект");
+        let rw = token(Access::Rw);
+        let call = || guard_project_rules_with(&system, &rw, &sol, Role::Owner, "rules/a");
+        assert!(matches!(call().await, Err(ApiError::Denied(_))));
+        system.set_setting(RULES_AGENT_WRITE, &true).await.unwrap();
+        assert!(call().await.is_ok());
+        system.set_setting(RULES_AGENT_WRITE, &false).await.unwrap();
+        assert!(matches!(call().await, Err(ApiError::Denied(_))));
+        // Неприменимый путь не зависит от значения настройки.
+        assert!(
+            guard_project_rules_with(&system, &rw, &sol, Role::Owner, "docs/a")
+                .await
+                .is_ok()
+        );
+    }
+
     /// Тексты отказа — дословно из спецификации (§5.2).
     #[test]
     fn project_rules_denied_texts() {
@@ -1472,6 +1666,7 @@ mod tests {
             SpaceRef::parse("rules").unwrap(),
             SpaceRef::Fixed(SpaceKind::Rules)
         );
+        assert_eq!(SpaceRef::parse("team").unwrap(), SpaceRef::Team);
         let g = "0B3C2A8E-6F1D-4C5E-9A7B-1D2E3F405162";
         assert_eq!(
             SpaceRef::parse(g).unwrap(),

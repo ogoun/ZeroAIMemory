@@ -63,7 +63,7 @@ pub struct RankFile {
     /// `(name, kind, exported)` в порядке символов файла.
     pub defs: Vec<(String, SymbolKind, Option<bool>)>,
     /// `(name, kind, count, recv_count)` — как `RefAgg` протокола (`recv_count` нет — 0); виды
-    /// одного имени складываются с весом вида ([`ref_kind_weight`], M6 §12а).
+    /// одного имени складываются с весом вида (`ref_kind_weight`, M6 §12а).
     pub refs: Vec<(String, RefKind, u32, u32)>,
 }
 
@@ -108,7 +108,7 @@ pub fn ident_mult(name: &str, defined_in: usize) -> f64 {
 
 /// Вес вида ссылки в счётчике `c` — фиксированная таблица M6 §12а (объявлена до замера и под
 /// набор не подгоняется): тип (параметр, поле, возвращаемый тип, аннотация) и реализация — 2,0;
-/// прямой вызов, импорт, прочее — 1,0. Вызов по получателю — [`RECV_CALL_WEIGHT`].
+/// прямой вызов, импорт, прочее — 1,0. Вызов по получателю — `RECV_CALL_WEIGHT`.
 fn ref_kind_weight(kind: RefKind) -> f64 {
     match kind {
         RefKind::Type | RefKind::Impl => 2.0,
@@ -126,9 +126,9 @@ const RECV_CALL_WEIGHT: f64 = 0.25;
 /// правилу, записанному до прогона).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RankWeights {
-    /// Таблица весов вида [`ref_kind_weight`]; `false` — все виды 1,0 (как M5.7).
+    /// Таблица весов вида `ref_kind_weight`; `false` — все виды 1,0 (как M5.7).
     pub kind_table: bool,
-    /// Вызов по получателю с весом [`RECV_CALL_WEIGHT`]; `false` — как прямой (как M5.7).
+    /// Вызов по получателю с весом `RECV_CALL_WEIGHT`; `false` — как прямой (как M5.7).
     pub recv: bool,
     /// В1 «по виду» (M7.5 §8.6 п. 1): `type`/`impl` — к типам, `call` — к функциям и методам;
     /// `false` — ко всем одноимённым (M6).

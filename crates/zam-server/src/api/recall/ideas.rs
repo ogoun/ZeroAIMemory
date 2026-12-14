@@ -53,13 +53,13 @@ pub(super) const REASON_IDEA: &str = "idea";
 /// Предел заголовка идеи в строке дайджеста и подсказки, символов.
 const IDEA_TITLE_CHARS: usize = 120;
 /// Заголовок раздела очереди разбора (M6.5 §7, режим `ideas.mode = review`): в дайджесте — на
-/// месте [`SECTION_IDEAS`], в пакете `idea_review` — его раздел.
+/// месте `SECTION_IDEAS`, в пакете `idea_review` — его раздел.
 pub const SECTION_IDEAS_REVIEW: &str = "### Идеи на разбор";
 /// Строка-указание под [`SECTION_IDEAS_REVIEW`] дайджеста (`{n}` — длина очереди,
-/// [`ideas_review_hint`]): агент сам выбирает момент — «когда закончишь текущий шаг».
+/// `ideas_review_hint`): агент сам выбирает момент — «когда закончишь текущий шаг».
 pub const IDEAS_REVIEW_HINT: &str = "Непросмотренных идей: {n}. Разбери, когда закончишь текущий \
     шаг: memory_recall event=idea_review → memory_update_entry action=review.";
-/// Строка плана дайджеста (M6.5 §7, [`plan_line`]): пункты плана из идей и следующий из них.
+/// Строка плана дайджеста (M6.5 §7, `plan_line`): пункты плана из идей и следующий из них.
 pub const PLAN_LINE: &str = "План из идей: {n} открытых, следующая — k:{id} «{title}» [{priority}]";
 /// Строка плана без открытого пункта (все пункты в работе или заблокированы): «следующей» нет.
 pub const PLAN_LINE_NO_NEXT: &str = "План из идей: {n} открытых";

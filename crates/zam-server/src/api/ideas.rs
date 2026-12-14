@@ -24,8 +24,8 @@
 //! - режим идей в `propose`: идея `new` решения в режиме `review` — 409 `idea-mode` (её
 //!   разбирает агент), прочие случаи M5.7 (`deferred`, `accepted` со снятой задачей, Knowledge) —
 //!   как раньше (M6.5 §7);
-//! - права правки и корзины идей человека ([`deny_token_on_human_idea`]), `origin` при создании
-//!   ([`create_data`]), связанные записи в `GET /entries/{id}` ([`attach_idea`]) и имена
+//! - права правки и корзины идей человека (`deny_token_on_human_idea`), `origin` при создании
+//!   (`create_data`), связанные записи в `GET /entries/{id}` ([`attach_idea`]) и имена
 //!   пользователей разборов ([`attach_reviewers`]).
 //!
 //! Аудит в `system.db` без текста: `entry.idea.propose`, `entry.idea.decide {decision}`,
@@ -269,7 +269,7 @@ fn task_value(id: Id, task: Option<&Entry>) -> Value {
 }
 
 /// Задачи идей ленты (`data.task_id`) одним запросом: id → живая задача (M6.5 §9: строка решения
-/// «В план → k:<id> «…»» ленты WebUI).
+/// «В план → k:``<id>`` «…»» ленты WebUI).
 pub async fn idea_tasks_many(db: &Db, items: &[Entry]) -> Result<HashMap<Id, Entry>, ApiError> {
     let ids: Vec<Id> = items
         .iter()
@@ -610,7 +610,7 @@ pub struct AdoptReq {
 }
 
 /// `POST /entries/{id}/adopt` — «принять как свою» (см. модуль): сессия WebUI — тело не читается;
-/// токен — `by: human` по правилам [`by_channel`], `by: agent` — 403 `idea-human-decision`.
+/// токен — `by: human` по правилам `by_channel`, `by: agent` — 403 `idea-human-decision`.
 pub async fn adopt(
     State(st): State<AppState>,
     p: Principal,

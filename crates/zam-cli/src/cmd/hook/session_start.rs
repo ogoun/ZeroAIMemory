@@ -61,7 +61,8 @@
 //! M9.1 §5.1: после ответа `/recall` — регистрация сессии у посредника памяти
 //! ([`super::proxy::register`]: режимы проекта `hooks.proxy.modes`, сервер ответа, признак
 //! контрольной группы — как у маркера сессии; агент не включён в `agents.json` — ничего), до
-//! проверки контрольной группы.
+//! проверки контрольной группы. У Kimi Code поле `model` вне `zam/…` — одна заметка человеку и
+//! строка в журнал: сессия идёт напрямую, режим памяти посредника не действует.
 //! M9.1 §9.3, §9.4: до работы хука `handle` проверяет надзирателя посредника
 //! ([`super::proxy::ensure`]: без сети, надзиратель запускается отсоединённо); заметка после
 //! аварийного возврата (`Env::proxy_note`) — человеку ([`super::proxy::with_note`]).
@@ -361,7 +362,12 @@ fn digest(env: &Env, inp: &Input, s: &Settings, update_note: Option<&str>) -> Ou
         });
         (crit_rx, rest_rx)
     };
-    let out = digest_net(env, inp, s, session, source, update_note);
+    let mut route_note = None;
+    let out = digest_net(env, inp, s, session, source, update_note, &mut route_note);
+    let out = match route_note {
+        Some(note) => super::proxy::with_note(env.agent, &inp.event, out, &note),
+        None => out,
+    };
     // привязку и `session.json` — дождаться (потолок — [`CRITICAL_WAIT_MAX`]), уборку — только
     // в остатке бюджета
     if crit_rx.recv_timeout(CRITICAL_WAIT_MAX).is_err() {
@@ -381,6 +387,7 @@ fn digest_net(
     session: Option<&str>,
     source: Option<&str>,
     update_note: Option<&str>,
+    route_note: &mut Option<String>,
 ) -> Output {
     // сводка журнала до сжатия (§9.2): только после `compact`/`resume`
     let summary = |st: &Settings| -> String {
@@ -407,12 +414,14 @@ fn digest_net(
     // файле уровня пользователя) — следующей строкой со списком событий и файлов; сообщение
     // человеку «zam init» — если старая запись в файле, который он правит
     let raised_line = agent_timeout::hooks_raised_line(&env.raised);
+    let compact_prompt_line = agent_timeout::compact_prompt_line(env.compact_prompt.as_ref());
     let stale_line = agent_timeout::hooks_stale_line(&env.stale);
     let hooks_old = env.stale.iter().any(|h| h.by_init);
     let hooks_raised = !env.raised.is_empty();
     let hook_lines: Vec<&str> = raised_line
         .as_deref()
         .into_iter()
+        .chain(compact_prompt_line.as_deref())
         .chain(stale_line.as_deref())
         .collect();
     // `/recall` не удался — строка агенту перед сводкой (аудит 3, A19): иначе тишина хука не
@@ -690,7 +699,7 @@ fn digest_net(
     // регистрация сессии у посредника памяти (M9.1 §5.1): агент не включён — ничего; признак
     // контрольной группы — тот же, что у маркера сессии [решение контроллера M9.1]
     if let Some(id) = session {
-        super::proxy::register(
+        let note = super::proxy::register(
             env,
             env.agent,
             id,
@@ -699,7 +708,11 @@ fn digest_net(
                 server: Some(client.base().to_string()),
                 holdout,
             },
+            inp.str("model"),
         );
+        if !holdout {
+            *route_note = note;
+        }
     }
     let now = Settings {
         client: s.client,
@@ -1360,6 +1373,7 @@ mod tests {
             agent_ms: None,
             stale: Vec::new(),
             raised: Vec::new(),
+            compact_prompt: None,
             start_hooks: None,
             inject: false,
             proxy_note: None,
@@ -1430,6 +1444,31 @@ mod tests {
         )
         .unwrap();
         assert_eq!(start_reserve(&env, &s, &[], None, Some("startup"), None), r);
+    }
+
+    #[test]
+    fn digest_note_ignores_changelog_link_outside_root() {
+        let root = tmp("digest-note-link-outside");
+        let outside = root.with_extension("outside.md");
+        let _ = std::fs::remove_file(&outside);
+        std::fs::write(&outside, "# Внешний журнал\n").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, root.join("CHANGELOG.md")).unwrap();
+        #[cfg(windows)]
+        if let Err(e) = std::os::windows::fs::symlink_file(&outside, root.join("CHANGELOG.md")) {
+            eprintln!("пропуск: нет права на файловую ссылку: {e}");
+            return;
+        }
+        let mut env = start_env(&root, Agent::Codex);
+        env.solution = Some(crate::target::Solution {
+            id: "0192f1c4-7a1e-7c3b-9a55-2b1f6f0d9e77".into(),
+            name: "Проект".into(),
+        });
+        assert!(!crate::cmd::changes::note::possible(&env, Some("startup")));
+        assert_eq!(
+            start_reserve(&env, &Settings::default(), &[], None, Some("startup"), None),
+            0
+        );
     }
 
     /// `holdout_pick("pin-0".."pin-7", 0.5)`.

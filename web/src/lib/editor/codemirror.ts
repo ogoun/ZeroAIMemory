@@ -35,6 +35,8 @@ export interface EditorHandle {
    * Возвращает позицию конца вставки (для следующей вставки подряд).
    */
   insertAt(pos: number | null, s: string): number;
+  /** Точечно заменяет первый маркер, не сбрасывая остальные правки и историю. */
+  replaceMarker(marker: string, text: string): boolean;
   /** Разделитель строк документа. */
   lineBreak(): string;
   focus(): void;
@@ -135,6 +137,12 @@ export function createEditor(parent: HTMLElement, doc: string, o: EditorOpts): E
       view.dispatch({ changes: { from: at, insert: s }, selection: { anchor: at + len } });
       view.focus();
       return at + len;
+    },
+    replaceMarker: (marker, text) => {
+      const at = view.state.sliceDoc().indexOf(marker);
+      if (at < 0) return false;
+      view.dispatch({ changes: { from: at, to: at + marker.length, insert: text } });
+      return true;
     },
     lineBreak: () => view.state.lineBreak,
     focus: () => view.focus(),

@@ -1,7 +1,7 @@
 //! Сборочные шаги сервера: git-хэш (`ZAM_GIT_SHA` из окружения, иначе `git rev-parse
 //! --short=12 HEAD`, иначе `unknown`; значение берётся, только если оно из `[0-9a-f]` после
 //! `trim`, в нижнем регистре, первые 12 символов, — иначе как нет его: [`git_sha`], M8.10 T2) и
-//! подготовка ассетов WebUI из `web/dist` (см. `prepare_web`): страницы `index.html` и
+//! подготовка ассетов WebUI из `web/dist` или `ZAM_WEB_DIST` (см. `prepare_web`): страницы `index.html` и
 //! `viewer-pdf.html` — отдельно от ассетов (см. `PAGES`).
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -49,10 +49,14 @@ fn copy_assets(dir: &Path, dst: &Path, root: bool) {
     }
 }
 
-/// Готовит ассеты WebUI в `OUT_DIR`: исходное дерево не трогается. Нет `web/dist` — заглушка.
+/// Готовит ассеты WebUI в `OUT_DIR`: исходное дерево не трогается. Нет каталога — заглушка.
 fn prepare_web() {
-    let dist = Path::new("../../web/dist");
-    // Нет web/dist: путь в rerun-if-changed заставлял бы перезапускать скрипт на каждой сборке.
+    let dist = std::env::var_os("ZAM_WEB_DIST")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("../../web/dist"));
+    let dist = dist.as_path();
+    println!("cargo:rerun-if-env-changed=ZAM_WEB_DIST");
+    // Без существующего каталога rerun-if-changed перезапускал бы скрипт на каждой сборке.
     // После первого `npm run build` выполните `cargo build` с ZAM_WEB_REBUILD=1 (или touch build.rs).
     println!("cargo:rerun-if-env-changed=ZAM_WEB_REBUILD");
     if dist.exists() {

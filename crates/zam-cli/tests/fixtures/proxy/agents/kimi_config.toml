@@ -95,7 +95,7 @@ timeout = 330
 
 [[hooks]]
 event = "PreToolUse"
-matcher = "^(Bash|Write|Edit)$"
+matcher = "^(Write|Edit|Bash|Read|Grep|Glob|Agent|Task)$"
 command = "zam hook pre-tool --agent kimi"
 timeout = 10
 

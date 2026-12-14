@@ -50,7 +50,7 @@ use crate::StoreError;
 use crate::migrate::{self, Migration};
 
 const READERS: usize = 4;
-/// Подготовленных запросов в кэше соединения (`prepare_cached`, [`set_common_pragmas`]) — см.
+/// Подготовленных запросов в кэше соединения (`prepare_cached`, `set_common_pragmas`) — см.
 /// там, почему 128.
 pub const STATEMENT_CACHE: usize = 128;
 /// Ожидание блокировки записи потоком-писателем (см. документацию модуля).
