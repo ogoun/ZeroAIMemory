@@ -4,7 +4,7 @@
 //!
 //! - **Кто зовёт.** Linux — юниты `<имя>-update-recover` (перед каждым стартом службы, без
 //!   `--restart`) и `<имя>-update-rescue` (помощник погиб, `--restart`); Windows — `service run`
-//!   до запуска сервера ([`at_service_start`]) и сторож сервера (`super::super::watch`,
+//!   до запуска сервера (`at_service_start`) и сторож сервера (`super::super::watch`,
 //!   `--restart`); любой обычный `update apply` (`--request`, `--to`) — сначала, взяв замок
 //!   (`super::flow`). Вручную — человек.
 //! - **Служба.** Без `--restart` службой не управляет (режим «перед запуском службы»); с ним —
@@ -105,7 +105,7 @@ pub fn recover_plan(
     }
 }
 
-/// Что делать службе Windows после доводки в `service run` ([`at_service_start`]).
+/// Что делать службе Windows после доводки в `service run` (`at_service_start`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StartDecision {
     /// Запускать сервер.
@@ -168,7 +168,7 @@ pub fn at_service_start(config: &Path, name: &str, data_dir: &Path) -> StartDeci
     start_decision(own, plan.as_ref().map(|(p, a)| (p, *a)), &out)
 }
 
-/// Решение службы по итогу доводки (чистая часть [`at_service_start`]): файлы не согласованы —
+/// Решение службы по итогу доводки (чистая часть `at_service_start`): файлы не согласованы —
 /// отказ; файлы возвращены, а своя версия `own` — не прежняя (`pending.from`: работает
 /// заменённый exe) — перезапуск прежним; доводка не выполнена (итог без решения `plan`: отказ до
 /// неё, испорченная или чужая запись) — запуск со строкой в журнал ошибок службы
@@ -309,7 +309,7 @@ fn refused(log: Option<&Log>, why: String) -> Outcome {
 }
 
 /// `update apply --recover` целиком: конфигурация, замок без ожидания, доводка (паника внутри —
-/// файлы не согласованы, запись остаётся). Второе — запись и решение (для [`at_service_start`]).
+/// файлы не согласованы, запись остаётся). Второе — запись и решение (для `at_service_start`).
 pub(super) fn execute(
     args: &ApplyArgs,
     vars: Option<&[(String, String)]>,
