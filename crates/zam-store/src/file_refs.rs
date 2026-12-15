@@ -1156,6 +1156,8 @@ pub async fn verified_notes(
 /// символ, состояние, когда и почему устарела, когда записана или подтверждена.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct EntryFileRef {
+    #[serde(skip)]
+    pub hash: Option<String>,
     pub path: String,
     pub symbol: Option<String>,
     pub state: RefState,
@@ -1186,7 +1188,7 @@ pub async fn entry_file_refs(
     let list = ids_json(ids);
     db.read(move |c| {
         let mut st = c.prepare_cached(
-            "SELECT owner_id, path, symbol, state, stale_at, stale_reason, recorded_at
+            "SELECT owner_id, path, symbol, state, stale_at, stale_reason, recorded_at, content_hash
              FROM file_refs
              WHERE owner_kind = 'entry' AND owner_id IN (SELECT value FROM json_each(?1))
              ORDER BY owner_id, path, symbol IS NOT NULL, coalesce(symbol, '')",
@@ -1195,6 +1197,7 @@ pub async fn entry_file_refs(
             Ok((
                 r.get::<_, Id>(0)?,
                 EntryFileRef {
+                    hash: r.get(7)?,
                     path: r.get(1)?,
                     symbol: r.get(2)?,
                     state: r.get(3)?,

@@ -1,0 +1,369 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ZeroAIMemory context_blocks_v2",
+  "oneOf": [
+    {
+      "$ref": "#/$defs/request"
+    },
+    {
+      "$ref": "#/$defs/response"
+    },
+    {
+      "$ref": "#/$defs/receipt"
+    }
+  ],
+  "$defs": {
+    "request": {
+      "type": "object",
+      "properties": {
+        "version": {
+          "const": 2
+        },
+        "agent": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "epoch": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "turn": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "budget_tokens": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "timeout_ms": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "query": {
+          "type": "string",
+          "maxLength": 8192
+        },
+        "known": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "maxLength": 128
+          },
+          "maxItems": 64
+        },
+        "state_rev": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "version",
+        "agent",
+        "epoch",
+        "turn",
+        "budget_tokens",
+        "timeout_ms"
+      ],
+      "additionalProperties": false
+    },
+    "block": {
+      "type": "object",
+      "properties": {
+        "pair_sha256": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "files": {
+          "type": "object",
+          "additionalProperties": {"type": ["string","null"]}
+        },
+        "source": {
+          "type": "string"
+        },
+        "rev": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "seq": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "kind": {
+          "enum": [
+            "user",
+            "observation",
+            "answer",
+            "step",
+            "decision",
+            "warning",
+            "task",
+            "legacy"
+          ]
+        },
+        "text": {
+          "type": "string"
+        },
+        "required": {
+          "type": "boolean"
+        },
+        "stale": {
+          "type": "boolean"
+        },
+        "at": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "range": {
+          "anyOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "minItems": 2,
+              "maxItems": 2
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "status": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "source",
+        "rev",
+        "seq",
+        "kind",
+        "text",
+        "required",
+        "stale",
+        "at",
+        "range",
+        "status"
+      ],
+      "additionalProperties": true
+    },
+    "cost": {
+      "type": "object",
+      "properties": {
+        "estimated": {
+          "type": "boolean"
+        },
+        "required": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "optional": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "wrapper": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "total": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "cap": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "duplicates": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "omitted": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "required_overflow": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "estimated",
+        "required",
+        "optional",
+        "wrapper",
+        "total",
+        "cap",
+        "duplicates",
+        "omitted",
+        "required_overflow"
+      ],
+      "additionalProperties": true
+    },
+    "coverage": {
+      "type": "object",
+      "properties": {
+        "latest": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "included": {
+          "type": "array",
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "minItems": 2,
+            "maxItems": 2
+          }
+        },
+        "gaps": {
+          "type": "array",
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "minItems": 2,
+            "maxItems": 2
+          }
+        }
+      },
+      "required": [
+        "latest",
+        "included",
+        "gaps"
+      ],
+      "additionalProperties": true
+    },
+    "response": {
+      "type": "object",
+      "properties": {
+        "version": {
+          "const": 2
+        },
+        "epoch": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "receipt": {
+          "type": "string",
+          "pattern": "^[a-fA-F0-9]{64}$"
+        },
+        "blocks": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/block"
+          }
+        },
+        "cost": {
+          "$ref": "#/$defs/cost"
+        },
+        "coverage": {
+          "$ref": "#/$defs/coverage"
+        },
+        "missing": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "elapsed_ms": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "version",
+        "epoch",
+        "receipt",
+        "blocks",
+        "cost",
+        "coverage",
+        "missing",
+        "elapsed_ms"
+      ],
+      "additionalProperties": true
+    },
+    "receipt": {
+      "type": "object",
+      "properties": {
+        "receipt": {
+          "type": "string",
+          "pattern": "^[a-fA-F0-9]{64}$"
+        },
+        "attempt": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295
+        },
+        "epoch": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "phase": {
+          "enum": [
+            "included",
+            "opened",
+            "applied",
+            "verified",
+            "fallback",
+            "interrupted",
+            "preserved"
+          ]
+        },
+        "elapsed_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "gaps": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "cost": {
+          "$ref": "#/$defs/cost"
+        }
+      },
+      "required": [
+        "receipt",
+        "attempt",
+        "epoch",
+        "phase",
+        "elapsed_ms",
+        "gaps",
+        "cost"
+      ],
+      "additionalProperties": false
+    }
+  }
+}

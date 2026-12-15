@@ -1641,6 +1641,37 @@ async fn post_tool_path_words_not_subject() {
     assert_eq!(post_tool_ids(&a, err, words).await, Vec::<String>::new());
 }
 
+#[tokio::test]
+async fn prompt_relaxed_fts_needs_more_than_shared_stop_words() {
+    let a = api("recall-prompt-switch", |c| {
+        roomy(c);
+        c.recall.prompt_min_score_fts = Some(0.0);
+    })
+    .await;
+    insight(
+        &a,
+        &a.token,
+        "knowledge",
+        "Use an ephemeral port",
+        "Choose port zero and read the assigned address.",
+        "gotcha",
+    )
+    .await;
+    for (prompt, expected) in [
+        ("Unrelated question. Return only the sum of 17 and 24.", 0),
+        ("How do I read the assigned port?", 1),
+    ] {
+        let response = ok(
+            &a,
+            &a.token,
+            None,
+            json!({"event": "prompt", "prompt": prompt}),
+        )
+        .await;
+        assert_eq!(ids(&response).len(), expected, "{response}");
+    }
+}
+
 /// M6 §9: поиск `prompt` без модели деградировал до FTS — порог балла подсказки
 /// `recall.prompt_min_score_fts`, а `recall.prompt_min_score` не действует.
 #[tokio::test]

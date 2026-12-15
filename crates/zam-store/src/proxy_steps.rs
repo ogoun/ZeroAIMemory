@@ -707,19 +707,59 @@ pub async fn latest_steps(
 ) -> Result<(Vec<Step>, u64), StoreError> {
     let id = session_id.to_string();
     db.read(move |c| {
-        let mut st = c.prepare_cached(&format!(
+        // One SQLite snapshot for the page and the count, even during concurrent appends.
+        let tx = c.unchecked_transaction()?;
+        let mut st = tx.prepare_cached(&format!(
             "SELECT {STEP_COLS} FROM session_steps
              WHERE session_id = ?1 ORDER BY seq DESC LIMIT ?2"
         ))?;
         let rows = st.query_map(params![id, i64::from(limit)], step_row)?;
         let mut steps = rows.collect::<Result<Vec<_>, _>>()?;
         steps.reverse();
-        let total: i64 = c.query_row(
+        let total: i64 = tx.query_row(
             "SELECT count(*) FROM session_steps WHERE session_id = ?1",
             params![id],
             |r| r.get(0),
         )?;
         Ok((steps, small(total)))
+    })
+    .await
+}
+
+/// Read past the ordinary page to reconstruct constraints, goals and open calls.
+/// Filter before applying limits, so a busy child cannot displace the parent.
+/// If the safety bound is reached the caller must keep the original history.
+pub async fn dialogue_steps(
+    db: &Db,
+    session: &str,
+    agent: &str,
+) -> Result<(Vec<Step>, bool), StoreError> {
+    let (id, agent) = (session.to_owned(), agent.to_owned());
+    db.read(move |c| {
+        let mut st = c.prepare_cached(&format!(
+            "SELECT {STEP_COLS} FROM session_steps WHERE session_id=?1 AND agent=?2
+             AND class='main' AND sub_id IS NULL ORDER BY seq DESC LIMIT 4097"
+        ))?;
+        let mut rows = st.query(params![id, agent])?;
+        let mut steps = Vec::new();
+        let mut remaining = 16 * 1024 * 1024_usize;
+        let mut incomplete = false;
+        while let Some(row) = rows.next()? {
+            let mut size = 0;
+            for idx in [1, 5, 6, 7, 8, 14, 15, 22] {
+                if let rusqlite::types::ValueRef::Text(v) = row.get_ref(idx)? {
+                    size += v.len();
+                }
+            }
+            if size > remaining || steps.len() == 4096 {
+                incomplete = true;
+                break;
+            }
+            remaining -= size;
+            steps.push(step_row(row)?);
+        }
+        steps.reverse();
+        Ok((steps, incomplete))
     })
     .await
 }

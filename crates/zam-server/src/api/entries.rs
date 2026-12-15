@@ -720,6 +720,34 @@ fn parse_time(raw: &str, what: &str) -> Result<Timestamp, ApiError> {
         .ok_or_else(|| ApiError::BadRequest(format!("{what}: RFC 3339 или YYYY-MM-DD")))
 }
 
+fn merge_change_files(entry: &mut Value, paths: impl Iterator<Item = String>) {
+    let mut list = entry["data"]["refs"]["files"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let mut seen: std::collections::BTreeSet<_> = list
+        .iter()
+        .filter_map(|s| s.as_str().map(str::to_owned))
+        .collect();
+    for path in paths {
+        if seen.insert(path.clone()) {
+            list.push(Value::String(path));
+        }
+    }
+    entry["data"]["refs"]["files"] = Value::Array(list);
+}
+
+#[test]
+fn change_file_projection() {
+    for mut e in [
+        json!({"data":{}}),
+        json!({"data":{"refs":{"files":["a.rs#f"]}}}),
+    ] {
+        merge_change_files(&mut e, ["a.rs#f".into(), "b.rs".into()].into_iter());
+        assert_eq!(e["data"]["refs"]["files"], json!(["a.rs#f", "b.rs"]));
+    }
+}
+
 /// `GET /spaces/{space}/entries` → `{items, next_cursor}`. Без `kind` отчётов в ленте нет;
 /// `kind=report` — только сессиям WebUI (токену — 400, как неизвестный вид: отчёт агенту не
 /// виден, §7), у элементов — `first_image` и нет `body`. `deleted=only` — корзина вида `kind`
@@ -864,10 +892,22 @@ pub async fn list(
     )
     .await?;
     let idea_tasks = super::ideas::idea_tasks_many(&sc.db, &items).await?;
+    // File refs sent at the top level (MCP) live in the same index as data.refs.files.
+    // Hydrate only the authorised page. Do not mutate the stored entry or its revision.
+    let change_ids: Vec<_> = items
+        .iter()
+        .filter(|e| e.kind == EntryKind::Changelog)
+        .map(|e| e.id)
+        .collect();
+    let files = zam_store::file_refs::entry_file_refs(&sc.db, &change_ids).await?;
     let mut out = Vec::with_capacity(items.len());
     for e in &items {
         let mut v = serde_json::to_value(e)
             .map_err(|e| ApiError::Internal(format!("запись не сериализуется: {e}")))?;
+        if let Some(paths) = files.get(&e.id) {
+            let paths = paths.iter().map(|r| r.display());
+            merge_change_files(&mut v, paths);
+        }
         if e.kind == EntryKind::Insight {
             v["usage"] = json!(usage.get(&e.id).copied().unwrap_or_default());
         }
@@ -1570,16 +1610,33 @@ pub async fn restore(
     Ok(Json(agent_view::view_entry_json_owned(&p, json!(e)).await?))
 }
 
+#[derive(Deserialize)]
+pub struct RevisionQuery {
+    as_of: Option<String>,
+}
+
 /// `GET /entries/{id}/revisions` → `{items}` по возрастанию номера.
 pub async fn revisions(
     State(st): State<AppState>,
     p: Principal,
     headers: HeaderMap,
     Path(id): Path<String>,
+    q: Result<Query<RevisionQuery>, QueryRejection>,
 ) -> Result<Json<Value>, ApiError> {
     let sc = entry_scope(&st, &p, &headers, &id, Mode::Read).await?;
     live_entry(&sc)?;
-    let items = entry_revisions(&sc.db, sc.entry.id).await?;
+    let mut items = entry_revisions(&sc.db, sc.entry.id).await?;
+    if let Some(raw) = query(q)?.as_of {
+        let at = raw
+            .parse::<jiff::Timestamp>()
+            .map_err(|_| ApiError::BadRequest("as_of: RFC 3339".into()))?;
+        items = items
+            .into_iter()
+            .filter(|r| r.ts <= at)
+            .max_by_key(|r| (r.ts, r.rev))
+            .into_iter()
+            .collect();
+    }
     // все ревизии с телами (до 1 МБ каждое) — длинные маскируются в пуле; метки без номеров:
     // номера действуют только у текущей записи (M7 §4.3.2 п. 1, круг правок 4 задачи 6)
     let items = agent_view::view_json_owned(&p, json!(items), agent_view::ENTRY_FIELDS).await?;

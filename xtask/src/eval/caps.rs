@@ -230,6 +230,7 @@ pub const KEYS: &[(&str, Since)] = &[
     ("search.kind_boost_mode", F("kind_boost")),
     ("search.w_attach", F("attach_weight")),
     ("recall.snapshot_tokens", F("snapshot")),
+    ("recall.dialogue_retrieval", F("context_blocks_v2")),
     ("recall.snapshot_stale_min", F("snapshot")),
     ("recall.snapshot_digest_days", F("snapshot")),
     ("snapshot.max_bytes", F("snapshot")),

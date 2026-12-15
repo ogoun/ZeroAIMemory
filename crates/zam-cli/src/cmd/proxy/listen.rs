@@ -377,7 +377,8 @@ impl Handler for AgentRoutes {
                 .as_ref()
                 .map(|reg| self.modes.modes(reg))
                 .unwrap_or_default();
-            let (mode, previous, blocked, unsupported) = if let Some(state) = &state {
+            let (mode, previous, blocked, unsupported, context_epoch) = if let Some(state) = &state
+            {
                 let mut st = state.lock().unwrap_or_else(PoisonError::into_inner);
                 let boundary = step::new_turn(&st, &info);
                 let was_unsupported = st.mode_unsupported;
@@ -396,9 +397,15 @@ impl Handler for AgentRoutes {
                 if mode == ProxyMode::Normal {
                     st.epoch = None;
                 }
-                (mode, previous, blocked, unsupported)
+                (
+                    mode,
+                    previous,
+                    blocked,
+                    unsupported,
+                    st.seq.saturating_add(1),
+                )
             } else {
-                (ProxyMode::Normal, None, false, None)
+                (ProxyMode::Normal, None, false, None, 0)
             };
             let restore = agent == crate::cmd::hook::Agent::Codex
                 && state.as_ref().is_some_and(|state| {
@@ -442,29 +449,37 @@ impl Handler for AgentRoutes {
                     .and_then(|plain| decode::encode(encoding, &plain).ok())
             };
             let mut swapped = restored.as_ref().and_then(encode_body);
+            let mut delivery = None;
+            let mut preserved = false;
+            let mut applied = false;
             if mode == ProxyMode::Memory
                 && !blocked
                 && let Some(value) = working
             {
                 let reg = registration.clone();
                 let session_id = info.session_id.clone();
+                let window = std::env::var("ZAM_CONTEXT_WINDOW")
+                    .ok()
+                    .and_then(|v| v.parse().ok());
                 let rewrite = context::rewrite(agent, value, &info, previous.as_ref(), |dropped| {
-                    let local = context::build_pack(agent, dropped, |id| {
-                        context::load_pack(&self.paths, id)
-                    });
+                    let started = std::time::Instant::now();
+                    let query = context::query(value);
                     let server = match (reg.as_ref(), session_id.as_deref()) {
                         (Some(reg), Some(id)) => {
-                            match settings::fetch_context(reg, id, &self.env, &self.home) {
-                                Ok(pack) if pack.version == 1 && !pack.pack.trim().is_empty() => {
-                                    Some(pack)
+                            match settings::fetch_context(
+                                reg,
+                                id,
+                                &self.env,
+                                &self.home,
+                                info.turn_key.as_deref().unwrap_or_default(),
+                                &query,
+                                context_epoch,
+                            ) {
+                                Ok(pack) if pack.overflow => {
+                                    log(&self.paths, "context required_overflow");
+                                    return None;
                                 }
-                                Ok(_) => {
-                                    log(
-                                        &self.paths,
-                                        "пакет памяти сервера пропущен: незнакомая версия или пустой пакет",
-                                    );
-                                    None
-                                }
+                                Ok(pack) => Some(pack),
                                 Err(e) => {
                                     log(
                                         &self.paths,
@@ -479,22 +494,122 @@ impl Handler for AgentRoutes {
                         _ => None,
                     };
                     let through_seq = server.as_ref().map_or(0, |pack| pack.through_seq);
-                    Some(context::FetchedPack {
-                        pack: context::merge_packs(
-                            server.as_ref().map(|pack| pack.pack.as_str()),
-                            &local,
+                    if let Some((bytes, gaps, ms)) = server.as_ref().and_then(|s| s.shadow) {
+                        log(
+                            &self.paths,
+                            &format!("context shadow server bytes={bytes} gaps={gaps} ms={ms}"),
+                        );
+                    }
+                    let receipt = server.as_ref().and_then(|s| s.receipt.clone());
+                    let strategy = server.as_ref().map_or("local", |p| p.path);
+                    let cap = std::env::var("ZAM_CONTEXT_CAP")
+                        .ok()
+                        .and_then(|v| v.parse::<usize>().ok())
+                        .unwrap_or(zam_core::dialogue::MAX_INSERT)
+                        .min(zam_core::dialogue::MAX_INSERT);
+                    let adaptive = strategy == "v2"
+                        && matches!(
+                            agent,
+                            crate::cmd::hook::Agent::Codex | crate::cmd::hook::Agent::Kimi
+                        );
+                    let pressure = adaptive && !context::within_window(value, window);
+                    let warm = adaptive
+                        && state.as_ref().is_some_and(|s| {
+                            s.lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .warm_prefix(info.model.as_deref())
+                        });
+                    let blocks = server.map(|s| s.blocks).unwrap_or_default();
+                    let candidate = if !adaptive
+                        || pressure
+                        || (!warm && context::worth_replacing(dropped, "", false))
+                    {
+                        let local = context::local_blocks(agent, dropped, |id| {
+                            context::load_pack(&self.paths, id)
+                        });
+                        let local = if strategy == "v2" {
+                            context::focused_local(local, &query)
+                        } else {
+                            local
+                        };
+                        let limit = window
+                            .map_or(cap, |w| cap.min(context::remaining(agent, value, &info, w)));
+                        context::merge_packs(blocks.clone(), local, limit).filter(|(pack, _)| {
+                            !adaptive || context::worth_replacing(dropped, pack, pressure)
+                        })
+                    } else {
+                        None
+                    };
+                    let preserve_prefix = adaptive && candidate.is_none() && !pressure;
+                    let selected = if preserve_prefix {
+                        let (delta, duplicates) = context::delta_blocks(value, blocks);
+                        preserved = delta.is_empty();
+                        if preserved {
+                            Some((
+                                String::new(),
+                                zam_core::dialogue::Cost {
+                                    estimated: true,
+                                    cap,
+                                    duplicates,
+                                    ..Default::default()
+                                },
+                            ))
+                        } else {
+                            context::merge_packs(delta, Vec::new(), cap).map(|(pack, mut cost)| {
+                                cost.duplicates += duplicates;
+                                (pack, cost)
+                            })
+                        }
+                    } else {
+                        candidate
+                    };
+                    let Some((pack, cost)) = selected else {
+                        log(&self.paths, "context empty_or_required_overflow");
+                        return None;
+                    };
+                    log(
+                        &self.paths,
+                        &format!(
+                            "context {strategy} estimated bytes={} required={} optional={} wrapper={} omitted={} duplicates={} ms={} action={}",
+                            cost.total,
+                            cost.required,
+                            cost.optional,
+                            cost.wrapper,
+                            cost.omitted,
+                            cost.duplicates,
+                            started.elapsed().as_millis(),
+                            if preserved {
+                                "preserve"
+                            } else if preserve_prefix {
+                                "append"
+                            } else {
+                                "replace"
+                            }
                         ),
+                    );
+                    if let Some((id, gaps)) = receipt {
+                        delivery = Some(
+                            serde_json::json!({"receipt":id,"attempt":1,"epoch":context_epoch,"elapsed_ms":started.elapsed().as_millis() as u64,"gaps":gaps,"cost":cost}),
+                        );
+                    }
+                    (!preserved).then_some(context::FetchedPack {
+                        pack,
                         through_seq,
+                        preserve_prefix,
                     })
                 });
                 if let Some(rewrite) = rewrite
+                    && context::within_window(&rewrite.body, window)
                     && let Some(bytes) = encode_body(&rewrite.body)
                 {
                     swapped = Some(bytes);
+                    applied = true;
                     if let Some(state) = &state {
                         state.lock().unwrap_or_else(PoisonError::into_inner).epoch =
                             Some(rewrite.epoch);
                     }
+                } else if preserved && let Some(state) = &state {
+                    state.lock().unwrap_or_else(PoisonError::into_inner).epoch = None;
                 }
             }
             let local = if compaction_reserved {
@@ -574,6 +689,19 @@ impl Handler for AgentRoutes {
                     ),
                 }
             };
+            if (applied || preserved)
+                && let (Some(reg), Some(mut receipt)) = (registration.as_ref(), delivery)
+            {
+                let phase = if fw.fallback {
+                    "fallback"
+                } else if sent.is_ok() && fw.complete && (200..300).contains(&fw.status) {
+                    if preserved { "preserved" } else { "included" }
+                } else {
+                    "interrupted"
+                };
+                receipt["phase"] = serde_json::json!(phase);
+                settings::send_receipt(reg, &self.env, &self.home, receipt);
+            }
             if fw.fallback
                 && let (Some(hex), Some(state)) = (&session_hex, &state)
             {

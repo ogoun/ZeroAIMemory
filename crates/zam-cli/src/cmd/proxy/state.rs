@@ -55,6 +55,8 @@ pub struct Epoch {
     pub pack: String,
     /// Последний серверный шаг, включённый в пакет.
     pub through_seq: u64,
+    /// Append the delta without replacing past messages.
+    pub preserve_prefix: bool,
     /// Отказ API на переписанном запросе: до следующего хода отправлять оригинал.
     pub disabled: bool,
 }
@@ -85,6 +87,10 @@ pub struct SessionState {
     pub local_packs: bool,
     /// Время начала последнего шага, RFC 3339 UTC.
     pub last_at: String,
+    /// Недавнее чтение большей части входа из кэша. Подсказка для оценки
+    /// затрат, не подтверждение содержания или прав. Не переживает перезапуск.
+    #[serde(skip)]
+    pub cached_input: Option<(String, std::time::Instant)>,
     /// Эпоха сформированного контекста; в обычном режиме — `None`.
     pub epoch: Option<Epoch>,
 }
@@ -102,6 +108,7 @@ impl Default for SessionState {
             compactions_in_turn: 0,
             local_packs: false,
             last_at: String::new(),
+            cached_input: None,
             epoch: None,
         }
     }
@@ -113,6 +120,12 @@ fn state_path(p: &ProxyPaths, hex16: &str) -> PathBuf {
 }
 
 impl SessionState {
+    pub fn warm_prefix(&self, model: Option<&str>) -> bool {
+        self.cached_input.as_ref().is_some_and(|(previous, at)| {
+            model == Some(previous.as_str()) && at.elapsed() < std::time::Duration::from_secs(300)
+        })
+    }
+
     /// Состояние сессии `hex16`; нет файла — новое; не годится (модуль) — новое и строка в журнал
     /// с `hex16` и причиной (решение контроллера M9.1).
     pub fn load(p: &ProxyPaths, hex16: &str) -> SessionState {
@@ -222,6 +235,7 @@ mod tests {
                 turn_key: "turn-fx-1".to_string(),
                 pack: "<session-memory version=\"1\">память</session-memory>".to_string(),
                 through_seq: 7,
+                preserve_prefix: true,
                 disabled: false,
             }),
             ..SessionState::default()

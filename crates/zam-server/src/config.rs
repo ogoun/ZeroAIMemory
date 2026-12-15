@@ -932,6 +932,9 @@ impl CacheSection {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RecallSection {
+    /// Экспериментальный отбор свидетельств и подсказок к реплике.
+    #[serde(default)]
+    pub dialogue_retrieval: bool,
     /// Бюджет дайджеста старта сессии и подсказок по умолчанию, токенов (1..=20000, 1500).
     /// Без Rules (резерв сверх бюджета, M6 §8). 1500 — по сетке ТС-2 (M6 §8, задача 8c): 800 не
     /// проходит (выпадают идеи тяжёлых сессий); 1000 проходит, но дешевле не больше чем на 2 %
@@ -2262,6 +2265,7 @@ impl Default for ServerConfig {
                 cross_session: true,
             },
             recall: RecallSection {
+                dialogue_retrieval: false,
                 digest_tokens: 1500,
                 recovery_tokens: 2000,
                 brief_tokens: 800,
@@ -3785,7 +3789,9 @@ master_key = \"x\"
             "не задан — как prompt_min_score"
         );
         assert_eq!(d.post_tool_coverage, CoverageRule::M71);
+        assert!(!d.dialogue_retrieval);
         let e = vec![
+            env("ZAM_RECALL__DIALOGUE_RETRIEVAL", "true"),
             env("ZAM_RECALL__PROMPT_MIN_SCORE_FTS", "0.3"),
             env("ZAM_RECALL__POST_TOOL_COVERAGE__DIVISOR", "2"),
             env("ZAM_RECALL__POST_TOOL_COVERAGE__CAP", "6"),
@@ -3794,6 +3800,7 @@ master_key = \"x\"
         ];
         let r = load(None, &e, &Default::default()).unwrap().recall;
         assert_eq!(r.prompt_min_score_fts, Some(0.3));
+        assert!(r.dialogue_retrieval);
         assert_eq!(
             r.post_tool_coverage,
             CoverageRule {

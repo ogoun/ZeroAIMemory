@@ -272,11 +272,23 @@ fn tags(e: &Evidence) -> String {
     if let Some(c) = e.cert.as_deref() {
         t.push(c);
     }
+    if !e.stale_refs.is_empty() {
+        t.push("файлы изменились, перепроверить");
+    }
+    if matches!(
+        e.status.as_deref(),
+        Some("revisit" | "superseded" | "retracted")
+    ) {
+        t.push("требует пересмотра");
+    }
     t.join("·")
 }
 
 /// Заголовок выдержки: у записи — «заголовок», у заметки — путь › секция.
 fn head(e: &Evidence) -> String {
+    if !e.stale_refs.is_empty() {
+        return format!("[устаревшие ссылки] {}", e.title);
+    }
     if e.id.starts_with("n:") {
         e.title.clone()
     } else {
@@ -394,6 +406,7 @@ struct BuiltV2 {
 }
 
 struct Assembled {
+    visible: Option<Vec<(String, String, &'static str)>>,
     text: String,
     included: Vec<usize>,
     attention: Vec<usize>,
@@ -578,6 +591,7 @@ async fn build_v2(
     if enough == Sufficiency::Miss {
         return BuiltV2 {
             brief: brief::BriefV2 {
+                visible: Vec::new(),
                 text: String::new(),
                 included: Vec::new(),
                 attention: Vec::new(),
@@ -793,7 +807,10 @@ fn trace(
     ranked: &[Ranked],
     gate: bool,
     protected: bool,
-    shown: usize,
+    shown: &[(String, String)],
+    limits: (usize, usize),
+    fallback: bool,
+    order: &[usize],
     out: &engine::Output,
     chosen: &[usize],
     http_status: Option<u16>,
@@ -802,6 +819,13 @@ fn trace(
 ) -> Value {
     let n = |c: usize| c + 1;
     json!({
+        "metrics_version":2,
+        "fallback":fallback,
+        "ordered": order.iter().filter_map(|i|ranked.get(*i)).map(|r|n(r.cand)).collect::<Vec<_>>(),
+        "previews": shown.iter().zip(ranked).enumerate().filter(|_|out.calls>0).map(|(i,((_,s),r))|json!({
+            "n":n(r.cand),"text":prompts::preview(s,i,limits.0,limits.1)
+        })).collect::<Vec<_>>(),
+        "visible":assembled.visible.as_ref().map(|v|v.iter().map(|(id,text,part)|json!({"id":id,"text":text,"part":part})).collect::<Vec<_>>()),
         "keys": seed.keys.iter().map(|k| json!({
             "text": k.text, "kind": format!("{:?}", k.kind).to_lowercase(),
             "weight": (k.weight * 1000.0).round() / 1000.0, "must": k.must,
@@ -809,6 +833,7 @@ fn trace(
         "candidates": seed.cands.iter().enumerate().map(|(i, e)| json!({
             "n": n(i), "id": e.id, "title": e.title, "seen": e.seen,
             "sources": e.sources, "updated_at": e.updated_at,
+            "rev":e.loc.map(|l|l.rev), "chunks":e.chunk_ids,"stale_refs":e.stale_refs,"status":e.status,
             "text": e.text.as_deref().unwrap_or_default(),
         })).collect::<Vec<_>>(),
         "lists": seed.lists.iter().map(|(name, w, l)| json!({
@@ -822,12 +847,12 @@ fn trace(
             json!({
                 "n": n(r.cand), "score": (r.score * 1000.0).round() / 1000.0,
                 "coverage": (r.coverage * 1000.0).round() / 1000.0, "must": !r.musts.is_empty(),
-                "excerpt": excerpt, "roles": roles,
+                "excerpt": excerpt, "roles": roles, "ranges":r.excerpt,
             })
         }).collect::<Vec<_>>(),
         "gate": gate,
         "confident": protected,
-        "shown": ranked.iter().take(shown).map(|r| n(r.cand)).collect::<Vec<_>>(),
+        "shown": ranked.iter().take(shown.len()).map(|r| n(r.cand)).collect::<Vec<_>>(),
         "verdict": verdict_reason(out.verdict).unwrap_or_else(|| "selected".into()),
         "http_status": http_status,
         "model_chosen": out.chosen,
@@ -884,7 +909,7 @@ struct Selection {
     protected: bool,
 }
 
-fn select(seed: &Seed, profile: ProfileParams) -> Selection {
+fn select(seed: &Seed, profile: ProfileParams, dialogue_retrieval: bool) -> Selection {
     let lists: Vec<(f64, Vec<usize>)> = seed
         .lists
         .iter()
@@ -917,10 +942,24 @@ fn select(seed: &Seed, profile: ProfileParams) -> Selection {
     let three: f64 = rrf.iter().take(3).map(|(_, score)| score).sum();
     let conc = if ten > 0.0 { three / ten } else { 0.0 };
     let (agree, channels) = ranked.first().map_or((0, Vec::new()), |first| {
-        let agree = lists
-            .iter()
-            .filter(|(_, list)| list.iter().take(5).any(|c| *c == first.cand))
-            .count();
+        let agree = if dialogue_retrieval {
+            seed.lists
+                .iter()
+                .zip(&lists)
+                .filter(|(_, (_, list))| list.iter().take(5).any(|c| *c == first.cand))
+                .map(|((name, _, _), _)| match *name {
+                    "rerank" | "prompt" => "prompt",
+                    "must" | "keys" | "round_must" | "round_keys" => "keys",
+                    other => other,
+                })
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
+        } else {
+            lists
+                .iter()
+                .filter(|(_, list)| list.iter().take(5).any(|c| *c == first.cand))
+                .count()
+        };
         (agree, seed.cands[first.cand].sources.clone())
     });
     let must: Vec<usize> = seed
@@ -992,41 +1031,76 @@ impl ApiTools {
         until: Instant,
     ) -> CorrectionSummary {
         let before = seed.cands.len();
-        let mut queries: Vec<(&'static str, f64, String, usize)> = seed
-            .keys
-            .iter()
-            .filter(|key| key.must)
-            .skip(3)
-            .take(3)
-            .map(|key| ("round_must", 1.5, key.text.clone(), 6))
-            .collect();
-        let words = seed.keys[seed.keys.len().min(8)..seed.keys.len().min(16)]
-            .iter()
-            .map(|key| key.text.clone())
-            .collect::<Vec<_>>()
-            .join(" ");
-        if !words.trim().is_empty() {
-            queries.push(("round_keys", 0.7, words, 20));
-        }
-        let spans = rank::spans(prompt);
-        if spans.len() >= 3 {
-            let mut phrases: Vec<(usize, f64, String)> = spans
-                .into_iter()
-                .enumerate()
-                .map(|(i, range)| {
-                    let text = prompt[range].trim().to_string();
-                    (i, rank::text_weight(&seed.keys, &text), text)
-                })
-                .filter(|(_, _, text)| !text.is_empty())
+        let queries = if !self.st.cfg.recall.dialogue_retrieval {
+            let mut queries: Vec<(&'static str, f64, String, usize)> = seed
+                .keys
+                .iter()
+                .filter(|key| key.must)
+                .skip(3)
+                .take(3)
+                .map(|key| ("round_must", 1.5, key.text.clone(), 6))
                 .collect();
-            phrases.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-            queries.extend(
-                phrases
+            let words = seed.keys[seed.keys.len().min(8)..seed.keys.len().min(16)]
+                .iter()
+                .map(|key| key.text.clone())
+                .collect::<Vec<_>>()
+                .join(" ");
+            if !words.trim().is_empty() {
+                queries.push(("round_keys", 0.7, words, 20));
+            }
+            let spans = rank::spans(prompt);
+            if spans.len() >= 3 {
+                let mut phrases: Vec<(usize, f64, String)> = spans
                     .into_iter()
-                    .take(3)
-                    .map(|(_, _, text)| ("round_prompt", 0.7, text, 10)),
-            );
-        }
+                    .enumerate()
+                    .map(|(i, range)| {
+                        let text = prompt[range].trim().to_string();
+                        (i, rank::text_weight(&seed.keys, &text), text)
+                    })
+                    .filter(|(_, _, text)| !text.is_empty())
+                    .collect();
+                phrases.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+                queries.extend(
+                    phrases
+                        .into_iter()
+                        .take(3)
+                        .map(|(_, _, text)| ("round_prompt", 0.7, text, 10)),
+                );
+            }
+
+            queries
+        } else {
+            // One independent follow-up, restricted to a missing requirement.
+            let missing = seed.keys.iter().find(|k| {
+                k.must
+                    && !seed.cands.iter().any(|e| {
+                        e.stale_refs.is_empty()
+                            && e.text.as_deref().is_some_and(|text| {
+                                rank::text_weight(std::slice::from_ref(*k), text) > 0.0
+                            })
+                    })
+            });
+            let query = if let Some(key) = missing {
+                ("round_must", 1.5, key.text.clone(), 6)
+            } else {
+                let Some(span) = rank::spans(prompt).into_iter().rev().find(|r| {
+                    !prompt[r.clone()].trim().is_empty()
+                        && prompt[r.clone()].trim() != prompt.trim()
+                }) else {
+                    return CorrectionSummary::default();
+                };
+                (
+                    "round_prompt",
+                    0.7,
+                    zam_core::dialogue::search_text(
+                        prompt[span].trim(),
+                        zam_store::search::QUERY_MAX_CHARS,
+                    ),
+                    10,
+                )
+            };
+            vec![query]
+        };
         let searches = queries.iter().map(|(_, _, query, top_k)| {
             self.search_chunks_budget(
                 query,
@@ -1104,7 +1178,26 @@ pub(super) async fn run(
         let why = eff.reason.unwrap_or(pre::OFF_SETTING);
         return Deep::quiet(Outcome::Off, Some(format!("{WARN_OFF}: {why}")));
     };
-    let prompt = prompt_head(req.prompt.as_deref().unwrap_or_default());
+    let raw = req.prompt.as_deref().unwrap_or_default();
+    let bounded;
+    let prompt = if params.structural && raw.len() > crate::preprocess::PROMPT_MAX_BYTES {
+        let half = crate::preprocess::PROMPT_MAX_BYTES / 2;
+        bounded = format!(
+            "{} {}",
+            &raw[..raw.floor_char_boundary(half - 1)],
+            &raw[raw.ceil_char_boundary(raw.len() - half)..]
+        );
+        bounded.as_str()
+    } else {
+        prompt_head(raw)
+    };
+    let dialogue_retrieval = st.cfg.recall.dialogue_retrieval;
+    if dialogue_retrieval
+        && params.structural
+        && zam_core::dialogue::need(prompt, 0) == zam_core::dialogue::Need::None
+    {
+        return Deep::quiet(Outcome::Skipped, None);
+    }
     let short = (prompt.trim().chars().count() as u64) < u.min_prompt_chars;
     if !prompt_on || short || prompt.trim().is_empty() || zam_core::text::is_relayed_message(prompt)
     {
@@ -1177,7 +1270,7 @@ pub(super) async fn run(
         }
     );
     let rank_started = Instant::now();
-    let mut selection = select(&seed, params);
+    let mut selection = select(&seed, params, dialogue_retrieval);
     let mut rank_ms = rank_started.elapsed().as_millis() as u64;
     let label = selection.enough;
     let round_started = Instant::now();
@@ -1185,7 +1278,7 @@ pub(super) async fn run(
         if let Some(until) = correction_until(params, selection.enough, Instant::now(), deadline) {
             let round = tools.correction_round(&mut seed, prompt, until).await;
             let rank_started = Instant::now();
-            selection = select(&seed, params);
+            selection = select(&seed, params, dialogue_retrieval);
             rank_ms += rank_started.elapsed().as_millis() as u64;
             round
         } else {
@@ -1218,6 +1311,11 @@ pub(super) async fn run(
     };
     // вердикт — только если порог пройден: иначе обычные подсказки без обращения к модели
     let model_started = Instant::now();
+    let (first_four_tokens, other_tokens) = if params.structural {
+        if has_rerank { (160, 160) } else { (120, 50) }
+    } else {
+        (prompts::PREVIEW_TOKENS, prompts::PREVIEW_TOKENS)
+    };
     let out = match (&model, gate) {
         (_, false) => engine::Output {
             verdict: Verdict::NotAsked,
@@ -1226,11 +1324,6 @@ pub(super) async fn run(
             retried: false,
         },
         (Some(m), true) => {
-            let (first_four_tokens, other_tokens) = if params.structural {
-                if has_rerank { (160, 160) } else { (120, 50) }
-            } else {
-                (prompts::PREVIEW_TOKENS, prompts::PREVIEW_TOKENS)
-            };
             engine::verdict_with_limits(
                 m,
                 prompt,
@@ -1285,6 +1378,7 @@ pub(super) async fn run(
                 req.output_limit.map(room),
             );
             Assembled {
+                visible: None,
                 text: built.brief.text,
                 included: built.included,
                 attention: Vec::new(),
@@ -1311,6 +1405,7 @@ pub(super) async fn run(
             )
             .await;
             Assembled {
+                visible: Some(built.brief.visible),
                 search_hint: built.brief.text.contains("\nПоиск: "),
                 text: built.brief.text,
                 included: built.included,
@@ -1423,7 +1518,10 @@ pub(super) async fn run(
             &ranked,
             gate,
             protected,
-            shown.len(),
+            &shown,
+            (first_four_tokens, other_tokens),
+            fallback,
+            &order,
             &out,
             &chosen,
             stats.http_status,
@@ -1626,10 +1724,22 @@ mod tests {
     }
 
     #[test]
+    fn correlated_lists_cast_one_vote_in_dialogue_mode() {
+        let mut s = seed();
+        s.lists.clear();
+        s.add_list("prompt", 1.0, s.cands.clone());
+        s.add_list("rerank", 1.0, s.cands.clone());
+        assert_eq!(select(&s, Profile::V2.params(), false).features.agree, 2);
+        assert_eq!(select(&s, Profile::V2.params(), true).features.agree, 1);
+        s.add_list("keys", 1.0, s.cands.clone());
+        assert_eq!(select(&s, Profile::V2.params(), true).features.agree, 2);
+    }
+
+    #[test]
     fn selection_labels_sufficiency() {
         let mut s = seed();
         s.add_list("keys", 1.0, s.cands.clone());
-        let good = select(&s, Profile::V2.params());
+        let good = select(&s, Profile::V2.params(), false);
         assert_eq!(good.enough, Sufficiency::Good);
         assert_eq!(good.features.cov1, 1.0);
         assert_eq!(good.features.must_total, 0);
@@ -1642,7 +1752,7 @@ mod tests {
             weight: 2.0,
             must: false,
         });
-        let weak = select(&weak_seed, Profile::V2.params());
+        let weak = select(&weak_seed, Profile::V2.params(), false);
         assert_eq!(weak.enough, Sufficiency::Weak);
         assert_eq!(weak.features.cov1, 0.5);
         assert!(!weak.protected);
@@ -1650,7 +1760,7 @@ mod tests {
         let mut miss_seed = seed();
         miss_seed.keys[0].text = "отсутствующий".into();
         miss_seed.keys[0].stems = vec!["отсутствующ".into()];
-        let miss = select(&miss_seed, Profile::V2.params());
+        let miss = select(&miss_seed, Profile::V2.params(), false);
         assert_eq!(miss.enough, Sufficiency::Miss);
         assert_eq!(miss.features.cov1, 0.0);
     }

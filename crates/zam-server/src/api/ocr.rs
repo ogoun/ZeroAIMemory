@@ -81,6 +81,8 @@ async fn pages_map(
                 page.no,
                 json!({
                     "page": page.no, "source": if page.text.is_empty() { "none" } else { "ocr" },
+                    "locator": format!("page:{}",page.no), "blob_sha256":target.blob_sha256,
+                    "ocr_fingerprint":fingerprint,
                     "state": page.state, "confidence": page.confidence, "angle": page.angle,
                     "reason": page.reason, "text": page.text,
                 }),

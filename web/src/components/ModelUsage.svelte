@@ -10,7 +10,8 @@
   // Токены — коротко (`fmtTokens`), точное число — в подсказке. Администратор — пользователя `user`
   // (`X-Zam-User`). Сбой загрузки — строкой с кнопкой «Повторить». Истёкшая сессия — `onexpired`.
   import { untrack } from 'svelte';
-  import { ApiError, errorText, getModelUsage, getSessionSteps, getSessionUsage, type ProxyStep, type Usage, type UsageAgg } from '../lib/api';
+  import { ApiError, errorText, type ProxyStep, type Usage, type UsageAgg } from '../lib/api';
+  import { getModelUsage, getSessionSteps, getSessionUsage } from '../lib/sessionApi';
   import { href } from '../lib/router';
   import { localTime } from '../lib/time';
   import { CLASS_LABEL, agentLabel, cacheWrite, fmtTokens, groupUsage, usageTotals } from '../lib/proxy';
@@ -153,8 +154,8 @@
     <section class="usage" aria-label="Расход модели">
       <h3>Расход модели</h3>
       <p class="muted small">
-        Шаги посредника памяти: один запрос агента к модели — один шаг. Вход — новые токены запроса, «из кэша» —
-        прочитанные из кэша модели, «в кэш» — записанные в него; рассуждения входят в выход.
+        Один шаг — запрос к модели. Вход включает только новые токены. Чтение и запись кэша показаны отдельно.
+        Рассуждения входят в выход.
       </p>
       <div class="table-wrap">
         <table aria-label="Расход модели по шагам">
@@ -192,8 +193,8 @@
   <section class="usage" aria-label="Расход моделей за 7 дней">
     <h3>Расход моделей за 7 дней</h3>
     <p class="muted small">
-      Запросы агентов к моделям через посредник памяти за 7 суток UTC, с сессиями вне проектов. Как включить
-      посредник — на странице <a href={href({ name: 'agentsetup' })}>подключения агента</a>.
+      Учтены 7 суток UTC, включая сессии вне проектов.
+      <a href={href({ name: 'agentsetup' })}>Подключить посредник памяти</a>
     </p>
     {@render failed()}
     {#if weekItems === null && !error}

@@ -245,6 +245,17 @@ test('sessions_model_usage', async ({ page, playwright }) => {
       });
       expect(r.status(), await r.text()).toBe(200);
     }
+    const receipt = await rc.post(`api/v1/sessions/${id}/context/receipts`, {
+      headers: { Authorization: `Bearer ${env('E2E_ADMIN_TOKEN')}` },
+      data: {
+        receipt: 'a'.repeat(64), phase: 'included', attempt: 1, epoch: 7, gaps: 1, elapsed_ms: 9,
+        cost: {
+          estimated: false, required: 100, optional: 0, wrapper: 20, total: 120, cap: 90,
+          duplicates: 2, omitted: 3, required_overflow: true,
+        },
+      },
+    });
+    expect(receipt.status(), await receipt.text()).toBe(200);
   } finally {
     await rc.dispose();
   }
@@ -258,6 +269,10 @@ test('sessions_model_usage', async ({ page, playwright }) => {
   const card = page.getByRole('region', { name: `Сессия ${id}` });
   const snapshot = card.getByRole('region', { name: 'Снимок сессии' });
   await expect(snapshot).toContainText('из шагов посредника');
+  const receipt = card.getByRole('region', { name: 'Последняя квитанция контекста' });
+  await expect(receipt).toContainText('передано модели');
+  await expect(receipt).toContainText('Память 120 байт');
+  await expect(receipt).toContainText('Обязательная часть превысила бюджет');
   const usage = card.getByRole('region', { name: 'Расход модели', exact: true });
   const table = usage.getByRole('table', { name: 'Расход модели по шагам' });
   const row = table.locator('tr[data-step="1"]');
@@ -276,6 +291,26 @@ test('sessions_model_usage', async ({ page, playwright }) => {
   await expect(table.locator('tr[data-step="201"]')).toBeVisible();
   await expect(usage.locator('tfoot')).toHaveText(footer ?? '');
   await expect(usage.getByRole('button', { name: 'Ещё шаги' })).toHaveCount(0);
+  const saved = await playwright.request.newContext({ baseURL: base() });
+  try {
+    const response = await saved.post(`api/v1/sessions/${id}/context/receipts`, {
+      headers: { Authorization: `Bearer ${env('E2E_ADMIN_TOKEN')}` },
+      data: {
+        receipt: 'b'.repeat(64), phase: 'preserved', attempt: 1, epoch: 8, gaps: 0, elapsed_ms: 2,
+        cost: {
+          estimated: true, required: 0, optional: 0, wrapper: 0, total: 0, cap: 16384,
+          duplicates: 2, omitted: 0, required_overflow: false,
+        },
+      },
+    });
+    expect(response.status(), await response.text()).toBe(200);
+  } finally {
+    await saved.dispose();
+  }
+  await page.reload();
+  await expect(receipt).toContainText('история без вставки');
+  await expect(receipt).toContainText('Память 0 байт');
+  await expect(receipt).not.toContainText('превысила бюджет');
   expect(problems, problems.join('\n')).toEqual([]);
 });
 
@@ -284,7 +319,7 @@ test('proxy_hidden_without_feature', async ({ page }) => {
   const proxyCalls: string[] = [];
   page.on('request', (r) => {
     const p = new URL(r.url()).pathname;
-    if (/\/api\/v1\/(proxy\/settings|usage\/models|solutions\/[^/]+\/proxy|sessions\/[^/]+\/(steps|usage))$/.test(p)) proxyCalls.push(p);
+    if (/\/api\/v1\/(proxy\/settings|usage\/models|solutions\/[^/]+\/proxy|sessions\/[^/]+\/(steps|usage|context\/receipts))$/.test(p)) proxyCalls.push(p);
   });
   await withoutFeature(page);
   // признаки сервера пришли — иначе отсутствие кнопки ничего не доказывает. Запросов `/health` на

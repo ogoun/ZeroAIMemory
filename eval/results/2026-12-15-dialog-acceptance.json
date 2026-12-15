@@ -1,0 +1,2433 @@
+{
+  "date": "2026-12-15",
+  "gate": {
+    "clients": {
+      "codex": {
+        "tasks": 0,
+        "groups": 0,
+        "control_groups": 0,
+        "decision": "undetermined"
+      },
+      "kimi-code": {
+        "tasks": 0,
+        "groups": 0,
+        "control_groups": 0,
+        "decision": "undetermined"
+      }
+    },
+    "decision": "undetermined"
+  },
+  "live": {
+    "simulation": true,
+    "independent": false,
+    "acl": {
+      "kimi-code": {
+        "revoked": [
+          401,
+          401,
+          401,
+          401
+        ],
+        "stale_packet_rejected": true,
+        "restored": true,
+        "receipts": 1
+      },
+      "codex": {
+        "revoked": [
+          401,
+          401,
+          401,
+          401
+        ],
+        "stale_packet_rejected": true,
+        "restored": true,
+        "receipts": 1
+      }
+    },
+    "runs": {
+      "kimi-code-normal-1": {
+        "turns": [
+          {
+            "ms": 5691,
+            "usage": {
+              "input_fresh": 796,
+              "cache_read": 12544,
+              "cache_write": 0,
+              "output": 28
+            },
+            "exact": true,
+            "publication": false,
+            "setup": true
+          },
+          {
+            "ms": 5169,
+            "usage": {
+              "input_fresh": 178,
+              "cache_read": 13340,
+              "cache_write": 0,
+              "output": 40
+            },
+            "exact": true,
+            "publication": false,
+            "reset": false,
+            "status": 200,
+            "matched": true,
+            "calls": 0
+          },
+          {
+            "ms": 4793,
+            "usage": {
+              "input_fresh": 193,
+              "cache_read": 13518,
+              "cache_write": 0,
+              "output": 36
+            },
+            "exact": true,
+            "publication": false,
+            "reset": false,
+            "status": 200,
+            "matched": true,
+            "calls": 0
+          },
+          {
+            "ms": 4451,
+            "usage": {
+              "input_fresh": 181,
+              "cache_read": 13711,
+              "cache_write": 0,
+              "output": 21
+            },
+            "exact": true,
+            "publication": false,
+            "reset": false,
+            "status": 200,
+            "matched": true,
+            "calls": 0
+          }
+        ],
+        "receipts": 0,
+        "v2": 0,
+        "fallback": 0,
+        "passed": true
+      },
+      "kimi-code-limit-1": {
+        "turns": [
+          {
+            "ms": 6623,
+            "usage": {
+              "input_fresh": 796,
+              "cache_read": 12544,
+              "cache_write": 0,
+              "output": 73
+            },
+            "exact": true,
+            "publication": false,
+            "setup": true
+          },
+          {
+            "ms": 5385,
+            "usage": {
+              "input_fresh": 223,
+              "cache_read": 13340,
+              "cache_write": 0,
+              "output": 39
+            },
+            "exact": true,
+            "publication": false,
+            "reset": false,
+            "status": 200,
+            "matched": true,
+            "calls": 0
+          },
+          {
+            "ms": 4882,
+            "usage": {
+              "input_fresh": 192,
+              "cache_read": 13563,
+              "cache_write": 0,
+              "output": 38
+            },
+            "exact": true,
+            "publication": false,
+            "reset": false,
+            "status": 200,
+            "matched": true,
+            "calls": 0
+          },
+          {
+            "ms": 5146,
+            "usage": {
+              "input_fresh": 183,
+              "cache_read": 13755,
+              "cache_write": 0,
+              "output": 25
+            },
+            "exact": true,
+            "publication": false,
+            "reset": false,
+            "status": 200,
+            "matched": true,
+            "calls": 0
+          }
+        ],
+        "receipts": 0,
+        "v2": 0,
+        "fallback": 0,
+        "passed": true
+      },
+      "kimi-code-memory-1": {
+        "turns": [
+          {
+            "ms": 5802,
+            "usage": {
+              "input_fresh": 796,
+              "cache_read": 12544,
+              "cache_write": 0,
+              "output": 40
+            },
+            "exact": true,
+            "publication": false,
+            "setup": true
+          },
+          {
+            "ms": 5916,
+            "usage": {
+              "input_fresh": 495,
+              "cache_read": 13056,
+              "cache_write": 0,
+              "output": 62
+            },
+            "exact": true,
+            "publication": false,
+            "reset": false,
+            "status": 200,
+            "matched": true,
+            "calls": 0
+          },
+          {
+            "ms": 5122,
+            "usage": {
+              "input_fresh": 368,
+              "cache_read": 13312,
+              "cache_write": 0,
+              "output": 47
+            },
+            "exact": true,
+            "publication": false,
+            "reset": false,
+            "status": 200,
+            "matched": true,
+            "calls": 0
+          },
+          {
+            "ms": 4569,
+            "usage": {
+              "input_fresh": 447,
+              "cache_read": 13312,
+              "cache_write": 0,
+              "output": 24
+            },
+            "exact": true,
+            "publication": false,
+            "reset": false,
+            "status": 200,
+            "matched": true,
+            "calls": 0
+          }
+        ],
+        "receipts": 3,
+        "v2": 3,
+        "fallback": 0,
+        "passed": true
+      },
+      "kimi-code-memory-2": {
+        "turns": [
+          {
+            "ms": 5648,
+            "usage": {
+              "input_fresh": 796,
+              "cache_read": 12544,
+              "cache_write": 0,
+              "output": 48
+            },
+            "exact": true,
+            "publication": false,
+            "setup": true
+          },
+          {
+            "ms": 5426,
+            "usage": {
+              "input_fresh": 495,
+              "cache_read": 13056,
+              "cache_write": 0,
+              "output": 72
+            },
+            "exact": true,
+            "publication": false,
+            "reset": false,
+            "status": 200,
+            "matched": true,
+            "calls": 0
+          },
+          {
+            "ms": 5001,
+            "usage": {
+              "input_fresh": 375,
+              "cache_read": 13312,
+              "cache_write": 0,
+              "output": 52
+            },
+            "exact": true,
+            "publication": false,
+            "reset": false,
+            "status": 200,
+            "matched": true,
+            "calls": 0
+          },
+          {
+            "ms": 7043,
+            "usage": {
+              "input_fresh": 454,
+              "cache_read": 13312,
+              "cache_write": 0,
+              "output": 33
+            },
+            "exact": true,
+            "publication": false,
+            "reset": false,
+            "status": 200,
+            "matched": true,
+            "calls": 0
+          }
+        ],
+        "receipts": 3,
+        "v2": 3,
+        "fallback": 0,
+        "passed": true
+      },
+      "kimi-code-limit-2": {
+        "turns": [
+          {
+            "ms": 5564,
+            "usage": {
+              "input_fresh": 796,
+              "cache_read": 12544,
+              "cache_write": 0,
+              "output": 28
+            },
+            "exact": true,
+            "publication": false,
+            "setup": true
+          },
+          {
+            "ms": 4789,
+            "usage": {
+              "input_fresh": 181,
+              "cache_read": 13340,
+              "cache_write": 0,
+              "output": 38
+            },
+            "exact": true,
+            "publication": false,
+            "reset": false,
+            "status": 200,
+            "matched": true,
+            "calls": 0
+          },
+          {
+            "ms": 4049,
+            "usage": {
+              "input_fresh": 194,
+              "cache_read": 13521,
+              "cache_write": 0,
+              "output": 30
+            },
+            "exact": true,
+            "publication": false,
+            "reset": false,
+            "status": 200,
+            "matched": true,
+            "calls": 0
+          },
+          {
+            "ms": 4182,
+            "usage": {
+              "input_fresh": 178,
+              "cache_read": 13715,
+              "cache_write": 0,
+              "output": 20
+            },
+            "exact": true,
+            "publication": false,
+            "reset": false,
+            "status": 200,
+            "matched": true,
+            "calls": 0
+          }
+        ],
+        "receipts": 0,
+        "v2": 0,
+        "fallback": 0,
+        "passed": true
+      },
+      "kimi-code-normal-2": {
+        "turns": [
+          {
+            "ms": 5890,
+            "usage": {
+              "input_fresh": 796,
+              "cache_read": 12544,
+              "cache_write": 0,
+              "output": 41
+            },
+            "exact": true,
+            "publication": false,
+            "setup": true
+          },
+          {
+            "ms": 5758,
+            "usage": {
+              "input_fresh": 194,
+              "cache_read": 13340,
+              "cache_write": 0,
+              "output": 42
+            },
+            "exact": true,
+            "publication": false,
+            "reset": false,
+            "status": 200,
+            "matched": true,
+            "calls": 0
+          },
+          {
+            "ms": 4457,
+            "usage": {
+              "input_fresh": 198,
+              "cache_read": 13534,
+              "cache_write": 0,
+              "output": 35
+            },
+            "exact": true,
+            "publication": false,
+            "reset": false,
+            "status": 200,
+            "matched": true,
+            "calls": 0
+          },
+          {
+            "ms": 3945,
+            "usage": {
+              "input_fresh": 183,
+              "cache_read": 13732,
+              "cache_write": 0,
+              "output": 22
+            },
+            "exact": true,
+            "publication": false,
+            "reset": false,
+            "status": 200,
+            "matched": true,
+            "calls": 0
+          }
+        ],
+        "receipts": 0,
+        "v2": 0,
+        "fallback": 0,
+        "passed": true
+      },
+      "kimi-code-limit-3": {
+        "turns": [
+          {
+            "ms": 7251,
+            "usage": {
+              "input_fresh": 796,
+              "cache_read": 12544,
+              "cache_write": 0,
+              "output": 30
+            },
+            "exact": true,
+            "publication": false,
+            "setup": true
+          },
+          {
+            "ms": 4365,
+            "usage": {
+              "input_fresh": 183,
+              "cache_read": 13340,
+              "cache_write": 0,
+              "output": 23
+            },
+            "exact": true,
+            "publication": false,
+            "reset": false,
+            "status": 200,
+            "matched": true,
+            "calls": 0
+          },
+          {
+            "ms": 4744,
+            "usage": {
+              "input_fresh": 179,
+              "cache_read": 13523,
+              "cache_write": 0,
+              "output": 35
+            },
+            "exact": true,
+            "publication": false,
+            "reset": false,
+            "status": 200,
+            "matched": true,
+            "calls": 0
+          },
+          {
+            "ms": 5212,
+            "usage": {
+              "input_fresh": 183,
+              "cache_read": 13702,
+              "cache_write": 0,
+              "output": 21
+            },
+            "exact": true,
+            "publication": false,
+            "reset": false,
+            "status": 200,
+            "matched": true,
+            "calls": 0
+          }
+        ],
+        "receipts": 0,
+        "v2": 0,
+        "fallback": 0,
+        "passed": true
+      },
+      "kimi-code-memory-3": {
+        "turns": [
+          {
+            "ms": 6849,
+            "usage": {
+              "input_fresh": 796,
+              "cache_read": 12544,
+              "cache_write": 0,
+              "output": 32
+            },
+            "exact": true,
+            "publication": false,
+            "setup": true
+          },
+          {
+            "ms": 7286,
+            "usage": {
+              "input_fresh": 495,
+              "cache_read": 13056,
+              "cache_write": 0,
+              "output": 63
+            },
+            "exact": true,
+            "publication": false,
+            "reset": false,
+            "status": 200,
+            "matched": true,
+            "calls": 0
+          },
+          {
+            "ms": 4924,
+            "usage": {
+              "input_fresh": 371,
+              "cache_read": 13312,
+              "cache_write": 0,
+              "output": 70
+            },
+            "exact": true,
+            "publication": false,
+            "reset": false,
+            "status": 200,
+            "matched": true,
+            "calls": 0
+          },
+          {
+            "ms": 4889,
+            "usage": {
+              "input_fresh": 452,
+              "cache_read": 13312,
+              "cache_write": 0,
+              "output": 32
+            },
+            "exact": true,
+            "publication": false,
+            "reset": false,
+            "status": 200,
+            "matched": true,
+            "calls": 0
+          }
+        ],
+        "receipts": 3,
+        "v2": 3,
+        "fallback": 0,
+        "passed": true
+      },
+      "kimi-code-normal-3": {
+        "turns": [
+          {
+            "ms": 5916,
+            "usage": {
+              "input_fresh": 796,
+              "cache_read": 12544,
+              "cache_write": 0,
+              "output": 31
+            },
+            "exact": true,
+            "publication": false,
+            "setup": true
+          },
+          {
+            "ms": 4790,
+            "usage": {
+              "input_fresh": 184,
+              "cache_read": 13340,
+              "cache_write": 0,
+              "output": 49
+            },
+            "exact": true,
+            "publication": false,
+            "reset": false,
+            "status": 200,
+            "matched": true,
+            "calls": 0
+          },
+          {
+            "ms": 7551,
+            "usage": {
+              "input_fresh": 205,
+              "cache_read": 13524,
+              "cache_write": 0,
+              "output": 38
+            },
+            "exact": true,
+            "publication": false,
+            "reset": false,
+            "status": 200,
+            "matched": true,
+            "calls": 0
+          },
+          {
+            "ms": 4445,
+            "usage": {
+              "input_fresh": 186,
+              "cache_read": 13729,
+              "cache_write": 0,
+              "output": 24
+            },
+            "exact": true,
+            "publication": false,
+            "reset": false,
+            "status": 200,
+            "matched": true,
+            "calls": 0
+          }
+        ],
+        "receipts": 0,
+        "v2": 0,
+        "fallback": 0,
+        "passed": true
+      },
+      "codex-limit-1": {
+        "turns": [
+          {
+            "ms": 4566,
+            "usage": {
+              "input_fresh": 3859,
+              "cache_read": 9600,
+              "cache_write": 0,
+              "output": 5
+            },
+            "exact": true,
+            "publication": false,
+            "setup": true
+          },
+          {
+            "ms": 4159,
+            "usage": {
+              "input_fresh": 41,
+              "cache_read": 13456,
+              "cache_write": 0,
+              "output": 6
+            },
+            "exact": true,
+            "publication": false,
+            "reset": false,
+            "status": 200,
+            "matched": true,
+            "calls": 0
+          },
+          {
+            "ms": 4509,
+            "usage": {
+              "input_fresh": 44,
+              "cache_read": 13494,
+              "cache_write": 0,
+              "output": 11
+            },
+            "exact": true,
+            "publication": false,
+            "reset": false,
+            "status": 200,
+            "matched": true,
+            "calls": 0
+          },
+          {
+            "ms": 5247,
+            "usage": {
+              "input_fresh": 42,
+              "cache_read": 13535,
+              "cache_write": 0,
+              "output": 5
+            },
+            "exact": true,
+            "publication": false,
+            "reset": false,
+            "status": 200,
+            "matched": true,
+            "calls": 0
+          }
+        ],
+        "receipts": 0,
+        "v2": 0,
+        "fallback": 0,
+        "passed": true
+      },
+      "codex-memory-1": {
+        "turns": [
+          {
+            "ms": 4693,
+            "usage": {
+              "input_fresh": 3859,
+              "cache_read": 9600,
+              "cache_write": 0,
+              "output": 5
+            },
+            "exact": true,
+            "publication": false,
+            "setup": true
+          },
+          {
+            "ms": 4490,
+            "usage": {
+              "input_fresh": 77,
+              "cache_read": 13456,
+              "cache_write": 0,
+              "output": 6
+            },
+            "exact": true,
+            "publication": false,
+            "reset": false,
+            "status": 200,
+            "matched": true,
+            "calls": 0
+          },
+          {
+            "ms": 4676,
+            "usage": {
+              "input_fresh": 188,
+              "cache_read": 13456,
+              "cache_write": 0,
+              "output": 22
+            },
+            "exact": true,
+            "publication": false,
+            "reset": false,
+            "status": 200,
+            "matched": true,
+            "calls": 0
+          },
+          {
+            "ms": 4089,
+            "usage": {
+              "input_fresh": 317,
+              "cache_read": 13456,
+              "cache_write": 0,
+              "output": 5
+            },
+            "exact": true,
+            "publication": false,
+            "reset": false,
+            "status": 200,
+            "matched": true,
+            "calls": 0
+          }
+        ],
+        "receipts": 3,
+        "v2": 3,
+        "fallback": 0,
+        "passed": true
+      },
+      "codex-normal-1": {
+        "turns": [
+          {
+            "ms": 4446,
+            "usage": {
+              "input_fresh": 3859,
+              "cache_read": 9600,
+              "cache_write": 0,
+              "output": 5
+            },
+            "exact": true,
+            "publication": false,
+            "setup": true
+          },
+          {
+            "ms": 4786,
+            "usage": {
+              "input_fresh": 41,
+              "cache_read": 13456,
+              "cache_write": 0,
+              "output": 6
+            },
+            "exact": true,
+            "publication": false,
+            "reset": false,
+            "status": 200,
+            "matched": true,
+            "calls": 0
+          },
+          {
+            "ms": 4369,
+            "usage": {
+              "input_fresh": 44,
+              "cache_read": 13494,
+              "cache_write": 0,
+              "output": 11
+            },
+            "exact": true,
+            "publication": false,
+            "reset": false,
+            "status": 200,
+            "matched": true,
+            "calls": 0
+          },
+          {
+            "ms": 4453,
+            "usage": {
+              "input_fresh": 42,
+              "cache_read": 13535,
+              "cache_write": 0,
+              "output": 5
+            },
+            "exact": true,
+            "publication": false,
+            "reset": false,
+            "status": 200,
+            "matched": true,
+            "calls": 0
+          }
+        ],
+        "receipts": 0,
+        "v2": 0,
+        "fallback": 0,
+        "passed": true
+      },
+      "codex-limit-2": {
+        "turns": [
+          {
+            "ms": 4423,
+            "usage": {
+              "input_fresh": 3859,
+              "cache_read": 9600,
+              "cache_write": 0,
+              "output": 5
+            },
+            "exact": true,
+            "publication": false,
+            "setup": true
+          },
+          {
+            "ms": 4574,
+            "usage": {
+              "input_fresh": 41,
+              "cache_read": 13456,
+              "cache_write": 0,
+              "output": 6
+            },
+            "exact": true,
+            "publication": false,
+            "reset": false,
+            "status": 200,
+            "matched": true,
+            "calls": 0
+          },
+          {
+            "ms": 5541,
+            "usage": {
+              "input_fresh": 44,
+              "cache_read": 13494,
+              "cache_write": 0,
+              "output": 11
+            },
+            "exact": true,
+            "publication": false,
+            "reset": false,
+            "status": 200,
+            "matched": true,
+            "calls": 0
+          },
+          {
+            "ms": 4661,
+            "usage": {
+              "input_fresh": 42,
+              "cache_read": 13535,
+              "cache_write": 0,
+              "output": 5
+            },
+            "exact": true,
+            "publication": false,
+            "reset": false,
+            "status": 200,
+            "matched": true,
+            "calls": 0
+          }
+        ],
+        "receipts": 0,
+        "v2": 0,
+        "fallback": 0,
+        "passed": true
+      },
+      "codex-normal-2": {
+        "turns": [
+          {
+            "ms": 4836,
+            "usage": {
+              "input_fresh": 3859,
+              "cache_read": 9600,
+              "cache_write": 0,
+              "output": 5
+            },
+            "exact": true,
+            "publication": false,
+            "setup": true
+          },
+          {
+            "ms": 4256,
+            "usage": {
+              "input_fresh": 41,
+              "cache_read": 13456,
+              "cache_write": 0,
+              "output": 6
+            },
+            "exact": true,
+            "publication": false,
+            "reset": false,
+            "status": 200,
+            "matched": true,
+            "calls": 0
+          },
+          {
+            "ms": 6247,
+            "usage": {
+              "input_fresh": 44,
+              "cache_read": 13494,
+              "cache_write": 0,
+              "output": 11
+            },
+            "exact": true,
+            "publication": false,
+            "reset": false,
+            "status": 200,
+            "matched": true,
+            "calls": 0
+          },
+          {
+            "ms": 5335,
+            "usage": {
+              "input_fresh": 42,
+              "cache_read": 13535,
+              "cache_write": 0,
+              "output": 5
+            },
+            "exact": true,
+            "publication": false,
+            "reset": false,
+            "status": 200,
+            "matched": true,
+            "calls": 0
+          }
+        ],
+        "receipts": 0,
+        "v2": 0,
+        "fallback": 0,
+        "passed": true
+      },
+      "codex-memory-2": {
+        "turns": [
+          {
+            "ms": 4503,
+            "usage": {
+              "input_fresh": 3859,
+              "cache_read": 9600,
+              "cache_write": 0,
+              "output": 5
+            },
+            "exact": true,
+            "publication": false,
+            "setup": true
+          },
+          {
+            "ms": 4484,
+            "usage": {
+              "input_fresh": 77,
+              "cache_read": 13456,
+              "cache_write": 0,
+              "output": 6
+            },
+            "exact": true,
+            "publication": false,
+            "reset": false,
+            "status": 200,
+            "matched": true,
+            "calls": 0
+          },
+          {
+            "ms": 5479,
+            "usage": {
+              "input_fresh": 186,
+              "cache_read": 13456,
+              "cache_write": 0,
+              "output": 28
+            },
+            "exact": true,
+            "publication": false,
+            "reset": false,
+            "status": 200,
+            "matched": true,
+            "calls": 0
+          },
+          {
+            "ms": 5187,
+            "usage": {
+              "input_fresh": 317,
+              "cache_read": 13456,
+              "cache_write": 0,
+              "output": 5
+            },
+            "exact": true,
+            "publication": false,
+            "reset": false,
+            "status": 200,
+            "matched": true,
+            "calls": 0
+          }
+        ],
+        "receipts": 3,
+        "v2": 3,
+        "fallback": 0,
+        "passed": true
+      },
+      "codex-limit-3": {
+        "turns": [
+          {
+            "ms": 4964,
+            "usage": {
+              "input_fresh": 3859,
+              "cache_read": 9600,
+              "cache_write": 0,
+              "output": 5
+            },
+            "exact": true,
+            "publication": false,
+            "setup": true
+          },
+          {
+            "ms": 6157,
+            "usage": {
+              "input_fresh": 41,
+              "cache_read": 13456,
+              "cache_write": 0,
+              "output": 6
+            },
+            "exact": true,
+            "publication": false,
+            "reset": false,
+            "status": 200,
+            "matched": true,
+            "calls": 0
+          },
+          {
+            "ms": 5747,
+            "usage": {
+              "input_fresh": 44,
+              "cache_read": 13494,
+              "cache_write": 0,
+              "output": 11
+            },
+            "exact": true,
+            "publication": false,
+            "reset": false,
+            "status": 200,
+            "matched": true,
+            "calls": 0
+          },
+          {
+            "ms": 5329,
+            "usage": {
+              "input_fresh": 42,
+              "cache_read": 13535,
+              "cache_write": 0,
+              "output": 5
+            },
+            "exact": true,
+            "publication": false,
+            "reset": false,
+            "status": 200,
+            "matched": true,
+            "calls": 0
+          }
+        ],
+        "receipts": 0,
+        "v2": 0,
+        "fallback": 0,
+        "passed": true
+      },
+      "codex-memory-3": {
+        "turns": [
+          {
+            "ms": 6307,
+            "usage": {
+              "input_fresh": 3859,
+              "cache_read": 9600,
+              "cache_write": 0,
+              "output": 5
+            },
+            "exact": true,
+            "publication": false,
+            "setup": true
+          },
+          {
+            "ms": 5250,
+            "usage": {
+              "input_fresh": 77,
+              "cache_read": 13456,
+              "cache_write": 0,
+              "output": 6
+            },
+            "exact": true,
+            "publication": false,
+            "reset": false,
+            "status": 200,
+            "matched": true,
+            "calls": 0
+          },
+          {
+            "ms": 4504,
+            "usage": {
+              "input_fresh": 187,
+              "cache_read": 13456,
+              "cache_write": 0,
+              "output": 11
+            },
+            "exact": true,
+            "publication": false,
+            "reset": false,
+            "status": 200,
+            "matched": true,
+            "calls": 0
+          },
+          {
+            "ms": 4042,
+            "usage": {
+              "input_fresh": 314,
+              "cache_read": 13456,
+              "cache_write": 0,
+              "output": 5
+            },
+            "exact": true,
+            "publication": false,
+            "reset": false,
+            "status": 200,
+            "matched": true,
+            "calls": 0
+          }
+        ],
+        "receipts": 3,
+        "v2": 3,
+        "fallback": 0,
+        "passed": true
+      },
+      "codex-normal-3": {
+        "turns": [
+          {
+            "ms": 4360,
+            "usage": {
+              "input_fresh": 3859,
+              "cache_read": 9600,
+              "cache_write": 0,
+              "output": 5
+            },
+            "exact": true,
+            "publication": false,
+            "setup": true
+          },
+          {
+            "ms": 4276,
+            "usage": {
+              "input_fresh": 41,
+              "cache_read": 13456,
+              "cache_write": 0,
+              "output": 6
+            },
+            "exact": true,
+            "publication": false,
+            "reset": false,
+            "status": 200,
+            "matched": true,
+            "calls": 0
+          },
+          {
+            "ms": 4532,
+            "usage": {
+              "input_fresh": 44,
+              "cache_read": 13494,
+              "cache_write": 0,
+              "output": 11
+            },
+            "exact": true,
+            "publication": false,
+            "reset": false,
+            "status": 200,
+            "matched": true,
+            "calls": 0
+          },
+          {
+            "ms": 4411,
+            "usage": {
+              "input_fresh": 42,
+              "cache_read": 13535,
+              "cache_write": 0,
+              "output": 5
+            },
+            "exact": true,
+            "publication": false,
+            "reset": false,
+            "status": 200,
+            "matched": true,
+            "calls": 0
+          }
+        ],
+        "receipts": 0,
+        "v2": 0,
+        "fallback": 0,
+        "passed": true
+      }
+    },
+    "versions": {
+      "kimi-code": {
+        "version": "2.10.0",
+        "model": "k3.1-pro"
+      },
+      "codex": {
+        "version": "codex-cli 0.177.3",
+        "model": "gpt-6.3-astra"
+      }
+    },
+    "script_sha256": "ad9f0a863b7e6c83913db50921990f0ebc45c1c413232dbdd72f2a6c5960587c",
+    "totals": {
+      "codex-normal": {
+        "correct": 9,
+        "matched": 9,
+        "receipts": 0,
+        "v2": 0,
+        "fallback": 0,
+        "resumed": {
+          "input_fresh": 381,
+          "cache_read": 121455,
+          "cache_write": 0,
+          "output": 66,
+          "full_input": 121836,
+          "ms": 42665
+        },
+        "all": {
+          "input_fresh": 11958,
+          "cache_read": 150255,
+          "cache_write": 0,
+          "output": 81,
+          "full_input": 162213,
+          "ms": 56307
+        },
+        "arithmetic": {
+          "input_fresh": 126,
+          "cache_read": 40605,
+          "cache_write": 0,
+          "output": 15,
+          "full_input": 40731,
+          "ms": 14199
+        }
+      },
+      "codex-limit": {
+        "correct": 9,
+        "matched": 9,
+        "receipts": 0,
+        "v2": 0,
+        "fallback": 0,
+        "resumed": {
+          "input_fresh": 381,
+          "cache_read": 121455,
+          "cache_write": 0,
+          "output": 66,
+          "full_input": 121836,
+          "ms": 45924
+        },
+        "all": {
+          "input_fresh": 11958,
+          "cache_read": 150255,
+          "cache_write": 0,
+          "output": 81,
+          "full_input": 162213,
+          "ms": 59877
+        },
+        "arithmetic": {
+          "input_fresh": 126,
+          "cache_read": 40605,
+          "cache_write": 0,
+          "output": 15,
+          "full_input": 40731,
+          "ms": 15237
+        }
+      },
+      "codex-memory": {
+        "correct": 9,
+        "matched": 9,
+        "receipts": 9,
+        "v2": 9,
+        "fallback": 0,
+        "resumed": {
+          "input_fresh": 1740,
+          "cache_read": 121104,
+          "cache_write": 0,
+          "output": 94,
+          "full_input": 122844,
+          "ms": 42201
+        },
+        "all": {
+          "input_fresh": 13317,
+          "cache_read": 149904,
+          "cache_write": 0,
+          "output": 109,
+          "full_input": 163221,
+          "ms": 57704
+        },
+        "arithmetic": {
+          "input_fresh": 948,
+          "cache_read": 40368,
+          "cache_write": 0,
+          "output": 15,
+          "full_input": 41316,
+          "ms": 13318
+        }
+      },
+      "kimi-code-normal": {
+        "correct": 9,
+        "matched": 9,
+        "receipts": 0,
+        "v2": 0,
+        "fallback": 0,
+        "resumed": {
+          "input_fresh": 1702,
+          "cache_read": 121768,
+          "cache_write": 0,
+          "output": 307,
+          "full_input": 123470,
+          "ms": 45359
+        },
+        "all": {
+          "input_fresh": 4090,
+          "cache_read": 159400,
+          "cache_write": 0,
+          "output": 407,
+          "full_input": 163490,
+          "ms": 62856
+        },
+        "arithmetic": {
+          "input_fresh": 550,
+          "cache_read": 41172,
+          "cache_write": 0,
+          "output": 67,
+          "full_input": 41722,
+          "ms": 12841
+        }
+      },
+      "kimi-code-limit": {
+        "correct": 9,
+        "matched": 9,
+        "receipts": 0,
+        "v2": 0,
+        "fallback": 0,
+        "resumed": {
+          "input_fresh": 1696,
+          "cache_read": 121799,
+          "cache_write": 0,
+          "output": 269,
+          "full_input": 123495,
+          "ms": 42754
+        },
+        "all": {
+          "input_fresh": 4084,
+          "cache_read": 159431,
+          "cache_write": 0,
+          "output": 400,
+          "full_input": 163515,
+          "ms": 62192
+        },
+        "arithmetic": {
+          "input_fresh": 544,
+          "cache_read": 41172,
+          "cache_write": 0,
+          "output": 66,
+          "full_input": 41716,
+          "ms": 14540
+        }
+      },
+      "kimi-code-memory": {
+        "correct": 9,
+        "matched": 9,
+        "receipts": 9,
+        "v2": 9,
+        "fallback": 0,
+        "resumed": {
+          "input_fresh": 3952,
+          "cache_read": 119040,
+          "cache_write": 0,
+          "output": 455,
+          "full_input": 122992,
+          "ms": 50176
+        },
+        "all": {
+          "input_fresh": 6340,
+          "cache_read": 156672,
+          "cache_write": 0,
+          "output": 575,
+          "full_input": 163012,
+          "ms": 68475
+        },
+        "arithmetic": {
+          "input_fresh": 1353,
+          "cache_read": 39936,
+          "cache_write": 0,
+          "output": 89,
+          "full_input": 41289,
+          "ms": 16501
+        }
+      }
+    }
+  },
+  "tc2": {
+    "codex-dev-base": {
+      "sessions": 14,
+      "tokens_total": 39782,
+      "required": {
+        "found": 233,
+        "total": 233
+      },
+      "hint_recall": {
+        "found": 41,
+        "total": 42
+      },
+      "hint_recall_strict": {
+        "found": 17,
+        "total": 42
+      },
+      "idea_hint_recall": {
+        "found": 15,
+        "total": 15
+      },
+      "nuggets": {
+        "found": 21,
+        "total": 21
+      },
+      "repeated": {
+        "found": 43,
+        "total": 294
+      },
+      "repeated_cross": {
+        "found": 92,
+        "total": 289
+      },
+      "bad_outputs": 0,
+      "hook_budget_misses": 0,
+      "git": "1cd60154+dirty.62d227b2",
+      "sessions_blake3": "322928df2e1047780039385b5f35bca98a9e9edaa3d8526985e4c17f1eba0061",
+      "corpus_blake3": "c5356cb92f8c823dc44e28d79cbf4c17",
+      "counter": "bge-m3 tokenizer.json",
+      "hook_agent": "codex",
+      "resume_total": 2,
+      "resume_at_start": 2,
+      "version_unknown": 0,
+      "missed": [
+        {
+          "session": "sh-01",
+          "event": 2,
+          "ref": "term:price-list"
+        }
+      ]
+    },
+    "codex-dev-opt": {
+      "sessions": 14,
+      "tokens_total": 39781,
+      "required": {
+        "found": 233,
+        "total": 233
+      },
+      "hint_recall": {
+        "found": 42,
+        "total": 42
+      },
+      "hint_recall_strict": {
+        "found": 18,
+        "total": 42
+      },
+      "idea_hint_recall": {
+        "found": 15,
+        "total": 15
+      },
+      "nuggets": {
+        "found": 21,
+        "total": 21
+      },
+      "repeated": {
+        "found": 43,
+        "total": 295
+      },
+      "repeated_cross": {
+        "found": 94,
+        "total": 291
+      },
+      "bad_outputs": 0,
+      "hook_budget_misses": 0,
+      "git": "1cd60154+dirty.62d227b2",
+      "sessions_blake3": "322928df2e1047780039385b5f35bca98a9e9edaa3d8526985e4c17f1eba0061",
+      "corpus_blake3": "c5356cb92f8c823dc44e28d79cbf4c17",
+      "counter": "bge-m3 tokenizer.json",
+      "hook_agent": "codex",
+      "resume_total": 2,
+      "resume_at_start": 2,
+      "version_unknown": 0,
+      "missed": []
+    },
+    "codex-holdout-base": {
+      "sessions": 8,
+      "tokens_total": 16027,
+      "required": {
+        "found": 84,
+        "total": 84
+      },
+      "hint_recall": {
+        "found": 29,
+        "total": 29
+      },
+      "hint_recall_strict": {
+        "found": 12,
+        "total": 29
+      },
+      "idea_hint_recall": {
+        "found": 7,
+        "total": 7
+      },
+      "nuggets": {
+        "found": 11,
+        "total": 11
+      },
+      "repeated": {
+        "found": 21,
+        "total": 154
+      },
+      "repeated_cross": {
+        "found": 50,
+        "total": 154
+      },
+      "bad_outputs": 0,
+      "hook_budget_misses": 0,
+      "git": "1cd60154+dirty.62d227b2",
+      "sessions_blake3": "322928df2e1047780039385b5f35bca98a9e9edaa3d8526985e4c17f1eba0061",
+      "corpus_blake3": "c5356cb92f8c823dc44e28d79cbf4c17",
+      "counter": "bge-m3 tokenizer.json",
+      "hook_agent": "codex",
+      "resume_total": 1,
+      "resume_at_start": 1,
+      "version_unknown": 0,
+      "missed": []
+    },
+    "codex-holdout-opt": {
+      "sessions": 8,
+      "tokens_total": 16031,
+      "required": {
+        "found": 84,
+        "total": 84
+      },
+      "hint_recall": {
+        "found": 29,
+        "total": 29
+      },
+      "hint_recall_strict": {
+        "found": 12,
+        "total": 29
+      },
+      "idea_hint_recall": {
+        "found": 7,
+        "total": 7
+      },
+      "nuggets": {
+        "found": 11,
+        "total": 11
+      },
+      "repeated": {
+        "found": 21,
+        "total": 154
+      },
+      "repeated_cross": {
+        "found": 50,
+        "total": 154
+      },
+      "bad_outputs": 0,
+      "hook_budget_misses": 0,
+      "git": "1cd60154+dirty.62d227b2",
+      "sessions_blake3": "322928df2e1047780039385b5f35bca98a9e9edaa3d8526985e4c17f1eba0061",
+      "corpus_blake3": "c5356cb92f8c823dc44e28d79cbf4c17",
+      "counter": "bge-m3 tokenizer.json",
+      "hook_agent": "codex",
+      "resume_total": 1,
+      "resume_at_start": 1,
+      "version_unknown": 0,
+      "missed": []
+    },
+    "warm/kimi-dev-base": {
+      "sessions": 14,
+      "tokens_total": 40918,
+      "required": {
+        "found": 233,
+        "total": 233
+      },
+      "hint_recall": {
+        "found": 41,
+        "total": 42
+      },
+      "hint_recall_strict": {
+        "found": 8,
+        "total": 42
+      },
+      "idea_hint_recall": {
+        "found": 15,
+        "total": 15
+      },
+      "nuggets": {
+        "found": 21,
+        "total": 21
+      },
+      "repeated": {
+        "found": 63,
+        "total": 314
+      },
+      "repeated_cross": {
+        "found": 117,
+        "total": 314
+      },
+      "bad_outputs": 0,
+      "hook_budget_misses": 0,
+      "git": "1cd60154+dirty.71025ea7",
+      "sessions_blake3": "322928df2e1047780039385b5f35bca98a9e9edaa3d8526985e4c17f1eba0061",
+      "corpus_blake3": "c5356cb92f8c823dc44e28d79cbf4c17",
+      "counter": "bge-m3 tokenizer.json",
+      "hook_agent": "kimi",
+      "resume_total": 2,
+      "resume_at_start": 2,
+      "version_unknown": 0,
+      "missed": [
+        {
+          "session": "sh-01",
+          "event": 2,
+          "ref": "term:price-list"
+        }
+      ]
+    },
+    "warm/kimi-dev-opt": {
+      "sessions": 14,
+      "tokens_total": 40978,
+      "required": {
+        "found": 233,
+        "total": 233
+      },
+      "hint_recall": {
+        "found": 42,
+        "total": 42
+      },
+      "hint_recall_strict": {
+        "found": 9,
+        "total": 42
+      },
+      "idea_hint_recall": {
+        "found": 15,
+        "total": 15
+      },
+      "nuggets": {
+        "found": 21,
+        "total": 21
+      },
+      "repeated": {
+        "found": 63,
+        "total": 315
+      },
+      "repeated_cross": {
+        "found": 118,
+        "total": 315
+      },
+      "bad_outputs": 0,
+      "hook_budget_misses": 0,
+      "git": "1cd60154+dirty.71025ea7",
+      "sessions_blake3": "322928df2e1047780039385b5f35bca98a9e9edaa3d8526985e4c17f1eba0061",
+      "corpus_blake3": "c5356cb92f8c823dc44e28d79cbf4c17",
+      "counter": "bge-m3 tokenizer.json",
+      "hook_agent": "kimi",
+      "resume_total": 2,
+      "resume_at_start": 2,
+      "version_unknown": 0,
+      "missed": []
+    },
+    "warm/kimi-holdout-base": {
+      "sessions": 8,
+      "tokens_total": 14828,
+      "required": {
+        "found": 84,
+        "total": 84
+      },
+      "hint_recall": {
+        "found": 28,
+        "total": 29
+      },
+      "hint_recall_strict": {
+        "found": 6,
+        "total": 29
+      },
+      "idea_hint_recall": {
+        "found": 7,
+        "total": 7
+      },
+      "nuggets": {
+        "found": 11,
+        "total": 11
+      },
+      "repeated": {
+        "found": 5,
+        "total": 138
+      },
+      "repeated_cross": {
+        "found": 34,
+        "total": 138
+      },
+      "bad_outputs": 0,
+      "hook_budget_misses": 0,
+      "git": "1cd60154+dirty.71025ea7",
+      "sessions_blake3": "322928df2e1047780039385b5f35bca98a9e9edaa3d8526985e4c17f1eba0061",
+      "corpus_blake3": "c5356cb92f8c823dc44e28d79cbf4c17",
+      "counter": "bge-m3 tokenizer.json",
+      "hook_agent": "kimi",
+      "resume_total": 1,
+      "resume_at_start": 1,
+      "version_unknown": 0,
+      "missed": [
+        {
+          "session": "sh-02",
+          "event": 3,
+          "ref": "insight:s-e2e-port"
+        }
+      ]
+    },
+    "warm/kimi-holdout-opt": {
+      "sessions": 8,
+      "tokens_total": 14829,
+      "required": {
+        "found": 84,
+        "total": 84
+      },
+      "hint_recall": {
+        "found": 28,
+        "total": 29
+      },
+      "hint_recall_strict": {
+        "found": 6,
+        "total": 29
+      },
+      "idea_hint_recall": {
+        "found": 7,
+        "total": 7
+      },
+      "nuggets": {
+        "found": 11,
+        "total": 11
+      },
+      "repeated": {
+        "found": 5,
+        "total": 138
+      },
+      "repeated_cross": {
+        "found": 34,
+        "total": 138
+      },
+      "bad_outputs": 0,
+      "hook_budget_misses": 0,
+      "git": "1cd60154+dirty.71025ea7",
+      "sessions_blake3": "322928df2e1047780039385b5f35bca98a9e9edaa3d8526985e4c17f1eba0061",
+      "corpus_blake3": "c5356cb92f8c823dc44e28d79cbf4c17",
+      "counter": "bge-m3 tokenizer.json",
+      "hook_agent": "kimi",
+      "resume_total": 1,
+      "resume_at_start": 1,
+      "version_unknown": 0,
+      "missed": [
+        {
+          "session": "sh-02",
+          "event": 3,
+          "ref": "insight:s-e2e-port"
+        }
+      ]
+    },
+    "kimi-dev-base": {
+      "sessions": 14,
+      "tokens_total": 29199,
+      "required": {
+        "found": 0,
+        "total": 233
+      },
+      "hint_recall": {
+        "found": 39,
+        "total": 42
+      },
+      "hint_recall_strict": {
+        "found": 18,
+        "total": 42
+      },
+      "idea_hint_recall": {
+        "found": 15,
+        "total": 15
+      },
+      "nuggets": {
+        "found": 21,
+        "total": 21
+      },
+      "repeated": {
+        "found": 64,
+        "total": 314
+      },
+      "repeated_cross": {
+        "found": 118,
+        "total": 314
+      },
+      "bad_outputs": 0,
+      "hook_budget_misses": 0,
+      "git": "1cd60154+dirty.62d227b2",
+      "sessions_blake3": "322928df2e1047780039385b5f35bca98a9e9edaa3d8526985e4c17f1eba0061",
+      "corpus_blake3": "c5356cb92f8c823dc44e28d79cbf4c17",
+      "counter": "bge-m3 tokenizer.json",
+      "hook_agent": "kimi",
+      "resume_total": 2,
+      "resume_at_start": 0,
+      "version_unknown": 14,
+      "missed": [
+        {
+          "session": "sh-01",
+          "event": 2,
+          "ref": "term:price-list"
+        },
+        {
+          "session": "sh-01",
+          "event": 3,
+          "ref": "insight:s-sqlx-offline"
+        },
+        {
+          "session": "sh-05",
+          "event": 3,
+          "ref": "insight:s-nginx-template"
+        }
+      ]
+    },
+    "kimi-dev-opt": {
+      "sessions": 14,
+      "tokens_total": 29259,
+      "required": {
+        "found": 0,
+        "total": 233
+      },
+      "hint_recall": {
+        "found": 40,
+        "total": 42
+      },
+      "hint_recall_strict": {
+        "found": 19,
+        "total": 42
+      },
+      "idea_hint_recall": {
+        "found": 15,
+        "total": 15
+      },
+      "nuggets": {
+        "found": 21,
+        "total": 21
+      },
+      "repeated": {
+        "found": 64,
+        "total": 315
+      },
+      "repeated_cross": {
+        "found": 119,
+        "total": 315
+      },
+      "bad_outputs": 0,
+      "hook_budget_misses": 0,
+      "git": "1cd60154+dirty.62d227b2",
+      "sessions_blake3": "322928df2e1047780039385b5f35bca98a9e9edaa3d8526985e4c17f1eba0061",
+      "corpus_blake3": "c5356cb92f8c823dc44e28d79cbf4c17",
+      "counter": "bge-m3 tokenizer.json",
+      "hook_agent": "kimi",
+      "resume_total": 2,
+      "resume_at_start": 0,
+      "version_unknown": 14,
+      "missed": [
+        {
+          "session": "sh-01",
+          "event": 3,
+          "ref": "insight:s-sqlx-offline"
+        },
+        {
+          "session": "sh-05",
+          "event": 3,
+          "ref": "insight:s-nginx-template"
+        }
+      ]
+    },
+    "kimi-holdout-base": {
+      "sessions": 8,
+      "tokens_total": 12322,
+      "required": {
+        "found": 0,
+        "total": 84
+      },
+      "hint_recall": {
+        "found": 27,
+        "total": 29
+      },
+      "hint_recall_strict": {
+        "found": 9,
+        "total": 29
+      },
+      "idea_hint_recall": {
+        "found": 7,
+        "total": 7
+      },
+      "nuggets": {
+        "found": 11,
+        "total": 11
+      },
+      "repeated": {
+        "found": 4,
+        "total": 137
+      },
+      "repeated_cross": {
+        "found": 33,
+        "total": 137
+      },
+      "bad_outputs": 0,
+      "hook_budget_misses": 0,
+      "git": "1cd60154+dirty.bcccd601",
+      "sessions_blake3": "322928df2e1047780039385b5f35bca98a9e9edaa3d8526985e4c17f1eba0061",
+      "corpus_blake3": "c5356cb92f8c823dc44e28d79cbf4c17",
+      "counter": "bge-m3 tokenizer.json",
+      "hook_agent": "kimi",
+      "resume_total": 1,
+      "resume_at_start": 0,
+      "version_unknown": 8,
+      "missed": [
+        {
+          "session": "sh-02",
+          "event": 2,
+          "ref": "insight:s-env-dts"
+        },
+        {
+          "session": "sh-02",
+          "event": 3,
+          "ref": "insight:s-e2e-port"
+        }
+      ]
+    },
+    "kimi-holdout-opt": {
+      "sessions": 8,
+      "tokens_total": 12323,
+      "required": {
+        "found": 0,
+        "total": 84
+      },
+      "hint_recall": {
+        "found": 27,
+        "total": 29
+      },
+      "hint_recall_strict": {
+        "found": 9,
+        "total": 29
+      },
+      "idea_hint_recall": {
+        "found": 7,
+        "total": 7
+      },
+      "nuggets": {
+        "found": 11,
+        "total": 11
+      },
+      "repeated": {
+        "found": 4,
+        "total": 137
+      },
+      "repeated_cross": {
+        "found": 33,
+        "total": 137
+      },
+      "bad_outputs": 0,
+      "hook_budget_misses": 0,
+      "git": "1cd60154+dirty.bcccd601",
+      "sessions_blake3": "322928df2e1047780039385b5f35bca98a9e9edaa3d8526985e4c17f1eba0061",
+      "corpus_blake3": "c5356cb92f8c823dc44e28d79cbf4c17",
+      "counter": "bge-m3 tokenizer.json",
+      "hook_agent": "kimi",
+      "resume_total": 1,
+      "resume_at_start": 0,
+      "version_unknown": 8,
+      "missed": [
+        {
+          "session": "sh-02",
+          "event": 2,
+          "ref": "insight:s-env-dts"
+        },
+        {
+          "session": "sh-02",
+          "event": 3,
+          "ref": "insight:s-e2e-port"
+        }
+      ]
+    },
+    "confirm/kimi-holdout-base": {
+      "sessions": 8,
+      "tokens_total": 14829,
+      "required": {
+        "found": 84,
+        "total": 84
+      },
+      "hint_recall": {
+        "found": 28,
+        "total": 29
+      },
+      "hint_recall_strict": {
+        "found": 6,
+        "total": 29
+      },
+      "idea_hint_recall": {
+        "found": 7,
+        "total": 7
+      },
+      "nuggets": {
+        "found": 11,
+        "total": 11
+      },
+      "repeated": {
+        "found": 5,
+        "total": 138
+      },
+      "repeated_cross": {
+        "found": 34,
+        "total": 138
+      },
+      "bad_outputs": 0,
+      "hook_budget_misses": 0,
+      "git": "1cd60154+dirty.322eba2f",
+      "sessions_blake3": "322928df2e1047780039385b5f35bca98a9e9edaa3d8526985e4c17f1eba0061",
+      "corpus_blake3": "c5356cb92f8c823dc44e28d79cbf4c17",
+      "counter": "bge-m3 tokenizer.json",
+      "hook_agent": "kimi",
+      "resume_total": 1,
+      "resume_at_start": 1,
+      "version_unknown": 0,
+      "missed": [
+        {
+          "session": "sh-02",
+          "event": 3,
+          "ref": "insight:s-e2e-port"
+        }
+      ]
+    },
+    "confirm/kimi-holdout-opt": {
+      "sessions": 8,
+      "tokens_total": 14827,
+      "required": {
+        "found": 84,
+        "total": 84
+      },
+      "hint_recall": {
+        "found": 28,
+        "total": 29
+      },
+      "hint_recall_strict": {
+        "found": 6,
+        "total": 29
+      },
+      "idea_hint_recall": {
+        "found": 7,
+        "total": 7
+      },
+      "nuggets": {
+        "found": 11,
+        "total": 11
+      },
+      "repeated": {
+        "found": 5,
+        "total": 138
+      },
+      "repeated_cross": {
+        "found": 34,
+        "total": 138
+      },
+      "bad_outputs": 0,
+      "hook_budget_misses": 0,
+      "git": "1cd60154+dirty.322eba2f",
+      "sessions_blake3": "322928df2e1047780039385b5f35bca98a9e9edaa3d8526985e4c17f1eba0061",
+      "corpus_blake3": "c5356cb92f8c823dc44e28d79cbf4c17",
+      "counter": "bge-m3 tokenizer.json",
+      "hook_agent": "kimi",
+      "resume_total": 1,
+      "resume_at_start": 1,
+      "version_unknown": 0,
+      "missed": [
+        {
+          "session": "sh-02",
+          "event": 3,
+          "ref": "insight:s-e2e-port"
+        }
+      ]
+    }
+  },
+  "http": {
+    "load": {
+      "lifecycle": "passed",
+      "context_http": {
+        "1": {
+          "v1": {
+            "n": 50,
+            "first_ms": [
+              31.171
+            ],
+            "p50_ms": 5.635,
+            "p95_ms": 28.613
+          },
+          "v2": {
+            "n": 50,
+            "first_ms": [
+              24.118
+            ],
+            "p50_ms": 5.747,
+            "p95_ms": 27.653
+          },
+          "search": {
+            "n": 50,
+            "first_ms": [
+              5.507
+            ],
+            "p50_ms": 4.636,
+            "p95_ms": 29.683
+          },
+          "delta_p95_percent": -3.36
+        },
+        "4": {
+          "v1": {
+            "n": 200,
+            "first_ms": [
+              16.162,
+              6.263,
+              5.972,
+              6.155
+            ],
+            "p50_ms": 7.23,
+            "p95_ms": 24.059
+          },
+          "v2": {
+            "n": 200,
+            "first_ms": [
+              10.016,
+              8.361,
+              14.31,
+              8.187
+            ],
+            "p50_ms": 7.411,
+            "p95_ms": 28.216
+          },
+          "search": {
+            "n": 200,
+            "first_ms": [
+              28.887,
+              4.701,
+              11.249,
+              5.8
+            ],
+            "p50_ms": 5.374,
+            "p95_ms": 179.637
+          },
+          "delta_p95_percent": 17.28
+        },
+        "8": {
+          "v1": {
+            "n": 400,
+            "first_ms": [
+              9.567,
+              9.334,
+              9.35,
+              8.104,
+              8.766,
+              8.18,
+              9.499,
+              93.326
+            ],
+            "p50_ms": 9.13,
+            "p95_ms": 30.144
+          },
+          "v2": {
+            "n": 400,
+            "first_ms": [
+              15.509,
+              14.223,
+              14.524,
+              17.508,
+              15.603,
+              16.816,
+              13.23,
+              16.856
+            ],
+            "p50_ms": 10.496,
+            "p95_ms": 30.908
+          },
+          "search": {
+            "n": 400,
+            "first_ms": [
+              81.824,
+              78.774,
+              84.808,
+              81.403,
+              81.749,
+              83.716,
+              82.801,
+              6.694
+            ],
+            "p50_ms": 7.059,
+            "p95_ms": 34.071
+          },
+          "delta_p95_percent": 2.53
+        }
+      },
+      "steps_per_session": 32
+    },
+    "quiet": {
+      "lifecycle": "passed",
+      "context_http": {
+        "1": {
+          "v1": {
+            "n": 50,
+            "first_ms": [
+              27.957
+            ],
+            "p50_ms": 6.11,
+            "p95_ms": 28.721
+          },
+          "v2": {
+            "n": 50,
+            "first_ms": [
+              6.583
+            ],
+            "p50_ms": 5.83,
+            "p95_ms": 30.377
+          },
+          "search": {
+            "n": 50,
+            "first_ms": [
+              29.839
+            ],
+            "p50_ms": 7.756,
+            "p95_ms": 30.184
+          },
+          "delta_p95_percent": 5.77
+        },
+        "4": {
+          "v1": {
+            "n": 200,
+            "first_ms": [
+              8.251,
+              15.033,
+              7.954,
+              8.871
+            ],
+            "p50_ms": 6.742,
+            "p95_ms": 21.819
+          },
+          "v2": {
+            "n": 200,
+            "first_ms": [
+              16.489,
+              9.239,
+              16.436,
+              16.494
+            ],
+            "p50_ms": 7.06,
+            "p95_ms": 25.421
+          },
+          "search": {
+            "n": 200,
+            "first_ms": [
+              7.078,
+              6.08,
+              7.66,
+              7.439
+            ],
+            "p50_ms": 5.199,
+            "p95_ms": 28.949
+          },
+          "delta_p95_percent": 16.51
+        },
+        "8": {
+          "v1": {
+            "n": 400,
+            "first_ms": [
+              9.088,
+              9.071,
+              9.099,
+              9.391,
+              8.75,
+              13.958,
+              9.14,
+              8.386
+            ],
+            "p50_ms": 7.93,
+            "p95_ms": 29.775
+          },
+          "v2": {
+            "n": 400,
+            "first_ms": [
+              16.468,
+              14.209,
+              16.124,
+              14.602,
+              13.88,
+              17.325,
+              15.079,
+              14.777
+            ],
+            "p50_ms": 8.682,
+            "p95_ms": 31.104
+          },
+          "search": {
+            "n": 400,
+            "first_ms": [
+              6.542,
+              6.828,
+              6.629,
+              6.755,
+              5.722,
+              6.055,
+              6.785,
+              6.731
+            ],
+            "p50_ms": 6.16,
+            "p95_ms": 29.448
+          },
+          "delta_p95_percent": 4.46
+        }
+      },
+      "steps_per_session": 32
+    }
+  },
+  "synthetic": {
+    "bounded": {
+      "bytes": 6156,
+      "complete": 30,
+      "empty_controls": 6,
+      "extra_blocks": 0,
+      "needed": 30,
+      "overflow": 3
+    },
+    "cases": 39,
+    "dataset_sha256": "18b2c79c50b924f054daba3886e969686b7c48bfbff935d250fefa1efcb5f961",
+    "errors": [],
+    "full": {
+      "broken": 0,
+      "bytes": 98214,
+      "complete": 30,
+      "delta_bytes": {
+        "ci95": [
+          -2124.6666666666665,
+          -2048
+        ],
+        "mean": -2079.4166666666665
+      },
+      "empty_controls": 0,
+      "extra_blocks": 1254,
+      "fixed": 0,
+      "needed": 30,
+      "overflow": 0
+    },
+    "independent_task_success": null,
+    "selector": {
+      "1": {
+        "n": 780,
+        "p50_us": 121.2,
+        "p95_us": 530.0
+      },
+      "4": {
+        "n": 3120,
+        "p50_us": 123.6,
+        "p95_us": 541.6
+      },
+      "8": {
+        "n": 6240,
+        "p50_us": 130.3,
+        "p95_us": 578.6
+      }
+    },
+    "tail": {
+      "broken": 0,
+      "bytes": 23329,
+      "complete": 3,
+      "delta_bytes": {
+        "ci95": [
+          -512.3333333333334,
+          -427.25
+        ],
+        "mean": -463.25
+      },
+      "empty_controls": 0,
+      "extra_blocks": 254,
+      "fixed": 27,
+      "needed": 30,
+      "overflow": 0
+    }
+  },
+  "coverage": {
+    "arms": {
+      "bounded": {
+        "best_both": 120,
+        "best_recall": 120,
+        "bytes": 29722,
+        "terms": 437
+      },
+      "oracle": {
+        "best_both": 120,
+        "best_recall": 120,
+        "bytes": 29722,
+        "terms": 437
+      },
+      "tail": {
+        "best_both": 45,
+        "best_recall": 62,
+        "bytes": 31260,
+        "terms": 342
+      }
+    },
+    "cases": 120,
+    "dataset_sha256": "144ae35e18b48e19a23b0dfadd1041db68df1331b4e9c6f99ad69b0cad19323f"
+  }
+}

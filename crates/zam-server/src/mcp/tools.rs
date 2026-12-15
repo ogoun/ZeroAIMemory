@@ -319,7 +319,7 @@ impl ToolName {
                     "certainty": {"type": "string", "enum": ["axiom", "theorem", "hypothesis"]},
                     "triggers": {"type": "array", "items": trigger_schema()},
                     "links": {"type": "array", "items": {"type": "object"}},
-                    "refs": {"type": "object", "description": "ссылки на файлы {files: [{path, hash?, commit?}]}, path от корня решения"},
+                    "refs": {"type": "object", "description": "ссылки на файлы {files: [{path, symbol?, hash?, symbol_hash?, commit?}]}, path от корня решения. Для changelog входят в changes flush"},
                     "scope": {"type": "string", "enum": ["solution", "global", "team"]},
                     "share_reason": {"type": "string", "description":
                         "scope=team: почему знание полезно команде, 20–2000 символов; запись остаётся и в своих Knowledge"},

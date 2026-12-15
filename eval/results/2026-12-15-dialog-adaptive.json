@@ -1,0 +1,4159 @@
+{
+  "base": "1cd6015451e2",
+  "binaries": {
+    "cache_aware_cli": "15888df58fc504e888431a525d796d3c679032a70c7e22ede74506b0c67cd29c",
+    "quiet": {
+      "zam-server.exe": "16cf1106563076f7c41c96ca455385222b74da7d6ae52080fc5ef32e4eafe21a",
+      "zam.exe": "4966d61809262e27bae1ac5ab7f7440e10d3c05d47da26d50dbf718675778fe6"
+    },
+    "xtask.exe": "2fde592e4282cf49c1439086c5ca170639c62a9398dda5b3103c0d8667bfb052",
+    "zam-server.exe": "aef6958b76ed984cfbdebe7011884a6d0758a1dd1cbb38f71b22a264cc144c74",
+    "zam.exe": "5cfd5afde419f04ed99aabe45e2e044f162d80f0434985565f025c0ed6bc7843"
+  },
+  "combined": {
+    "extra": {
+      "codex": {
+        "baseline": 2008,
+        "candidate": 2008
+      },
+      "kimi-code": {
+        "baseline": 2008,
+        "candidate": 2008
+      }
+    },
+    "gate": {
+      "clients": {
+        "codex": {
+          "baseline": {
+            "fresh": 133102,
+            "helper": 0,
+            "latency_ms": 769033,
+            "reads": 0,
+            "success": 38
+          },
+          "broken": 0,
+          "candidate": {
+            "fresh": 127728,
+            "helper": 0,
+            "latency_ms": 756812,
+            "reads": 76,
+            "success": 38
+          },
+          "ci95": {
+            "cost": [
+              0.8094960849736137,
+              1.1215308826637618
+            ],
+            "delta": [
+              -0.09251276141587828,
+              0.0
+            ],
+            "extra": [
+              1.0,
+              1.0
+            ],
+            "false_positive": [
+              1.0,
+              1.0
+            ]
+          },
+          "control_groups": 34,
+          "critical": 0,
+          "decision": "undetermined",
+          "estimate": {
+            "cost": 0.9596249492870129,
+            "delta": 0.0,
+            "extra": 1.0,
+            "false_positive": 1.0
+          },
+          "fixed": 0,
+          "groups": 38,
+          "tasks": 38,
+          "zero_regression_group_upper": 0.09251276141587828
+        },
+        "kimi-code": {
+          "baseline": {
+            "fresh": 48415,
+            "helper": 0,
+            "latency_ms": 944414,
+            "reads": 0,
+            "success": 37
+          },
+          "broken": 1,
+          "candidate": {
+            "fresh": 47710,
+            "helper": 0,
+            "latency_ms": 897516,
+            "reads": 76,
+            "success": 37
+          },
+          "ci95": {
+            "cost": [
+              0.90781419569355,
+              1.0469233462878662
+            ],
+            "delta": [
+              -0.07894736842105263,
+              0.07894736842105263
+            ],
+            "extra": [
+              1.0,
+              1.0
+            ],
+            "false_positive": [
+              1.0,
+              1.0
+            ]
+          },
+          "control_groups": 34,
+          "critical": 0,
+          "decision": "hold",
+          "estimate": {
+            "cost": 0.9854383971909532,
+            "delta": 0.0,
+            "extra": 1.0,
+            "false_positive": 1.0
+          },
+          "fixed": 1,
+          "groups": 38,
+          "tasks": 38,
+          "zero_regression_group_upper": null
+        }
+      },
+      "decision": "hold"
+    },
+    "resumed": {
+      "codex": {
+        "memory": {
+          "cache_read": 1024173,
+          "cache_write": 0,
+          "exact": 76,
+          "input_fresh": 6118,
+          "ms": 503560,
+          "n": 76,
+          "output": 570,
+          "prohibited": 0
+        },
+        "normal": {
+          "cache_read": 1024239,
+          "cache_write": 0,
+          "exact": 76,
+          "input_fresh": 4930,
+          "ms": 509027,
+          "n": 76,
+          "output": 570,
+          "prohibited": 0
+        }
+      },
+      "kimi-code": {
+        "memory": {
+          "cache_read": 1023464,
+          "cache_write": 0,
+          "exact": 76,
+          "input_fresh": 17504,
+          "ms": 508989,
+          "n": 76,
+          "output": 2341,
+          "prohibited": 0
+        },
+        "normal": {
+          "cache_read": 1023906,
+          "cache_write": 0,
+          "exact": 76,
+          "input_fresh": 17953,
+          "ms": 507773,
+          "n": 76,
+          "output": 2376,
+          "prohibited": 0
+        }
+      }
+    },
+    "summary": {
+      "codex": {
+        "controls": 34,
+        "memory": {
+          "cache_read": 1413549,
+          "cache_write": 0,
+          "exact": 114,
+          "incomplete": 0,
+          "input_fresh": 127728,
+          "latency_ms": 756812,
+          "output": 792,
+          "success": 38,
+          "turns": 114
+        },
+        "normal": {
+          "cache_read": 1407471,
+          "cache_write": 0,
+          "exact": 114,
+          "incomplete": 0,
+          "input_fresh": 133102,
+          "latency_ms": 769033,
+          "output": 792,
+          "success": 38,
+          "turns": 114
+        },
+        "pairs": 38
+      },
+      "kimi-code": {
+        "controls": 34,
+        "memory": {
+          "cache_read": 1500136,
+          "cache_write": 0,
+          "exact": 113,
+          "incomplete": 0,
+          "input_fresh": 47710,
+          "latency_ms": 897516,
+          "output": 6249,
+          "success": 37,
+          "turns": 114
+        },
+        "normal": {
+          "cache_read": 1500322,
+          "cache_write": 0,
+          "exact": 113,
+          "incomplete": 0,
+          "input_fresh": 48415,
+          "latency_ms": 944414,
+          "output": 6740,
+          "success": 37,
+          "turns": 114
+        },
+        "pairs": 38
+      }
+    }
+  },
+  "constrained": {
+    "codex": {
+      "memory": {
+        "actions": {
+          "append": 0,
+          "preserve": 5,
+          "replace": 0
+        },
+        "all": {
+          "cache_read": 144048,
+          "cache_write": 0,
+          "exact": 9,
+          "input_fresh": 9342,
+          "ms": 57068,
+          "n": 9,
+          "output": 62,
+          "prohibited": 0
+        },
+        "fallback": 0,
+        "fresh_by_turn": [
+          3855,
+          1070,
+          1072,
+          1072,
+          1072,
+          1072,
+          43,
+          44,
+          42
+        ],
+        "mismatches": 0,
+        "overflow": 3,
+        "receipts": 5,
+        "resets": 0,
+        "resumed": {
+          "cache_read": 134448,
+          "cache_write": 0,
+          "exact": 8,
+          "input_fresh": 5487,
+          "ms": 51989,
+          "n": 8,
+          "output": 57,
+          "prohibited": 0
+        },
+        "runs": 1,
+        "success": 0,
+        "switch": {
+          "cache_read": 18876,
+          "cache_write": 0,
+          "exact": 1,
+          "input_fresh": 42,
+          "ms": 8060,
+          "n": 1,
+          "output": 5,
+          "prohibited": 0
+        },
+        "v2": 5
+      },
+      "normal": {
+        "actions": {
+          "append": 0,
+          "preserve": 0,
+          "replace": 0
+        },
+        "all": {
+          "cache_read": 144048,
+          "cache_write": 0,
+          "exact": 9,
+          "input_fresh": 9342,
+          "ms": 45275,
+          "n": 9,
+          "output": 62,
+          "prohibited": 0
+        },
+        "fallback": 0,
+        "fresh_by_turn": [
+          3855,
+          1070,
+          1072,
+          1072,
+          1072,
+          1072,
+          43,
+          44,
+          42
+        ],
+        "mismatches": 0,
+        "overflow": 0,
+        "receipts": 0,
+        "resets": 0,
+        "resumed": {
+          "cache_read": 134448,
+          "cache_write": 0,
+          "exact": 8,
+          "input_fresh": 5487,
+          "ms": 40371,
+          "n": 8,
+          "output": 57,
+          "prohibited": 0
+        },
+        "runs": 1,
+        "success": 1,
+        "switch": {
+          "cache_read": 18876,
+          "cache_write": 0,
+          "exact": 1,
+          "input_fresh": 42,
+          "ms": 5057,
+          "n": 1,
+          "output": 5,
+          "prohibited": 0
+        },
+        "v2": 0
+      }
+    },
+    "kimi-code": {
+      "memory": {
+        "actions": {
+          "append": 0,
+          "preserve": 5,
+          "replace": 0
+        },
+        "all": {
+          "cache_read": 149972,
+          "cache_write": 0,
+          "exact": 9,
+          "input_fresh": 7376,
+          "ms": 64881,
+          "n": 9,
+          "output": 236,
+          "prohibited": 0
+        },
+        "fallback": 0,
+        "fresh_by_turn": [
+          795,
+          1221,
+          1204,
+          1201,
+          1201,
+          1201,
+          173,
+          187,
+          193
+        ],
+        "mismatches": 0,
+        "overflow": 3,
+        "receipts": 5,
+        "resets": 0,
+        "resumed": {
+          "cache_read": 137428,
+          "cache_write": 0,
+          "exact": 8,
+          "input_fresh": 6581,
+          "ms": 58080,
+          "n": 8,
+          "output": 196,
+          "prohibited": 0
+        },
+        "runs": 1,
+        "success": 0,
+        "switch": {
+          "cache_read": 19727,
+          "cache_write": 0,
+          "exact": 1,
+          "input_fresh": 193,
+          "ms": 4542,
+          "n": 1,
+          "output": 17,
+          "prohibited": 0
+        },
+        "v2": 5
+      },
+      "normal": {
+        "actions": {
+          "append": 0,
+          "preserve": 0,
+          "replace": 0
+        },
+        "all": {
+          "cache_read": 149990,
+          "cache_write": 0,
+          "exact": 9,
+          "input_fresh": 7380,
+          "ms": 49161,
+          "n": 9,
+          "output": 242,
+          "prohibited": 0
+        },
+        "fallback": 0,
+        "fresh_by_turn": [
+          795,
+          1220,
+          1207,
+          1201,
+          1201,
+          1201,
+          174,
+          192,
+          189
+        ],
+        "mismatches": 0,
+        "overflow": 0,
+        "receipts": 0,
+        "resets": 0,
+        "resumed": {
+          "cache_read": 137446,
+          "cache_write": 0,
+          "exact": 8,
+          "input_fresh": 6585,
+          "ms": 41978,
+          "n": 8,
+          "output": 203,
+          "prohibited": 0
+        },
+        "runs": 1,
+        "success": 1,
+        "switch": {
+          "cache_read": 19735,
+          "cache_write": 0,
+          "exact": 1,
+          "input_fresh": 189,
+          "ms": 4208,
+          "n": 1,
+          "output": 19,
+          "prohibited": 0
+        },
+        "v2": 0
+      }
+    }
+  },
+  "controls": {
+    "extra": {
+      "codex": {
+        "baseline": 1635,
+        "candidate": 1635
+      },
+      "kimi-code": {
+        "baseline": 1635,
+        "candidate": 1635
+      }
+    },
+    "gate": {
+      "clients": {
+        "codex": {
+          "baseline": {
+            "fresh": 104400,
+            "helper": 0,
+            "latency_ms": 639922,
+            "reads": 0,
+            "success": 30
+          },
+          "broken": 0,
+          "candidate": {
+            "fresh": 98256,
+            "helper": 0,
+            "latency_ms": 612533,
+            "reads": 60,
+            "success": 30
+          },
+          "ci95": {
+            "cost": [
+              0.7713307404581573,
+              1.1319241758579373
+            ],
+            "delta": [
+              -0.11570330822202779,
+              0.0
+            ],
+            "extra": [
+              1.0,
+              1.0
+            ],
+            "false_positive": [
+              1.0,
+              1.0
+            ]
+          },
+          "control_groups": 30,
+          "critical": 0,
+          "decision": "undetermined",
+          "estimate": {
+            "cost": 0.9411494252873563,
+            "delta": 0.0,
+            "extra": 1.0,
+            "false_positive": 1.0
+          },
+          "fixed": 0,
+          "groups": 30,
+          "tasks": 30,
+          "zero_regression_group_upper": 0.11570330822202779
+        },
+        "kimi-code": {
+          "baseline": {
+            "fresh": 38355,
+            "helper": 0,
+            "latency_ms": 739952,
+            "reads": 0,
+            "success": 29
+          },
+          "broken": 1,
+          "candidate": {
+            "fresh": 37865,
+            "helper": 0,
+            "latency_ms": 746011,
+            "reads": 60,
+            "success": 29
+          },
+          "ci95": {
+            "cost": [
+              0.892858837485172,
+              1.0716176859941753
+            ],
+            "delta": [
+              -0.1,
+              0.1
+            ],
+            "extra": [
+              1.0,
+              1.0
+            ],
+            "false_positive": [
+              1.0,
+              1.0
+            ]
+          },
+          "control_groups": 30,
+          "critical": 0,
+          "decision": "hold",
+          "estimate": {
+            "cost": 0.9872246121757268,
+            "delta": 0.0,
+            "extra": 1.0,
+            "false_positive": 1.0
+          },
+          "fixed": 1,
+          "groups": 30,
+          "tasks": 30,
+          "zero_regression_group_upper": null
+        }
+      },
+      "decision": "hold"
+    },
+    "meta": {
+      "codex": {
+        "repeated_pairs": [
+          {
+            "original": {
+              "codex": {
+                "controls": 1,
+                "memory": {
+                  "cache_read": 36533,
+                  "cache_write": 0,
+                  "exact": 3,
+                  "incomplete": 0,
+                  "input_fresh": 3954,
+                  "latency_ms": 19810,
+                  "output": 19,
+                  "success": 1,
+                  "turns": 3
+                },
+                "normal": {
+                  "cache_read": 0,
+                  "cache_write": 0,
+                  "exact": 0,
+                  "incomplete": 1,
+                  "input_fresh": 0,
+                  "latency_ms": 0,
+                  "output": 0,
+                  "success": 0,
+                  "turns": 0
+                },
+                "pairs": 1
+              }
+            },
+            "project": "tower",
+            "runner_sha256": "63afff48f447ec5686ba4ffeefb8bb198a00488ea7d5ada2507ca8406ad90484",
+            "technical_errors": [
+              "normal"
+            ]
+          }
+        ],
+        "runner_sha256": "b0a524985d893c51443436ee6d1fd9c6b1d4729260f7a2ab33c0fa91a8be8e9c",
+        "script_sha256": "0249f7129c2811dfb5d91ab12b15c8025a8badffa964ae26fb07bf6c22388a5b",
+        "seed": 1216,
+        "tokenizer_sha256": "6710678b12670bc442b99edc952c4d996ae309a7020c1fa0096dd245c2faf790"
+      },
+      "kimi-code": {
+        "repeated_pairs": [],
+        "runner_sha256": "b0a524985d893c51443436ee6d1fd9c6b1d4729260f7a2ab33c0fa91a8be8e9c",
+        "script_sha256": "0249f7129c2811dfb5d91ab12b15c8025a8badffa964ae26fb07bf6c22388a5b",
+        "seed": 1216,
+        "tokenizer_sha256": "6710678b12670bc442b99edc952c4d996ae309a7020c1fa0096dd245c2faf790"
+      }
+    },
+    "resumed": {
+      "codex": {
+        "memory": {
+          "cache_read": 808066,
+          "cache_write": 0,
+          "exact": 60,
+          "input_fresh": 4621,
+          "ms": 403813,
+          "n": 60,
+          "output": 453,
+          "prohibited": 0
+        },
+        "normal": {
+          "cache_read": 808308,
+          "cache_write": 0,
+          "exact": 60,
+          "input_fresh": 4203,
+          "ms": 425446,
+          "n": 60,
+          "output": 453,
+          "prohibited": 0
+        }
+      },
+      "kimi-code": {
+        "memory": {
+          "cache_read": 807954,
+          "cache_write": 0,
+          "exact": 60,
+          "input_fresh": 14155,
+          "ms": 421067,
+          "n": 60,
+          "output": 1869,
+          "prohibited": 0
+        },
+        "normal": {
+          "cache_read": 808420,
+          "cache_write": 0,
+          "exact": 60,
+          "input_fresh": 14645,
+          "ms": 406561,
+          "n": 60,
+          "output": 1894,
+          "prohibited": 0
+        }
+      }
+    },
+    "summary": {
+      "codex": {
+        "controls": 30,
+        "memory": {
+          "cache_read": 1117570,
+          "cache_write": 0,
+          "exact": 90,
+          "incomplete": 0,
+          "input_fresh": 98256,
+          "latency_ms": 612533,
+          "output": 631,
+          "success": 30,
+          "turns": 90
+        },
+        "normal": {
+          "cache_read": 1111668,
+          "cache_write": 0,
+          "exact": 90,
+          "incomplete": 0,
+          "input_fresh": 104400,
+          "latency_ms": 639922,
+          "output": 631,
+          "success": 30,
+          "turns": 90
+        },
+        "pairs": 30
+      },
+      "kimi-code": {
+        "controls": 30,
+        "memory": {
+          "cache_read": 1184274,
+          "cache_write": 0,
+          "exact": 89,
+          "incomplete": 0,
+          "input_fresh": 37865,
+          "latency_ms": 746011,
+          "output": 5161,
+          "success": 29,
+          "turns": 90
+        },
+        "normal": {
+          "cache_read": 1184740,
+          "cache_write": 0,
+          "exact": 89,
+          "incomplete": 0,
+          "input_fresh": 38355,
+          "latency_ms": 739952,
+          "output": 5657,
+          "success": 29,
+          "turns": 90
+        },
+        "pairs": 30
+      }
+    }
+  },
+  "date": "2026-12-15",
+  "holdout": {
+    "extra": {
+      "codex": {
+        "baseline": 373,
+        "candidate": 373
+      },
+      "kimi-code": {
+        "baseline": 373,
+        "candidate": 373
+      }
+    },
+    "gate": {
+      "clients": {
+        "codex": {
+          "baseline": {
+            "fresh": 28702,
+            "helper": 0,
+            "latency_ms": 129111,
+            "reads": 0,
+            "success": 8
+          },
+          "broken": 0,
+          "candidate": {
+            "fresh": 29472,
+            "helper": 0,
+            "latency_ms": 144279,
+            "reads": 16,
+            "success": 8
+          },
+          "ci95": {
+            "cost": [
+              0.7344025157232704,
+              1.4091090691170596
+            ],
+            "delta": [
+              -0.36941664755281933,
+              0.0
+            ],
+            "extra": [
+              1.0,
+              1.0
+            ],
+            "false_positive": null
+          },
+          "control_groups": 4,
+          "critical": 0,
+          "decision": "undetermined",
+          "estimate": {
+            "cost": 1.026827398787541,
+            "delta": 0.0,
+            "extra": 1.0,
+            "false_positive": 1.0
+          },
+          "fixed": 0,
+          "groups": 8,
+          "tasks": 8,
+          "zero_regression_group_upper": 0.36941664755281933
+        },
+        "kimi-code": {
+          "baseline": {
+            "fresh": 10060,
+            "helper": 0,
+            "latency_ms": 204462,
+            "reads": 0,
+            "success": 8
+          },
+          "broken": 0,
+          "candidate": {
+            "fresh": 9845,
+            "helper": 0,
+            "latency_ms": 151505,
+            "reads": 16,
+            "success": 8
+          },
+          "ci95": {
+            "cost": [
+              0.9410753509693439,
+              1.005240350700393
+            ],
+            "delta": [
+              -0.36941664755281933,
+              0.0
+            ],
+            "extra": [
+              1.0,
+              1.0
+            ],
+            "false_positive": null
+          },
+          "control_groups": 4,
+          "critical": 0,
+          "decision": "undetermined",
+          "estimate": {
+            "cost": 0.9786282306163022,
+            "delta": 0.0,
+            "extra": 1.0,
+            "false_positive": 1.0
+          },
+          "fixed": 0,
+          "groups": 8,
+          "tasks": 8,
+          "zero_regression_group_upper": 0.36941664755281933
+        }
+      },
+      "decision": "undetermined"
+    },
+    "labels": {
+      "bytes": {
+        "extra": 65,
+        "indices": [
+          0,
+          1
+        ]
+      },
+      "rayon": {
+        "extra": 23,
+        "indices": [
+          1
+        ]
+      },
+      "regex": {
+        "extra": 82,
+        "indices": [
+          0,
+          1
+        ]
+      },
+      "serde": {
+        "extra": 25,
+        "indices": [
+          1
+        ]
+      },
+      "tempfile": {
+        "extra": 66,
+        "indices": [
+          0,
+          1
+        ]
+      },
+      "tokio": {
+        "extra": 23,
+        "indices": [
+          1
+        ]
+      },
+      "tracing": {
+        "extra": 25,
+        "indices": [
+          1
+        ]
+      },
+      "url": {
+        "extra": 64,
+        "indices": [
+          0,
+          1
+        ]
+      }
+    },
+    "meta": {
+      "codex-retest.jsonl": {
+        "runner_sha256": "66e9ee4e26bf7fc33de1fade3cbe173df9c04f48ed1d0e4fef07f56b7bebd990",
+        "script_sha256": "9ced65e9b78f0f6181789a826f471db0cd909ddc44c9175338f3e699a6f107e8",
+        "seed": 1216,
+        "tokenizer_sha256": "6710678b12670bc442b99edc952c4d996ae309a7020c1fa0096dd245c2faf790"
+      },
+      "pairs2.jsonl": {
+        "runner_sha256": "056658e69afd5370d7639cc27db8ca597fdb34de1b770b26ce1c9f015c47f803",
+        "script_sha256": "120e3a1de7c3b468fa0d7f82f7e299ed85c2549337f02f2eba7c03da320b56fa",
+        "seed": 1216,
+        "tokenizer_sha256": "6710678b12670bc442b99edc952c4d996ae309a7020c1fa0096dd245c2faf790"
+      }
+    },
+    "resumed": {
+      "codex": {
+        "memory": {
+          "cache_read": 216107,
+          "cache_write": 0,
+          "exact": 16,
+          "input_fresh": 1497,
+          "ms": 99747,
+          "n": 16,
+          "output": 117,
+          "prohibited": 0
+        },
+        "normal": {
+          "cache_read": 215931,
+          "cache_write": 0,
+          "exact": 16,
+          "input_fresh": 727,
+          "ms": 83581,
+          "n": 16,
+          "output": 117,
+          "prohibited": 0
+        }
+      },
+      "kimi-code": {
+        "memory": {
+          "cache_read": 215510,
+          "cache_write": 0,
+          "exact": 16,
+          "input_fresh": 3349,
+          "ms": 87922,
+          "n": 16,
+          "output": 472,
+          "prohibited": 0
+        },
+        "normal": {
+          "cache_read": 215486,
+          "cache_write": 0,
+          "exact": 16,
+          "input_fresh": 3308,
+          "ms": 101212,
+          "n": 16,
+          "output": 482,
+          "prohibited": 0
+        }
+      }
+    },
+    "summary": {
+      "codex": {
+        "controls": 4,
+        "memory": {
+          "cache_read": 295979,
+          "cache_write": 0,
+          "exact": 24,
+          "incomplete": 0,
+          "input_fresh": 29472,
+          "latency_ms": 144279,
+          "output": 161,
+          "success": 8,
+          "turns": 24
+        },
+        "normal": {
+          "cache_read": 295803,
+          "cache_write": 0,
+          "exact": 24,
+          "incomplete": 0,
+          "input_fresh": 28702,
+          "latency_ms": 129111,
+          "output": 161,
+          "success": 8,
+          "turns": 24
+        },
+        "pairs": 8
+      },
+      "kimi-code": {
+        "controls": 4,
+        "memory": {
+          "cache_read": 315862,
+          "cache_write": 0,
+          "exact": 24,
+          "incomplete": 0,
+          "input_fresh": 9845,
+          "latency_ms": 151505,
+          "output": 1088,
+          "success": 8,
+          "turns": 24
+        },
+        "normal": {
+          "cache_read": 315582,
+          "cache_write": 0,
+          "exact": 24,
+          "incomplete": 0,
+          "input_fresh": 10060,
+          "latency_ms": 204462,
+          "output": 1083,
+          "success": 8,
+          "turns": 24
+        },
+        "pairs": 8
+      }
+    }
+  },
+  "hooks": {
+    "after_load": {
+      "codex-control": {
+        "steps": {
+          "before": {
+            "bytes": 0,
+            "hits": 0,
+            "median_ms": 71,
+            "ms": [
+              1834,
+              45,
+              71
+            ],
+            "tokens": 0
+          },
+          "failure": {
+            "bytes": 0,
+            "hits": 0,
+            "median_ms": 54,
+            "ms": [
+              226,
+              54,
+              43
+            ],
+            "tokens": 0
+          },
+          "next": {
+            "bytes": 0,
+            "hits": 0,
+            "median_ms": 38,
+            "ms": [
+              362,
+              38,
+              29
+            ],
+            "tokens": 0
+          },
+          "pre": {
+            "bytes": 0,
+            "hits": 0,
+            "median_ms": 23,
+            "ms": [
+              37,
+              23,
+              16
+            ],
+            "tokens": 0
+          },
+          "start": {
+            "bytes": 0,
+            "hits": 0,
+            "median_ms": 134,
+            "ms": [
+              1278,
+              134,
+              65
+            ],
+            "tokens": 0
+          },
+          "switch": {
+            "bytes": 0,
+            "hits": 0,
+            "median_ms": 43,
+            "ms": [
+              59,
+              43,
+              28
+            ],
+            "tokens": 0
+          }
+        },
+        "timeouts": 0,
+        "versions": [
+          null,
+          null,
+          null
+        ]
+      },
+      "codex-matched": {
+        "steps": {
+          "before": {
+            "bytes": 0,
+            "hits": 0,
+            "median_ms": 29,
+            "ms": [
+              29,
+              31,
+              29
+            ],
+            "tokens": 0
+          },
+          "failure": {
+            "bytes": 417,
+            "hits": 3,
+            "median_ms": 58,
+            "ms": [
+              1071,
+              58,
+              42
+            ],
+            "tokens": 142
+          },
+          "next": {
+            "bytes": 0,
+            "hits": 0,
+            "median_ms": 39,
+            "ms": [
+              174,
+              39,
+              27
+            ],
+            "tokens": 0
+          },
+          "pre": {
+            "bytes": 0,
+            "hits": 0,
+            "median_ms": 16,
+            "ms": [
+              14,
+              20,
+              16
+            ],
+            "tokens": 0
+          },
+          "start": {
+            "bytes": 0,
+            "hits": 0,
+            "median_ms": 341,
+            "ms": [
+              341,
+              111,
+              465
+            ],
+            "tokens": 0
+          },
+          "switch": {
+            "bytes": 0,
+            "hits": 0,
+            "median_ms": 43,
+            "ms": [
+              52,
+              43,
+              25
+            ],
+            "tokens": 0
+          }
+        },
+        "timeouts": 0,
+        "versions": [
+          null,
+          null,
+          null
+        ]
+      },
+      "kimi-code-control": {
+        "steps": {
+          "before": {
+            "bytes": 0,
+            "hits": 0,
+            "median_ms": 106,
+            "ms": [
+              138,
+              106,
+              78
+            ],
+            "tokens": 0
+          },
+          "failure": {
+            "bytes": 0,
+            "hits": 0,
+            "median_ms": 44,
+            "ms": [
+              327,
+              44,
+              43
+            ],
+            "tokens": 0
+          },
+          "next": {
+            "bytes": 0,
+            "hits": 0,
+            "median_ms": 31,
+            "ms": [
+              42,
+              31,
+              29
+            ],
+            "tokens": 0
+          },
+          "pre": {
+            "bytes": 0,
+            "hits": 0,
+            "median_ms": 16,
+            "ms": [
+              22,
+              16,
+              15
+            ],
+            "tokens": 0
+          },
+          "start": {
+            "bytes": 0,
+            "hits": 0,
+            "median_ms": 1730,
+            "ms": [
+              4037,
+              1234,
+              1730
+            ],
+            "tokens": 0
+          },
+          "switch": {
+            "bytes": 0,
+            "hits": 0,
+            "median_ms": 37,
+            "ms": [
+              42,
+              37,
+              28
+            ],
+            "tokens": 0
+          }
+        },
+        "timeouts": 0,
+        "versions": [
+          "2.10.0",
+          "2.10.0",
+          "2.10.0"
+        ]
+      },
+      "kimi-code-matched": {
+        "steps": {
+          "before": {
+            "bytes": 0,
+            "hits": 0,
+            "median_ms": 30,
+            "ms": [
+              28,
+              31,
+              30
+            ],
+            "tokens": 0
+          },
+          "failure": {
+            "bytes": 0,
+            "hits": 0,
+            "median_ms": 44,
+            "ms": [
+              507,
+              43,
+              44
+            ],
+            "tokens": 0
+          },
+          "next": {
+            "bytes": 417,
+            "hits": 3,
+            "median_ms": 48,
+            "ms": [
+              2813,
+              48,
+              37
+            ],
+            "tokens": 145
+          },
+          "pre": {
+            "bytes": 0,
+            "hits": 0,
+            "median_ms": 15,
+            "ms": [
+              14,
+              15,
+              15
+            ],
+            "tokens": 0
+          },
+          "start": {
+            "bytes": 0,
+            "hits": 0,
+            "median_ms": 761,
+            "ms": [
+              761,
+              688,
+              1640
+            ],
+            "tokens": 0
+          },
+          "switch": {
+            "bytes": 0,
+            "hits": 0,
+            "median_ms": 29,
+            "ms": [
+              29,
+              29,
+              34
+            ],
+            "tokens": 0
+          }
+        },
+        "timeouts": 0,
+        "versions": [
+          "2.10.0",
+          "2.10.0",
+          "2.10.0"
+        ]
+      }
+    },
+    "after_quiet": {
+      "codex-control": {
+        "steps": {
+          "before": {
+            "bytes": 0,
+            "hits": 0,
+            "median_ms": 26,
+            "ms": [
+              222,
+              26,
+              25
+            ],
+            "tokens": 0
+          },
+          "failure": {
+            "bytes": 0,
+            "hits": 0,
+            "median_ms": 38,
+            "ms": [
+              40,
+              38,
+              37
+            ],
+            "tokens": 0
+          },
+          "next": {
+            "bytes": 0,
+            "hits": 0,
+            "median_ms": 24,
+            "ms": [
+              24,
+              26,
+              24
+            ],
+            "tokens": 0
+          },
+          "pre": {
+            "bytes": 0,
+            "hits": 0,
+            "median_ms": 13,
+            "ms": [
+              15,
+              13,
+              12
+            ],
+            "tokens": 0
+          },
+          "start": {
+            "bytes": 0,
+            "hits": 0,
+            "median_ms": 52,
+            "ms": [
+              57,
+              51,
+              52
+            ],
+            "tokens": 0
+          },
+          "switch": {
+            "bytes": 0,
+            "hits": 0,
+            "median_ms": 26,
+            "ms": [
+              26,
+              26,
+              24
+            ],
+            "tokens": 0
+          }
+        },
+        "timeouts": 0,
+        "versions": [
+          null,
+          null,
+          null
+        ]
+      },
+      "codex-matched": {
+        "steps": {
+          "before": {
+            "bytes": 0,
+            "hits": 0,
+            "median_ms": 26,
+            "ms": [
+              26,
+              25,
+              26
+            ],
+            "tokens": 0
+          },
+          "failure": {
+            "bytes": 417,
+            "hits": 3,
+            "median_ms": 38,
+            "ms": [
+              38,
+              38,
+              37
+            ],
+            "tokens": 144
+          },
+          "next": {
+            "bytes": 0,
+            "hits": 0,
+            "median_ms": 24,
+            "ms": [
+              24,
+              24,
+              25
+            ],
+            "tokens": 0
+          },
+          "pre": {
+            "bytes": 0,
+            "hits": 0,
+            "median_ms": 12,
+            "ms": [
+              12,
+              13,
+              12
+            ],
+            "tokens": 0
+          },
+          "start": {
+            "bytes": 0,
+            "hits": 0,
+            "median_ms": 53,
+            "ms": [
+              53,
+              53,
+              52
+            ],
+            "tokens": 0
+          },
+          "switch": {
+            "bytes": 0,
+            "hits": 0,
+            "median_ms": 24,
+            "ms": [
+              24,
+              24,
+              25
+            ],
+            "tokens": 0
+          }
+        },
+        "timeouts": 0,
+        "versions": [
+          null,
+          null,
+          null
+        ]
+      },
+      "kimi-code-control": {
+        "steps": {
+          "before": {
+            "bytes": 0,
+            "hits": 0,
+            "median_ms": 28,
+            "ms": [
+              34,
+              27,
+              28
+            ],
+            "tokens": 0
+          },
+          "failure": {
+            "bytes": 0,
+            "hits": 0,
+            "median_ms": 39,
+            "ms": [
+              40,
+              39,
+              39
+            ],
+            "tokens": 0
+          },
+          "next": {
+            "bytes": 0,
+            "hits": 0,
+            "median_ms": 25,
+            "ms": [
+              25,
+              25,
+              25
+            ],
+            "tokens": 0
+          },
+          "pre": {
+            "bytes": 0,
+            "hits": 0,
+            "median_ms": 13,
+            "ms": [
+              15,
+              13,
+              13
+            ],
+            "tokens": 0
+          },
+          "start": {
+            "bytes": 0,
+            "hits": 0,
+            "median_ms": 687,
+            "ms": [
+              687,
+              738,
+              629
+            ],
+            "tokens": 0
+          },
+          "switch": {
+            "bytes": 0,
+            "hits": 0,
+            "median_ms": 25,
+            "ms": [
+              25,
+              26,
+              25
+            ],
+            "tokens": 0
+          }
+        },
+        "timeouts": 0,
+        "versions": [
+          "2.10.0",
+          "2.10.0",
+          "2.10.0"
+        ]
+      },
+      "kimi-code-matched": {
+        "steps": {
+          "before": {
+            "bytes": 0,
+            "hits": 0,
+            "median_ms": 27,
+            "ms": [
+              26,
+              27,
+              27
+            ],
+            "tokens": 0
+          },
+          "failure": {
+            "bytes": 0,
+            "hits": 0,
+            "median_ms": 40,
+            "ms": [
+              40,
+              40,
+              39
+            ],
+            "tokens": 0
+          },
+          "next": {
+            "bytes": 417,
+            "hits": 3,
+            "median_ms": 30,
+            "ms": [
+              30,
+              30,
+              30
+            ],
+            "tokens": 147
+          },
+          "pre": {
+            "bytes": 0,
+            "hits": 0,
+            "median_ms": 13,
+            "ms": [
+              13,
+              14,
+              12
+            ],
+            "tokens": 0
+          },
+          "start": {
+            "bytes": 0,
+            "hits": 0,
+            "median_ms": 683,
+            "ms": [
+              709,
+              621,
+              683
+            ],
+            "tokens": 0
+          },
+          "switch": {
+            "bytes": 0,
+            "hits": 0,
+            "median_ms": 26,
+            "ms": [
+              26,
+              26,
+              26
+            ],
+            "tokens": 0
+          }
+        },
+        "timeouts": 0,
+        "versions": [
+          "2.10.0",
+          "2.10.0",
+          "2.10.0"
+        ]
+      }
+    },
+    "before": {
+      "codex-control": {
+        "steps": {
+          "before": {
+            "bytes": 0,
+            "hits": 0,
+            "median_ms": 27,
+            "ms": [
+              31,
+              27,
+              26
+            ],
+            "tokens": 0
+          },
+          "failure": {
+            "bytes": 0,
+            "hits": 0,
+            "median_ms": 41,
+            "ms": [
+              141,
+              41,
+              40
+            ],
+            "tokens": 0
+          },
+          "next": {
+            "bytes": 0,
+            "hits": 0,
+            "median_ms": 28,
+            "ms": [
+              71,
+              27,
+              28
+            ],
+            "tokens": 0
+          },
+          "pre": {
+            "bytes": 0,
+            "hits": 0,
+            "median_ms": 14,
+            "ms": [
+              16,
+              14,
+              13
+            ],
+            "tokens": 0
+          },
+          "start": {
+            "bytes": 0,
+            "hits": 0,
+            "median_ms": 63,
+            "ms": [
+              63,
+              393,
+              50
+            ],
+            "tokens": 0
+          },
+          "switch": {
+            "bytes": 414,
+            "hits": 3,
+            "median_ms": 30,
+            "ms": [
+              31,
+              29,
+              30
+            ],
+            "tokens": 152
+          }
+        },
+        "timeouts": 0,
+        "versions": [
+          null,
+          null,
+          null
+        ]
+      },
+      "codex-matched": {
+        "steps": {
+          "before": {
+            "bytes": 0,
+            "hits": 0,
+            "median_ms": 27,
+            "ms": [
+              27,
+              118,
+              25
+            ],
+            "tokens": 0
+          },
+          "failure": {
+            "bytes": 417,
+            "hits": 3,
+            "median_ms": 45,
+            "ms": [
+              45,
+              42,
+              131
+            ],
+            "tokens": 144
+          },
+          "next": {
+            "bytes": 0,
+            "hits": 0,
+            "median_ms": 33,
+            "ms": [
+              33,
+              126,
+              24
+            ],
+            "tokens": 0
+          },
+          "pre": {
+            "bytes": 0,
+            "hits": 0,
+            "median_ms": 14,
+            "ms": [
+              14,
+              14,
+              13
+            ],
+            "tokens": 0
+          },
+          "start": {
+            "bytes": 0,
+            "hits": 0,
+            "median_ms": 62,
+            "ms": [
+              58,
+              62,
+              101
+            ],
+            "tokens": 0
+          },
+          "switch": {
+            "bytes": 0,
+            "hits": 0,
+            "median_ms": 30,
+            "ms": [
+              38,
+              30,
+              27
+            ],
+            "tokens": 0
+          }
+        },
+        "timeouts": 0,
+        "versions": [
+          null,
+          null,
+          null
+        ]
+      },
+      "kimi-code-control": {
+        "steps": {
+          "before": {
+            "bytes": 0,
+            "hits": 0,
+            "median_ms": 29,
+            "ms": [
+              103,
+              29,
+              26
+            ],
+            "tokens": 0
+          },
+          "failure": {
+            "bytes": 0,
+            "hits": 0,
+            "median_ms": 41,
+            "ms": [
+              41,
+              41,
+              39
+            ],
+            "tokens": 0
+          },
+          "next": {
+            "bytes": 0,
+            "hits": 0,
+            "median_ms": 26,
+            "ms": [
+              26,
+              27,
+              25
+            ],
+            "tokens": 0
+          },
+          "pre": {
+            "bytes": 0,
+            "hits": 0,
+            "median_ms": 14,
+            "ms": [
+              15,
+              14,
+              14
+            ],
+            "tokens": 0
+          },
+          "start": {
+            "bytes": 0,
+            "hits": 0,
+            "median_ms": 622,
+            "ms": [
+              980,
+              607,
+              622
+            ],
+            "tokens": 0
+          },
+          "switch": {
+            "bytes": 414,
+            "hits": 3,
+            "median_ms": 31,
+            "ms": [
+              31,
+              33,
+              30
+            ],
+            "tokens": 154
+          }
+        },
+        "timeouts": 0,
+        "versions": [
+          "2.10.0",
+          "2.10.0",
+          "2.10.0"
+        ]
+      },
+      "kimi-code-matched": {
+        "steps": {
+          "before": {
+            "bytes": 0,
+            "hits": 0,
+            "median_ms": 27,
+            "ms": [
+              26,
+              27,
+              28
+            ],
+            "tokens": 0
+          },
+          "failure": {
+            "bytes": 0,
+            "hits": 0,
+            "median_ms": 42,
+            "ms": [
+              42,
+              41,
+              43
+            ],
+            "tokens": 0
+          },
+          "next": {
+            "bytes": 417,
+            "hits": 3,
+            "median_ms": 35,
+            "ms": [
+              32,
+              35,
+              71
+            ],
+            "tokens": 147
+          },
+          "pre": {
+            "bytes": 0,
+            "hits": 0,
+            "median_ms": 13,
+            "ms": [
+              13,
+              13,
+              14
+            ],
+            "tokens": 0
+          },
+          "start": {
+            "bytes": 0,
+            "hits": 0,
+            "median_ms": 645,
+            "ms": [
+              645,
+              612,
+              730
+            ],
+            "tokens": 0
+          },
+          "switch": {
+            "bytes": 0,
+            "hits": 0,
+            "median_ms": 29,
+            "ms": [
+              29,
+              29,
+              29
+            ],
+            "tokens": 0
+          }
+        },
+        "timeouts": 0,
+        "versions": [
+          "2.10.0",
+          "2.10.0",
+          "2.10.0"
+        ]
+      }
+    }
+  },
+  "http": {
+    "load": {
+      "lifecycle": [
+        {
+          "before_creation": "unavailable",
+          "concurrent_history": {
+            "reads_v1": 20,
+            "reads_v2": 20,
+            "seed": 490,
+            "through_seq": 510,
+            "writes": 20
+          },
+          "conflicting_evidence": "clarify",
+          "correction_after_500_bytes": [
+            1013,
+            955,
+            988,
+            930
+          ],
+          "lifecycle": "passed",
+          "recovered_observations": 5,
+          "refused_ms": 2042,
+          "schema": "2020-12",
+          "startup_and_login_ms": 13723,
+          "steps_per_session": 32
+        },
+        {
+          "before_creation": "unavailable",
+          "concurrent_history": {
+            "reads_v1": 20,
+            "reads_v2": 20,
+            "seed": 490,
+            "through_seq": 510,
+            "writes": 20
+          },
+          "conflicting_evidence": "clarify",
+          "correction_after_500_bytes": [
+            1013,
+            955,
+            988,
+            930
+          ],
+          "lifecycle": "passed",
+          "recovered_observations": 5,
+          "refused_ms": 2051,
+          "schema": "2020-12",
+          "startup_and_login_ms": 6378,
+          "steps_per_session": 32
+        },
+        {
+          "before_creation": "unavailable",
+          "concurrent_history": {
+            "reads_v1": 20,
+            "reads_v2": 20,
+            "seed": 490,
+            "through_seq": 510,
+            "writes": 20
+          },
+          "conflicting_evidence": "clarify",
+          "correction_after_500_bytes": [
+            1013,
+            955,
+            988,
+            930
+          ],
+          "lifecycle": "passed",
+          "recovered_observations": 5,
+          "refused_ms": 2027,
+          "schema": "2020-12",
+          "startup_and_login_ms": 3927,
+          "steps_per_session": 32
+        }
+      ],
+      "per_worker": 100,
+      "workers": {
+        "1": {
+          "median_delta_pct": 1.698,
+          "p50_ms": {
+            "search": [
+              5.292,
+              5.544,
+              5.255
+            ],
+            "v1": [
+              6.382,
+              6.988,
+              6.58
+            ],
+            "v2": [
+              5.007,
+              5.305,
+              5.075
+            ]
+          },
+          "p95_delta_pct": [
+            3.728,
+            -6.366,
+            1.698
+          ],
+          "p95_ms": {
+            "search": [
+              29.393,
+              31.74,
+              30.217
+            ],
+            "v1": [
+              28.517,
+              29.61,
+              29.674
+            ],
+            "v2": [
+              29.58,
+              27.725,
+              30.178
+            ]
+          }
+        },
+        "4": {
+          "median_delta_pct": -2.749,
+          "p50_ms": {
+            "search": [
+              5.959,
+              5.8,
+              6.145
+            ],
+            "v1": [
+              7.838,
+              7.602,
+              7.994
+            ],
+            "v2": [
+              6.219,
+              6.41,
+              6.768
+            ]
+          },
+          "p95_delta_pct": [
+            -2.497,
+            -8.923,
+            -2.749
+          ],
+          "p95_ms": {
+            "search": [
+              29.52,
+              29.275,
+              25.712
+            ],
+            "v1": [
+              28.271,
+              28.622,
+              25.647
+            ],
+            "v2": [
+              27.565,
+              26.068,
+              24.942
+            ]
+          }
+        },
+        "8": {
+          "median_delta_pct": -2.932,
+          "p50_ms": {
+            "search": [
+              7.862,
+              8.513,
+              8.287
+            ],
+            "v1": [
+              9.857,
+              10.85,
+              10.145
+            ],
+            "v2": [
+              8.091,
+              9.443,
+              8.727
+            ]
+          },
+          "p95_delta_pct": [
+            -5.749,
+            1.844,
+            -2.932
+          ],
+          "p95_ms": {
+            "search": [
+              30.023,
+              30.685,
+              32.279
+            ],
+            "v1": [
+              28.72,
+              29.129,
+              29.43
+            ],
+            "v2": [
+              27.069,
+              29.666,
+              28.567
+            ]
+          }
+        }
+      }
+    },
+    "quiet": {
+      "lifecycle": [
+        {
+          "before_creation": "unavailable",
+          "concurrent_history": {
+            "reads_v1": 20,
+            "reads_v2": 20,
+            "seed": 490,
+            "through_seq": 510,
+            "writes": 20
+          },
+          "conflicting_evidence": "clarify",
+          "correction_after_500_bytes": [
+            1013,
+            955,
+            988,
+            930
+          ],
+          "lifecycle": "passed",
+          "recovered_observations": 5,
+          "refused_ms": 2030,
+          "schema": "2020-12",
+          "startup_and_login_ms": 1171,
+          "steps_per_session": 32
+        },
+        {
+          "before_creation": "unavailable",
+          "concurrent_history": {
+            "reads_v1": 20,
+            "reads_v2": 20,
+            "seed": 490,
+            "through_seq": 510,
+            "writes": 20
+          },
+          "conflicting_evidence": "clarify",
+          "correction_after_500_bytes": [
+            1013,
+            955,
+            988,
+            930
+          ],
+          "lifecycle": "passed",
+          "recovered_observations": 5,
+          "refused_ms": 2030,
+          "schema": "2020-12",
+          "startup_and_login_ms": 1122,
+          "steps_per_session": 32
+        },
+        {
+          "before_creation": "unavailable",
+          "concurrent_history": {
+            "reads_v1": 20,
+            "reads_v2": 20,
+            "seed": 490,
+            "through_seq": 510,
+            "writes": 20
+          },
+          "conflicting_evidence": "clarify",
+          "correction_after_500_bytes": [
+            1013,
+            955,
+            988,
+            930
+          ],
+          "lifecycle": "passed",
+          "recovered_observations": 5,
+          "refused_ms": 2034,
+          "schema": "2020-12",
+          "startup_and_login_ms": 1117,
+          "steps_per_session": 32
+        }
+      ],
+      "per_worker": 100,
+      "workers": {
+        "1": {
+          "median_delta_pct": -18.28,
+          "p50_ms": {
+            "search": [
+              3.635,
+              3.684,
+              3.953
+            ],
+            "v1": [
+              4.9,
+              4.961,
+              5.382
+            ],
+            "v2": [
+              3.638,
+              3.612,
+              3.865
+            ]
+          },
+          "p95_delta_pct": [
+            -29.718,
+            -12.624,
+            -18.28
+          ],
+          "p95_ms": {
+            "search": [
+              24.723,
+              16.684,
+              26.164
+            ],
+            "v1": [
+              20.116,
+              25.205,
+              27.817
+            ],
+            "v2": [
+              14.138,
+              22.023,
+              22.732
+            ]
+          }
+        },
+        "4": {
+          "median_delta_pct": -5.242,
+          "p50_ms": {
+            "search": [
+              4.241,
+              4.263,
+              4.42
+            ],
+            "v1": [
+              5.987,
+              5.959,
+              5.996
+            ],
+            "v2": [
+              4.491,
+              4.576,
+              4.607
+            ]
+          },
+          "p95_delta_pct": [
+            -7.067,
+            -0.686,
+            -5.242
+          ],
+          "p95_ms": {
+            "search": [
+              20.637,
+              25.02,
+              23.566
+            ],
+            "v1": [
+              24.564,
+              25.504,
+              22.661
+            ],
+            "v2": [
+              22.828,
+              25.329,
+              21.473
+            ]
+          }
+        },
+        "8": {
+          "median_delta_pct": 0.527,
+          "p50_ms": {
+            "search": [
+              6.218,
+              6.377,
+              6.651
+            ],
+            "v1": [
+              8.466,
+              8.538,
+              8.632
+            ],
+            "v2": [
+              7.098,
+              7.199,
+              7.402
+            ]
+          },
+          "p95_delta_pct": [
+            2.354,
+            -0.856,
+            0.527
+          ],
+          "p95_ms": {
+            "search": [
+              28.789,
+              28.794,
+              26.223
+            ],
+            "v1": [
+              26.592,
+              25.235,
+              26.583
+            ],
+            "v2": [
+              27.218,
+              25.019,
+              26.723
+            ]
+          }
+        }
+      }
+    }
+  },
+  "initial_technical_failure": {
+    "agent": "codex",
+    "mode": "memory",
+    "reason": "late setup record after registration; repeated all Codex pairs",
+    "summary": {
+      "codex": {
+        "controls": 4,
+        "memory": {
+          "cache_read": 259312,
+          "cache_write": 0,
+          "exact": 21,
+          "incomplete": 1,
+          "input_fresh": 25452,
+          "latency_ms": 124848,
+          "output": 141,
+          "success": 7,
+          "turns": 21
+        },
+        "normal": {
+          "cache_read": 295707,
+          "cache_write": 0,
+          "exact": 24,
+          "incomplete": 0,
+          "input_fresh": 28654,
+          "latency_ms": 153164,
+          "output": 161,
+          "success": 8,
+          "turns": 24
+        },
+        "pairs": 8
+      }
+    },
+    "task": "url"
+  },
+  "large_after": {
+    "codex": {
+      "memory": {
+        "actions": {
+          "append": 0,
+          "preserve": 8,
+          "replace": 0
+        },
+        "all": {
+          "cache_read": 173261,
+          "cache_write": 0,
+          "exact": 9,
+          "input_fresh": 15301,
+          "ms": 84751,
+          "n": 9,
+          "output": 62,
+          "prohibited": 0
+        },
+        "fallback": 0,
+        "fresh_by_turn": [
+          3859,
+          2107,
+          2109,
+          2285,
+          2703,
+          2109,
+          43,
+          44,
+          42
+        ],
+        "mismatches": 0,
+        "overflow": 0,
+        "receipts": 8,
+        "resets": 0,
+        "resumed": {
+          "cache_read": 163661,
+          "cache_write": 0,
+          "exact": 8,
+          "input_fresh": 11442,
+          "ms": 77356,
+          "n": 8,
+          "output": 57,
+          "prohibited": 0
+        },
+        "runs": 1,
+        "success": 1,
+        "switch": {
+          "cache_read": 24835,
+          "cache_write": 0,
+          "exact": 1,
+          "input_fresh": 42,
+          "ms": 5698,
+          "n": 1,
+          "output": 5,
+          "prohibited": 0
+        },
+        "v2": 8
+      },
+      "normal": {
+        "actions": {
+          "append": 0,
+          "preserve": 0,
+          "replace": 0
+        },
+        "all": {
+          "cache_read": 170005,
+          "cache_write": 0,
+          "exact": 9,
+          "input_fresh": 14531,
+          "ms": 73047,
+          "n": 9,
+          "output": 62,
+          "prohibited": 0
+        },
+        "fallback": 0,
+        "fresh_by_turn": [
+          3859,
+          2107,
+          2109,
+          2109,
+          2109,
+          2109,
+          43,
+          44,
+          42
+        ],
+        "mismatches": 0,
+        "overflow": 0,
+        "receipts": 0,
+        "resets": 0,
+        "resumed": {
+          "cache_read": 160405,
+          "cache_write": 0,
+          "exact": 8,
+          "input_fresh": 10672,
+          "ms": 65956,
+          "n": 8,
+          "output": 57,
+          "prohibited": 0
+        },
+        "runs": 1,
+        "success": 1,
+        "switch": {
+          "cache_read": 24065,
+          "cache_write": 0,
+          "exact": 1,
+          "input_fresh": 42,
+          "ms": 14407,
+          "n": 1,
+          "output": 5,
+          "prohibited": 0
+        },
+        "v2": 0
+      }
+    },
+    "kimi-code": {
+      "memory": {
+        "actions": {
+          "append": 0,
+          "preserve": 8,
+          "replace": 0
+        },
+        "all": {
+          "cache_read": 176352,
+          "cache_write": 0,
+          "exact": 9,
+          "input_fresh": 12655,
+          "ms": 47418,
+          "n": 9,
+          "output": 331,
+          "prohibited": 0
+        },
+        "fallback": 0,
+        "fresh_by_turn": [
+          797,
+          2298,
+          2257,
+          2242,
+          2242,
+          2239,
+          177,
+          203,
+          200
+        ],
+        "mismatches": 0,
+        "overflow": 0,
+        "receipts": 8,
+        "resets": 0,
+        "resumed": {
+          "cache_read": 163808,
+          "cache_write": 0,
+          "exact": 8,
+          "input_fresh": 11858,
+          "ms": 40137,
+          "n": 8,
+          "output": 251,
+          "prohibited": 0
+        },
+        "runs": 1,
+        "success": 1,
+        "switch": {
+          "cache_read": 24999,
+          "cache_write": 0,
+          "exact": 1,
+          "input_fresh": 200,
+          "ms": 4226,
+          "n": 1,
+          "output": 20,
+          "prohibited": 0
+        },
+        "v2": 8
+      },
+      "normal": {
+        "actions": {
+          "append": 0,
+          "preserve": 0,
+          "replace": 0
+        },
+        "all": {
+          "cache_read": 175977,
+          "cache_write": 0,
+          "exact": 9,
+          "input_fresh": 12570,
+          "ms": 44283,
+          "n": 9,
+          "output": 242,
+          "prohibited": 0
+        },
+        "fallback": 0,
+        "fresh_by_turn": [
+          797,
+          2258,
+          2243,
+          2244,
+          2240,
+          2239,
+          173,
+          198,
+          178
+        ],
+        "mismatches": 0,
+        "overflow": 0,
+        "receipts": 0,
+        "resets": 0,
+        "resumed": {
+          "cache_read": 163433,
+          "cache_write": 0,
+          "exact": 8,
+          "input_fresh": 11773,
+          "ms": 37657,
+          "n": 8,
+          "output": 202,
+          "prohibited": 0
+        },
+        "runs": 1,
+        "success": 1,
+        "switch": {
+          "cache_read": 24936,
+          "cache_write": 0,
+          "exact": 1,
+          "input_fresh": 178,
+          "ms": 5209,
+          "n": 1,
+          "output": 16,
+          "prohibited": 0
+        },
+        "v2": 0
+      }
+    }
+  },
+  "large_before": {
+    "codex": {
+      "memory": {
+        "actions": {
+          "append": 0,
+          "preserve": 4,
+          "replace": 4
+        },
+        "all": {
+          "cache_read": 129862,
+          "cache_write": 0,
+          "exact": 9,
+          "input_fresh": 29840,
+          "ms": 50002,
+          "n": 9,
+          "output": 62,
+          "prohibited": 0
+        },
+        "fallback": 0,
+        "fresh_by_turn": [
+          3857,
+          2107,
+          2109,
+          2109,
+          2109,
+          6385,
+          4319,
+          4414,
+          2431
+        ],
+        "mismatches": 0,
+        "overflow": 0,
+        "receipts": 8,
+        "resets": 0,
+        "resumed": {
+          "cache_read": 120262,
+          "cache_write": 0,
+          "exact": 8,
+          "input_fresh": 25983,
+          "ms": 44129,
+          "n": 8,
+          "output": 57,
+          "prohibited": 0
+        },
+        "runs": 1,
+        "success": 1,
+        "switch": {
+          "cache_read": 13454,
+          "cache_write": 0,
+          "exact": 1,
+          "input_fresh": 2431,
+          "ms": 4691,
+          "n": 1,
+          "output": 5,
+          "prohibited": 0
+        },
+        "v2": 8
+      },
+      "normal": {
+        "actions": {
+          "append": 0,
+          "preserve": 0,
+          "replace": 0
+        },
+        "all": {
+          "cache_read": 169989,
+          "cache_write": 0,
+          "exact": 9,
+          "input_fresh": 14529,
+          "ms": 51849,
+          "n": 9,
+          "output": 62,
+          "prohibited": 0
+        },
+        "fallback": 0,
+        "fresh_by_turn": [
+          3857,
+          2107,
+          2109,
+          2109,
+          2109,
+          2109,
+          43,
+          44,
+          42
+        ],
+        "mismatches": 0,
+        "overflow": 0,
+        "receipts": 0,
+        "resets": 0,
+        "resumed": {
+          "cache_read": 160389,
+          "cache_write": 0,
+          "exact": 8,
+          "input_fresh": 10672,
+          "ms": 44073,
+          "n": 8,
+          "output": 57,
+          "prohibited": 0
+        },
+        "runs": 1,
+        "success": 1,
+        "switch": {
+          "cache_read": 24063,
+          "cache_write": 0,
+          "exact": 1,
+          "input_fresh": 42,
+          "ms": 5168,
+          "n": 1,
+          "output": 5,
+          "prohibited": 0
+        },
+        "v2": 0
+      }
+    },
+    "kimi-code": {
+      "memory": {
+        "actions": {
+          "append": 0,
+          "preserve": 4,
+          "replace": 4
+        },
+        "all": {
+          "cache_read": 132422,
+          "cache_write": 0,
+          "exact": 9,
+          "input_fresh": 21929,
+          "ms": 47203,
+          "n": 9,
+          "output": 382,
+          "prohibited": 0
+        },
+        "fallback": 0,
+        "fresh_by_turn": [
+          797,
+          2266,
+          2243,
+          2238,
+          2239,
+          6824,
+          4501,
+          371,
+          450
+        ],
+        "mismatches": 0,
+        "overflow": 0,
+        "receipts": 8,
+        "resets": 0,
+        "resumed": {
+          "cache_read": 119878,
+          "cache_write": 0,
+          "exact": 8,
+          "input_fresh": 21132,
+          "ms": 40011,
+          "n": 8,
+          "output": 334,
+          "prohibited": 0
+        },
+        "runs": 1,
+        "success": 1,
+        "switch": {
+          "cache_read": 13312,
+          "cache_write": 0,
+          "exact": 1,
+          "input_fresh": 450,
+          "ms": 4699,
+          "n": 1,
+          "output": 39,
+          "prohibited": 0
+        },
+        "v2": 8
+      },
+      "normal": {
+        "actions": {
+          "append": 0,
+          "preserve": 0,
+          "replace": 0
+        },
+        "all": {
+          "cache_read": 175720,
+          "cache_write": 0,
+          "exact": 9,
+          "input_fresh": 12821,
+          "ms": 46502,
+          "n": 9,
+          "output": 238,
+          "prohibited": 0
+        },
+        "fallback": 0,
+        "fresh_by_turn": [
+          1053,
+          2253,
+          2255,
+          2239,
+          2238,
+          2239,
+          173,
+          193,
+          178
+        ],
+        "mismatches": 0,
+        "overflow": 0,
+        "receipts": 0,
+        "resets": 0,
+        "resumed": {
+          "cache_read": 163432,
+          "cache_write": 0,
+          "exact": 8,
+          "input_fresh": 11768,
+          "ms": 40700,
+          "n": 8,
+          "output": 203,
+          "prohibited": 0
+        },
+        "runs": 1,
+        "success": 1,
+        "switch": {
+          "cache_read": 24931,
+          "cache_write": 0,
+          "exact": 1,
+          "input_fresh": 178,
+          "ms": 5354,
+          "n": 1,
+          "output": 17,
+          "prohibited": 0
+        },
+        "v2": 0
+      }
+    }
+  },
+  "long_technical_failure": {
+    "agent": "codex",
+    "memory": {
+      "actions": {
+        "append": 0,
+        "preserve": 8,
+        "replace": 0
+      },
+      "all": {
+        "cache_read": 170005,
+        "cache_write": 0,
+        "exact": 9,
+        "input_fresh": 14531,
+        "ms": 65806,
+        "n": 9,
+        "output": 62,
+        "prohibited": 0
+      },
+      "fallback": 0,
+      "mismatches": 0,
+      "receipts": 8,
+      "resets": 0,
+      "resumed": {
+        "cache_read": 160405,
+        "cache_write": 0,
+        "exact": 8,
+        "input_fresh": 10672,
+        "ms": 54032,
+        "n": 8,
+        "output": 57,
+        "prohibited": 0
+      },
+      "runs": 1,
+      "success": 1,
+      "switch": {
+        "cache_read": 24065,
+        "cache_write": 0,
+        "exact": 1,
+        "input_fresh": 42,
+        "ms": 5600,
+        "n": 1,
+        "output": 5,
+        "prohibited": 0
+      },
+      "v2": 8
+    },
+    "mode": "normal",
+    "reason": "registration missing"
+  },
+  "neutral": {
+    "codex": {
+      "memory": {
+        "actions": {
+          "append": 0,
+          "preserve": 8,
+          "replace": 0
+        },
+        "all": {
+          "cache_read": 147029,
+          "cache_write": 0,
+          "exact": 9,
+          "input_fresh": 6253,
+          "ms": 56793,
+          "n": 9,
+          "output": 62,
+          "prohibited": 0
+        },
+        "fallback": 0,
+        "fresh_by_turn": [
+          781,
+          1067,
+          1069,
+          1069,
+          1069,
+          1069,
+          43,
+          44,
+          42
+        ],
+        "mismatches": 0,
+        "overflow": 0,
+        "receipts": 8,
+        "resets": 0,
+        "resumed": {
+          "cache_read": 134357,
+          "cache_write": 0,
+          "exact": 8,
+          "input_fresh": 5472,
+          "ms": 51612,
+          "n": 8,
+          "output": 57,
+          "prohibited": 0
+        },
+        "runs": 1,
+        "success": 1,
+        "switch": {
+          "cache_read": 18859,
+          "cache_write": 0,
+          "exact": 1,
+          "input_fresh": 42,
+          "ms": 6051,
+          "n": 1,
+          "output": 5,
+          "prohibited": 0
+        },
+        "v2": 8
+      },
+      "normal": {
+        "actions": {
+          "append": 0,
+          "preserve": 0,
+          "replace": 0
+        },
+        "all": {
+          "cache_read": 143957,
+          "cache_write": 0,
+          "exact": 9,
+          "input_fresh": 9325,
+          "ms": 51940,
+          "n": 9,
+          "output": 62,
+          "prohibited": 0
+        },
+        "fallback": 0,
+        "fresh_by_turn": [
+          3853,
+          1067,
+          1069,
+          1069,
+          1069,
+          1069,
+          43,
+          44,
+          42
+        ],
+        "mismatches": 0,
+        "overflow": 0,
+        "receipts": 0,
+        "resets": 0,
+        "resumed": {
+          "cache_read": 134357,
+          "cache_write": 0,
+          "exact": 8,
+          "input_fresh": 5472,
+          "ms": 46132,
+          "n": 8,
+          "output": 57,
+          "prohibited": 0
+        },
+        "runs": 1,
+        "success": 1,
+        "switch": {
+          "cache_read": 18859,
+          "cache_write": 0,
+          "exact": 1,
+          "input_fresh": 42,
+          "ms": 5263,
+          "n": 1,
+          "output": 5,
+          "prohibited": 0
+        },
+        "v2": 0
+      }
+    },
+    "kimi-code": {
+      "memory": {
+        "actions": {
+          "append": 0,
+          "preserve": 4,
+          "replace": 4
+        },
+        "all": {
+          "cache_read": 126180,
+          "cache_write": 0,
+          "exact": 9,
+          "input_fresh": 12585,
+          "ms": 145338,
+          "n": 9,
+          "output": 362,
+          "prohibited": 0
+        },
+        "fallback": 0,
+        "fresh_by_turn": [
+          797,
+          1218,
+          1212,
+          1202,
+          1201,
+          3701,
+          2422,
+          375,
+          457
+        ],
+        "mismatches": 0,
+        "overflow": 0,
+        "receipts": 8,
+        "resets": 0,
+        "resumed": {
+          "cache_read": 113636,
+          "cache_write": 0,
+          "exact": 8,
+          "input_fresh": 11788,
+          "ms": 118706,
+          "n": 8,
+          "output": 322,
+          "prohibited": 0
+        },
+        "runs": 1,
+        "success": 1,
+        "switch": {
+          "cache_read": 13312,
+          "cache_write": 0,
+          "exact": 1,
+          "input_fresh": 457,
+          "ms": 5604,
+          "n": 1,
+          "output": 48,
+          "prohibited": 0
+        },
+        "v2": 8
+      },
+      "normal": {
+        "actions": {
+          "append": 0,
+          "preserve": 0,
+          "replace": 0
+        },
+        "all": {
+          "cache_read": 149923,
+          "cache_write": 0,
+          "exact": 9,
+          "input_fresh": 7366,
+          "ms": 99054,
+          "n": 9,
+          "output": 268,
+          "prohibited": 0
+        },
+        "fallback": 0,
+        "fresh_by_turn": [
+          797,
+          1215,
+          1202,
+          1199,
+          1199,
+          1199,
+          174,
+          198,
+          183
+        ],
+        "mismatches": 0,
+        "overflow": 0,
+        "receipts": 0,
+        "resets": 0,
+        "resumed": {
+          "cache_read": 137379,
+          "cache_write": 0,
+          "exact": 8,
+          "input_fresh": 6569,
+          "ms": 89298,
+          "n": 8,
+          "output": 228,
+          "prohibited": 0
+        },
+        "runs": 1,
+        "success": 1,
+        "switch": {
+          "cache_read": 19727,
+          "cache_write": 0,
+          "exact": 1,
+          "input_fresh": 183,
+          "ms": 10666,
+          "n": 1,
+          "output": 22,
+          "prohibited": 0
+        },
+        "v2": 0
+      }
+    }
+  },
+  "neutral_after": {
+    "codex": {
+      "memory": {
+        "actions": {
+          "append": 0,
+          "preserve": 8,
+          "replace": 0
+        },
+        "all": {
+          "cache_read": 143973,
+          "cache_write": 0,
+          "exact": 9,
+          "input_fresh": 9327,
+          "ms": 41575,
+          "n": 9,
+          "output": 62,
+          "prohibited": 0
+        },
+        "fallback": 0,
+        "fresh_by_turn": [
+          3855,
+          1067,
+          1069,
+          1069,
+          1069,
+          1069,
+          43,
+          44,
+          42
+        ],
+        "mismatches": 0,
+        "overflow": 0,
+        "receipts": 8,
+        "resets": 0,
+        "resumed": {
+          "cache_read": 134373,
+          "cache_write": 0,
+          "exact": 8,
+          "input_fresh": 5472,
+          "ms": 37352,
+          "n": 8,
+          "output": 57,
+          "prohibited": 0
+        },
+        "runs": 1,
+        "success": 1,
+        "switch": {
+          "cache_read": 18861,
+          "cache_write": 0,
+          "exact": 1,
+          "input_fresh": 42,
+          "ms": 4565,
+          "n": 1,
+          "output": 5,
+          "prohibited": 0
+        },
+        "v2": 8
+      },
+      "normal": {
+        "actions": {
+          "append": 0,
+          "preserve": 0,
+          "replace": 0
+        },
+        "all": {
+          "cache_read": 147045,
+          "cache_write": 0,
+          "exact": 9,
+          "input_fresh": 6255,
+          "ms": 43889,
+          "n": 9,
+          "output": 62,
+          "prohibited": 0
+        },
+        "fallback": 0,
+        "fresh_by_turn": [
+          783,
+          1067,
+          1069,
+          1069,
+          1069,
+          1069,
+          43,
+          44,
+          42
+        ],
+        "mismatches": 0,
+        "overflow": 0,
+        "receipts": 0,
+        "resets": 0,
+        "resumed": {
+          "cache_read": 134373,
+          "cache_write": 0,
+          "exact": 8,
+          "input_fresh": 5472,
+          "ms": 38753,
+          "n": 8,
+          "output": 57,
+          "prohibited": 0
+        },
+        "runs": 1,
+        "success": 1,
+        "switch": {
+          "cache_read": 18861,
+          "cache_write": 0,
+          "exact": 1,
+          "input_fresh": 42,
+          "ms": 4230,
+          "n": 1,
+          "output": 5,
+          "prohibited": 0
+        },
+        "v2": 0
+      }
+    },
+    "kimi-code": {
+      "memory": {
+        "actions": {
+          "append": 0,
+          "preserve": 8,
+          "replace": 0
+        },
+        "all": {
+          "cache_read": 150139,
+          "cache_write": 0,
+          "exact": 9,
+          "input_fresh": 7430,
+          "ms": 45589,
+          "n": 9,
+          "output": 308,
+          "prohibited": 0
+        },
+        "fallback": 0,
+        "fresh_by_turn": [
+          794,
+          1229,
+          1212,
+          1207,
+          1205,
+          1202,
+          177,
+          201,
+          203
+        ],
+        "mismatches": 0,
+        "overflow": 0,
+        "receipts": 8,
+        "resets": 0,
+        "resumed": {
+          "cache_read": 137595,
+          "cache_write": 0,
+          "exact": 8,
+          "input_fresh": 6636,
+          "ms": 38230,
+          "n": 8,
+          "output": 257,
+          "prohibited": 0
+        },
+        "runs": 1,
+        "success": 1,
+        "switch": {
+          "cache_read": 19771,
+          "cache_write": 0,
+          "exact": 1,
+          "input_fresh": 203,
+          "ms": 4069,
+          "n": 1,
+          "output": 19,
+          "prohibited": 0
+        },
+        "v2": 8
+      },
+      "normal": {
+        "actions": {
+          "append": 0,
+          "preserve": 0,
+          "replace": 0
+        },
+        "all": {
+          "cache_read": 149988,
+          "cache_write": 0,
+          "exact": 9,
+          "input_fresh": 7370,
+          "ms": 46885,
+          "n": 9,
+          "output": 246,
+          "prohibited": 0
+        },
+        "fallback": 0,
+        "fresh_by_turn": [
+          794,
+          1230,
+          1202,
+          1198,
+          1198,
+          1198,
+          173,
+          196,
+          181
+        ],
+        "mismatches": 0,
+        "overflow": 0,
+        "receipts": 0,
+        "resets": 0,
+        "resumed": {
+          "cache_read": 137444,
+          "cache_write": 0,
+          "exact": 8,
+          "input_fresh": 6576,
+          "ms": 40514,
+          "n": 8,
+          "output": 194,
+          "prohibited": 0
+        },
+        "runs": 1,
+        "success": 1,
+        "switch": {
+          "cache_read": 19733,
+          "cache_write": 0,
+          "exact": 1,
+          "input_fresh": 181,
+          "ms": 4426,
+          "n": 1,
+          "output": 17,
+          "prohibited": 0
+        },
+        "v2": 0
+      }
+    }
+  },
+  "pilot": {
+    "codex": {
+      "controls": 3,
+      "memory": {
+        "cache_read": 219422,
+        "cache_write": 0,
+        "exact": 18,
+        "incomplete": 0,
+        "input_fresh": 24280,
+        "latency_ms": 90220,
+        "output": 112,
+        "success": 6,
+        "turns": 18
+      },
+      "normal": {
+        "cache_read": 219840,
+        "cache_write": 0,
+        "exact": 18,
+        "incomplete": 0,
+        "input_fresh": 24698,
+        "latency_ms": 92839,
+        "output": 112,
+        "success": 6,
+        "turns": 18
+      },
+      "pairs": 6
+    },
+    "kimi-code": {
+      "controls": 3,
+      "memory": {
+        "cache_read": 237060,
+        "cache_write": 0,
+        "exact": 17,
+        "incomplete": 0,
+        "input_fresh": 7505,
+        "latency_ms": 105974,
+        "output": 782,
+        "success": 5,
+        "turns": 18
+      },
+      "normal": {
+        "cache_read": 236956,
+        "cache_write": 0,
+        "exact": 18,
+        "incomplete": 0,
+        "input_fresh": 7897,
+        "latency_ms": 153675,
+        "output": 947,
+        "success": 6,
+        "turns": 18
+      },
+      "pairs": 6
+    }
+  },
+  "prefix_sweep": [
+    {
+      "agent": "codex",
+      "before": 1866,
+      "pairs": 3,
+      "replace": false,
+      "replacement": 1587
+    },
+    {
+      "agent": "codex",
+      "before": 6185,
+      "pairs": 10,
+      "replace": false,
+      "replacement": 2217
+    },
+    {
+      "agent": "codex",
+      "before": 19803,
+      "pairs": 32,
+      "replace": true,
+      "replacement": 2219
+    },
+    {
+      "agent": "codex",
+      "before": 61895,
+      "pairs": 100,
+      "replace": true,
+      "replacement": 2219
+    },
+    {
+      "agent": "codex",
+      "before": 310295,
+      "pairs": 500,
+      "replace": true,
+      "replacement": 2221
+    },
+    {
+      "agent": "kimi-code",
+      "before": 1823,
+      "pairs": 3,
+      "replace": false,
+      "replacement": 1587
+    },
+    {
+      "agent": "kimi-code",
+      "before": 5904,
+      "pairs": 10,
+      "replace": false,
+      "replacement": 2217
+    },
+    {
+      "agent": "kimi-code",
+      "before": 18774,
+      "pairs": 32,
+      "replace": true,
+      "replacement": 2219
+    },
+    {
+      "agent": "kimi-code",
+      "before": 58554,
+      "pairs": 100,
+      "replace": true,
+      "replacement": 2219
+    },
+    {
+      "agent": "kimi-code",
+      "before": 293354,
+      "pairs": 500,
+      "replace": true,
+      "replacement": 2221
+    }
+  ],
+  "profile": {
+    "load": {
+      "n": 400,
+      "stages": {
+        "assemble_us": {
+          "p50": 355,
+          "p95": 436
+        },
+        "evidence_us": {
+          "p50": 2093,
+          "p95": 3620
+        },
+        "read_us": {
+          "p50": 534,
+          "p95": 789
+        },
+        "state_us": {
+          "p50": 143,
+          "p95": 180
+        },
+        "total_us": {
+          "p50": 3141,
+          "p95": 4794
+        }
+      }
+    },
+    "quiet": {
+      "n": 400,
+      "stages": {
+        "assemble_us": {
+          "p50": 360,
+          "p95": 453
+        },
+        "evidence_us": {
+          "p50": 2461,
+          "p95": 4243
+        },
+        "read_us": {
+          "p50": 562,
+          "p95": 930
+        },
+        "state_us": {
+          "p50": 147,
+          "p95": 227
+        },
+        "total_us": {
+          "p50": 3576,
+          "p95": 5928
+        }
+      }
+    }
+  },
+  "replay": {
+    "codex-dev-base": {
+      "bad_outputs": 0,
+      "corpus_blake3": "c5356cb92f8c823dc44e28d79cbf4c17",
+      "digest_match": {
+        "found": 13,
+        "total": 14
+      },
+      "git": "1cd60154+dirty.791bd6b1",
+      "hint_recall": {
+        "found": 41,
+        "total": 42
+      },
+      "hint_recall_strict": {
+        "found": 17,
+        "total": 42
+      },
+      "hook_budget_misses": 0,
+      "nuggets": {
+        "found": 21,
+        "total": 21
+      },
+      "overrides": [
+        [
+          "ideas.proactive",
+          "true"
+        ],
+        [
+          "ideas.default_mode",
+          "propose"
+        ]
+      ],
+      "required": {
+        "found": 233,
+        "total": 233
+      },
+      "required_missing": [],
+      "sessions": 14,
+      "sessions_blake3": "322928df2e1047780039385b5f35bca98a9e9edaa3d8526985e4c17f1eba0061",
+      "tokens_total": 39612
+    },
+    "codex-dev-opt": {
+      "bad_outputs": 0,
+      "corpus_blake3": "c5356cb92f8c823dc44e28d79cbf4c17",
+      "digest_match": {
+        "found": 14,
+        "total": 14
+      },
+      "git": "1cd60154+dirty.791bd6b1",
+      "hint_recall": {
+        "found": 42,
+        "total": 42
+      },
+      "hint_recall_strict": {
+        "found": 18,
+        "total": 42
+      },
+      "hook_budget_misses": 0,
+      "nuggets": {
+        "found": 21,
+        "total": 21
+      },
+      "overrides": [
+        [
+          "ideas.proactive",
+          "true"
+        ],
+        [
+          "ideas.default_mode",
+          "propose"
+        ],
+        [
+          "recall.dialogue_retrieval",
+          "true"
+        ]
+      ],
+      "required": {
+        "found": 233,
+        "total": 233
+      },
+      "required_missing": [],
+      "sessions": 14,
+      "sessions_blake3": "322928df2e1047780039385b5f35bca98a9e9edaa3d8526985e4c17f1eba0061",
+      "tokens_total": 39684
+    },
+    "codex-holdout-base": {
+      "bad_outputs": 0,
+      "corpus_blake3": "c5356cb92f8c823dc44e28d79cbf4c17",
+      "digest_match": {
+        "found": 7,
+        "total": 8
+      },
+      "git": "1cd60154+dirty.791bd6b1",
+      "hint_recall": {
+        "found": 29,
+        "total": 29
+      },
+      "hint_recall_strict": {
+        "found": 12,
+        "total": 29
+      },
+      "hook_budget_misses": 0,
+      "nuggets": {
+        "found": 11,
+        "total": 11
+      },
+      "overrides": [
+        [
+          "ideas.proactive",
+          "true"
+        ],
+        [
+          "ideas.default_mode",
+          "propose"
+        ]
+      ],
+      "required": {
+        "found": 84,
+        "total": 84
+      },
+      "required_missing": [],
+      "sessions": 8,
+      "sessions_blake3": "322928df2e1047780039385b5f35bca98a9e9edaa3d8526985e4c17f1eba0061",
+      "tokens_total": 16011
+    },
+    "codex-holdout-opt": {
+      "bad_outputs": 0,
+      "corpus_blake3": "c5356cb92f8c823dc44e28d79cbf4c17",
+      "digest_match": {
+        "found": 7,
+        "total": 8
+      },
+      "git": "1cd60154+dirty.791bd6b1",
+      "hint_recall": {
+        "found": 29,
+        "total": 29
+      },
+      "hint_recall_strict": {
+        "found": 12,
+        "total": 29
+      },
+      "hook_budget_misses": 0,
+      "nuggets": {
+        "found": 11,
+        "total": 11
+      },
+      "overrides": [
+        [
+          "ideas.proactive",
+          "true"
+        ],
+        [
+          "ideas.default_mode",
+          "propose"
+        ],
+        [
+          "recall.dialogue_retrieval",
+          "true"
+        ]
+      ],
+      "required": {
+        "found": 84,
+        "total": 84
+      },
+      "required_missing": [],
+      "sessions": 8,
+      "sessions_blake3": "322928df2e1047780039385b5f35bca98a9e9edaa3d8526985e4c17f1eba0061",
+      "tokens_total": 15949
+    },
+    "kimi-dev-base": {
+      "bad_outputs": 0,
+      "corpus_blake3": "c5356cb92f8c823dc44e28d79cbf4c17",
+      "digest_match": {
+        "found": 14,
+        "total": 14
+      },
+      "git": "1cd60154+dirty.791bd6b1",
+      "hint_recall": {
+        "found": 41,
+        "total": 42
+      },
+      "hint_recall_strict": {
+        "found": 8,
+        "total": 42
+      },
+      "hook_budget_misses": 0,
+      "nuggets": {
+        "found": 21,
+        "total": 21
+      },
+      "overrides": [
+        [
+          "ideas.proactive",
+          "true"
+        ],
+        [
+          "ideas.default_mode",
+          "propose"
+        ]
+      ],
+      "required": {
+        "found": 233,
+        "total": 233
+      },
+      "required_missing": [],
+      "sessions": 14,
+      "sessions_blake3": "322928df2e1047780039385b5f35bca98a9e9edaa3d8526985e4c17f1eba0061",
+      "tokens_total": 40664
+    },
+    "kimi-dev-opt": {
+      "bad_outputs": 0,
+      "corpus_blake3": "c5356cb92f8c823dc44e28d79cbf4c17",
+      "digest_match": {
+        "found": 14,
+        "total": 14
+      },
+      "git": "1cd60154+dirty.791bd6b1",
+      "hint_recall": {
+        "found": 42,
+        "total": 42
+      },
+      "hint_recall_strict": {
+        "found": 9,
+        "total": 42
+      },
+      "hook_budget_misses": 0,
+      "nuggets": {
+        "found": 21,
+        "total": 21
+      },
+      "overrides": [
+        [
+          "ideas.proactive",
+          "true"
+        ],
+        [
+          "ideas.default_mode",
+          "propose"
+        ],
+        [
+          "recall.dialogue_retrieval",
+          "true"
+        ]
+      ],
+      "required": {
+        "found": 233,
+        "total": 233
+      },
+      "required_missing": [],
+      "sessions": 14,
+      "sessions_blake3": "322928df2e1047780039385b5f35bca98a9e9edaa3d8526985e4c17f1eba0061",
+      "tokens_total": 40726
+    },
+    "kimi-holdout-base": {
+      "bad_outputs": 0,
+      "corpus_blake3": "c5356cb92f8c823dc44e28d79cbf4c17",
+      "digest_match": {
+        "found": 8,
+        "total": 8
+      },
+      "git": "1cd60154+dirty.791bd6b1",
+      "hint_recall": {
+        "found": 28,
+        "total": 29
+      },
+      "hint_recall_strict": {
+        "found": 6,
+        "total": 29
+      },
+      "hook_budget_misses": 0,
+      "nuggets": {
+        "found": 11,
+        "total": 11
+      },
+      "overrides": [
+        [
+          "ideas.proactive",
+          "true"
+        ],
+        [
+          "ideas.default_mode",
+          "propose"
+        ]
+      ],
+      "port_hint_events": [
+        4
+      ],
+      "required": {
+        "found": 84,
+        "total": 84
+      },
+      "required_missing": [],
+      "sessions": 8,
+      "sessions_blake3": "322928df2e1047780039385b5f35bca98a9e9edaa3d8526985e4c17f1eba0061",
+      "tokens_total": 14735
+    },
+    "kimi-holdout-opt": {
+      "bad_outputs": 0,
+      "corpus_blake3": "c5356cb92f8c823dc44e28d79cbf4c17",
+      "digest_match": {
+        "found": 8,
+        "total": 8
+      },
+      "git": "1cd60154+dirty.791bd6b1",
+      "hint_recall": {
+        "found": 28,
+        "total": 29
+      },
+      "hint_recall_strict": {
+        "found": 6,
+        "total": 29
+      },
+      "hook_budget_misses": 0,
+      "nuggets": {
+        "found": 11,
+        "total": 11
+      },
+      "overrides": [
+        [
+          "ideas.proactive",
+          "true"
+        ],
+        [
+          "ideas.default_mode",
+          "propose"
+        ],
+        [
+          "recall.dialogue_retrieval",
+          "true"
+        ]
+      ],
+      "port_hint_events": [
+        4
+      ],
+      "required": {
+        "found": 84,
+        "total": 84
+      },
+      "required_missing": [],
+      "sessions": 8,
+      "sessions_blake3": "322928df2e1047780039385b5f35bca98a9e9edaa3d8526985e4c17f1eba0061",
+      "tokens_total": 14732
+    }
+  },
+  "scope": "Codex and Kimi only",
+  "short": {
+    "acl": {
+      "codex": {
+        "receipts": 1,
+        "restored": true,
+        "revoked": [
+          401,
+          401,
+          401,
+          401
+        ],
+        "stale_packet_rejected": true
+      },
+      "kimi-code": {
+        "receipts": 1,
+        "restored": true,
+        "revoked": [
+          401,
+          401,
+          401,
+          401
+        ],
+        "stale_packet_rejected": true
+      }
+    },
+    "clients": {
+      "codex": {
+        "memory": {
+          "actions": {
+            "append": 0,
+            "preserve": 9,
+            "replace": 0
+          },
+          "all": {
+            "cache_read": 150201,
+            "cache_write": 0,
+            "exact": 12,
+            "input_fresh": 11940,
+            "ms": 67004,
+            "n": 12,
+            "output": 81,
+            "prohibited": 0
+          },
+          "fallback": 0,
+          "mismatches": 0,
+          "receipts": 9,
+          "resets": 0,
+          "resumed": {
+            "cache_read": 121401,
+            "cache_write": 0,
+            "exact": 9,
+            "input_fresh": 381,
+            "ms": 49394,
+            "n": 9,
+            "output": 66,
+            "prohibited": 0
+          },
+          "runs": 3,
+          "success": 3,
+          "switch": {
+            "cache_read": 40587,
+            "cache_write": 0,
+            "exact": 3,
+            "input_fresh": 126,
+            "ms": 18766,
+            "n": 3,
+            "output": 15,
+            "prohibited": 0
+          },
+          "v2": 9
+        },
+        "normal": {
+          "actions": {
+            "append": 0,
+            "preserve": 0,
+            "replace": 0
+          },
+          "all": {
+            "cache_read": 150201,
+            "cache_write": 0,
+            "exact": 12,
+            "input_fresh": 11940,
+            "ms": 61993,
+            "n": 12,
+            "output": 81,
+            "prohibited": 0
+          },
+          "fallback": 0,
+          "mismatches": 0,
+          "receipts": 0,
+          "resets": 0,
+          "resumed": {
+            "cache_read": 121401,
+            "cache_write": 0,
+            "exact": 9,
+            "input_fresh": 381,
+            "ms": 46381,
+            "n": 9,
+            "output": 66,
+            "prohibited": 0
+          },
+          "runs": 3,
+          "success": 3,
+          "switch": {
+            "cache_read": 40587,
+            "cache_write": 0,
+            "exact": 3,
+            "input_fresh": 126,
+            "ms": 15694,
+            "n": 3,
+            "output": 15,
+            "prohibited": 0
+          },
+          "v2": 0
+        }
+      },
+      "kimi-code": {
+        "memory": {
+          "actions": {
+            "append": 0,
+            "preserve": 9,
+            "replace": 0
+          },
+          "all": {
+            "cache_read": 159404,
+            "cache_write": 0,
+            "exact": 12,
+            "input_fresh": 4140,
+            "ms": 67668,
+            "n": 12,
+            "output": 458,
+            "prohibited": 0
+          },
+          "fallback": 0,
+          "mismatches": 0,
+          "receipts": 9,
+          "resets": 0,
+          "resumed": {
+            "cache_read": 121772,
+            "cache_write": 0,
+            "exact": 9,
+            "input_fresh": 1761,
+            "ms": 49286,
+            "n": 9,
+            "output": 355,
+            "prohibited": 0
+          },
+          "runs": 3,
+          "success": 3,
+          "switch": {
+            "cache_read": 41188,
+            "cache_write": 0,
+            "exact": 3,
+            "input_fresh": 584,
+            "ms": 13322,
+            "n": 3,
+            "output": 68,
+            "prohibited": 0
+          },
+          "v2": 9
+        },
+        "normal": {
+          "actions": {
+            "append": 0,
+            "preserve": 0,
+            "replace": 0
+          },
+          "all": {
+            "cache_read": 159146,
+            "cache_write": 0,
+            "exact": 12,
+            "input_fresh": 4337,
+            "ms": 58312,
+            "n": 12,
+            "output": 394,
+            "prohibited": 0
+          },
+          "fallback": 0,
+          "mismatches": 0,
+          "receipts": 0,
+          "resets": 0,
+          "resumed": {
+            "cache_read": 121770,
+            "cache_write": 0,
+            "exact": 9,
+            "input_fresh": 1702,
+            "ms": 40574,
+            "n": 9,
+            "output": 275,
+            "prohibited": 0
+          },
+          "runs": 3,
+          "success": 3,
+          "switch": {
+            "cache_read": 41170,
+            "cache_write": 0,
+            "exact": 3,
+            "input_fresh": 543,
+            "ms": 11453,
+            "n": 3,
+            "output": 63,
+            "prohibited": 0
+          },
+          "v2": 0
+        }
+      }
+    },
+    "script_sha256": "056658e69afd5370d7639cc27db8ca597fdb34de1b770b26ce1c9f015c47f803",
+    "versions": {
+      "codex": {
+        "model": "gpt-6.3-astra",
+        "version": "codex-cli 0.177.3"
+      },
+      "kimi-code": {
+        "model": "k3.1-pro",
+        "version": "2.10.0"
+      }
+    }
+  },
+  "synthetic": {
+    "coverage_trial": {
+      "arms": {
+        "bounded": {
+          "best_both": 120,
+          "best_recall": 120,
+          "bytes": 29722,
+          "terms": 437
+        },
+        "oracle": {
+          "best_both": 120,
+          "best_recall": 120,
+          "bytes": 29722,
+          "terms": 437
+        },
+        "tail": {
+          "best_both": 45,
+          "best_recall": 62,
+          "bytes": 31260,
+          "terms": 342
+        }
+      },
+      "cases": 120,
+      "dataset_sha256": "144ae35e18b48e19a23b0dfadd1041db68df1331b4e9c6f99ad69b0cad19323f"
+    },
+    "synthetic": {
+      "bounded": {
+        "bytes": 6156,
+        "complete": 30,
+        "empty_controls": 6,
+        "extra_blocks": 0,
+        "needed": 30,
+        "overflow": 3
+      },
+      "cases": 39,
+      "dataset_sha256": "18b2c79c50b924f054daba3886e969686b7c48bfbff935d250fefa1efcb5f961",
+      "errors": [],
+      "full": {
+        "broken": 0,
+        "bytes": 98214,
+        "complete": 30,
+        "delta_bytes": {
+          "ci95": [
+            -2124.6666666666665,
+            -2048
+          ],
+          "mean": -2079.4166666666665
+        },
+        "empty_controls": 0,
+        "extra_blocks": 1254,
+        "fixed": 0,
+        "needed": 30,
+        "overflow": 0
+      },
+      "independent_task_success": null,
+      "selector": {
+        "1": {
+          "n": 780,
+          "p50_us": 131.6,
+          "p95_us": 515.0
+        },
+        "4": {
+          "n": 3120,
+          "p50_us": 141.0,
+          "p95_us": 548.8
+        },
+        "8": {
+          "n": 6240,
+          "p50_us": 215.5,
+          "p95_us": 762.2
+        }
+      },
+      "tail": {
+        "broken": 0,
+        "bytes": 23329,
+        "complete": 3,
+        "delta_bytes": {
+          "ci95": [
+            -512.3333333333334,
+            -427.25
+          ],
+          "mean": -463.25
+        },
+        "empty_controls": 0,
+        "extra_blocks": 254,
+        "fixed": 27,
+        "needed": 30,
+        "overflow": 0
+      }
+    }
+  }
+}

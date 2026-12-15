@@ -233,6 +233,24 @@ pub fn build_step(
     st.mode = mode;
     st.seq += 1;
     st.last_at = started_at.to_string();
+    if info.sub_id.is_none() && (info.class == RequestClass::Main || info.compaction) {
+        let usage = tap.usage;
+        let computed = usage
+            .input_fresh
+            .saturating_add(usage.cache_write_5m)
+            .saturating_add(usage.cache_write_1h);
+        st.cached_input = info
+            .model
+            .as_ref()
+            .filter(|_| {
+                !info.compaction
+                    && !d.reset
+                    && !tap.partial
+                    && (200..300).contains(&tap.status)
+                    && usage.cache_read > computed
+            })
+            .map(|model| (model.clone(), std::time::Instant::now()));
+    }
     let mut step = Step {
         seq: st.seq,
         step_id: None,
@@ -342,6 +360,49 @@ mod tests {
             new: items,
             ..Delta::default()
         }
+    }
+
+    #[test]
+    fn warm_prefix_tracks_only_recent_successful_main_reads() {
+        let mut st = SessionState::default();
+        let mut main = info(Agent::Codex, RequestClass::Main, "a");
+        let mut response = tap(Some("ok"), vec![]);
+        response.usage.cache_read = 100;
+        let observe = |s: &mut SessionState, i: &ReqInfo, t: &TapResult, reset| {
+            let d = Delta {
+                reset,
+                ..Default::default()
+            };
+            build_step(i, &d, t, s, ProxyMode::Memory, "t", 1, false);
+        };
+        observe(&mut st, &main, &response, false);
+        assert!(st.warm_prefix(Some("model-x")));
+        assert!(!st.warm_prefix(Some("model-y")));
+        let restored: SessionState =
+            serde_json::from_slice(&serde_json::to_vec(&st).unwrap()).unwrap();
+        assert!(!restored.warm_prefix(Some("model-x")));
+        observe(
+            &mut st,
+            &info(Agent::Codex, RequestClass::Subagent, "b"),
+            &tap(None, vec![]),
+            false,
+        );
+        assert!(st.warm_prefix(Some("model-x")));
+        st.cached_input.as_mut().unwrap().1 -= std::time::Duration::from_secs(301);
+        assert!(!st.warm_prefix(Some("model-x")));
+        observe(&mut st, &main, &response, true);
+        assert!(st.cached_input.is_none());
+        response.usage.cache_write_5m = 90;
+        observe(&mut st, &main, &response, false);
+        assert!(st.cached_input.is_none());
+        response.usage.cache_write_5m = 0;
+        response.partial = true;
+        observe(&mut st, &main, &response, false);
+        assert!(st.cached_input.is_none());
+        response.partial = false;
+        main.compaction = true;
+        observe(&mut st, &main, &response, false);
+        assert!(st.cached_input.is_none());
     }
 
     /// §8.1: фиктивный ключ API (склейкой) в запросе и в ответе — их нет ни в `prompt`, ни в

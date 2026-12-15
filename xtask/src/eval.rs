@@ -193,9 +193,12 @@ pub struct EvalArgs {
     #[arg(long, requires = "sessions")]
     pub implicit_mcp: bool,
     /// --sessions: агент хуков (`zam hook --agent`): формат вывода и предел текста канала —
-    /// Claude Code 9000 символов, Codex 7500 байт (ревью 8a M6, C1); по умолчанию claude
+    /// claude (умолчание), codex или kimi. Для kimi укажите --kimi-bin.
     #[arg(long, value_enum, requires = "sessions")]
     pub hook_agent: Option<sessions::HookAgent>,
+    /// Установленный Kimi Code для проверки версии доставки хуков в отдельном профиле.
+    #[arg(long, requires = "hook_agent")]
+    pub kimi_bin: Option<PathBuf>,
     /// Часть набора замера M6 (--via mcp, --sessions): dev (подбор, сетки) | holdout (приёмка;
     /// без --grid)
     #[arg(long, value_enum)]

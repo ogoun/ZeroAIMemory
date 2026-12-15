@@ -779,6 +779,197 @@ async fn create_project(a: &Api, guid: &str) {
     ok(&r, StatusCode::CREATED);
 }
 
+#[test]
+fn context_closes_pending_only_with_a_final_answer_in_the_same_turn() {
+    let events: Vec<zam_core::proxy::Step> = [
+        (1, "a", false),
+        (2, "b", false),
+        (3, "a", true),
+        (4, "c", true),
+    ]
+    .into_iter()
+    .map(|(seq, turn, done)| {
+        let mut s = step(seq, "2026-12-07T10:00:00Z");
+        s["turn_key"] = json!(turn);
+        if !done {
+            s["answer"] = Value::Null;
+        }
+        serde_json::from_value(s).unwrap()
+    })
+    .collect();
+    let state = zam_core::dialogue::TurnState::from_steps(events.iter().rev());
+    assert_eq!(state.pending.into_iter().collect::<Vec<_>>(), [2]);
+}
+
+#[tokio::test]
+async fn context_tracks_latest_page_and_sparse_steps() {
+    let a = api("proxy-context-tail", |_| {}).await;
+    let mut previous = 0;
+    for end in [1, 499, 500, 501, 1200, 1203] {
+        let start = if end == 1203 { 1203 } else { previous + 1 };
+        for chunk in (start..=end).collect::<Vec<_>>().chunks(60) {
+            let batch: Vec<_> = chunk
+                .iter()
+                .map(|seq| {
+                    let mut s = step(*seq, "2026-12-07T10:00:00Z");
+                    s["calls"] = json!([]);
+                    s["prompt"] = json!(format!("anchor-{seq}!"));
+                    s
+                })
+                .collect();
+            let body = json!({"agent":"codex","steps":batch});
+            ok(
+                &post_steps(&a, &a.token, "tail", body.clone()).await,
+                StatusCode::OK,
+            );
+            if end == 501 {
+                ok(
+                    &post_steps(&a, &a.token, "tail", body).await,
+                    StatusCode::OK,
+                );
+            }
+        }
+        let value = get_context(&a, &a.token, "tail").await.json();
+        assert_eq!(value["through_seq"], end);
+        assert!(
+            value["pack"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("anchor-{end}!"))
+        );
+        if end > 500 {
+            assert_eq!(value["truncated"], true);
+            assert_eq!(value, get_context(&a, &a.token, "tail").await.json());
+        }
+        previous = end;
+    }
+}
+
+#[tokio::test]
+async fn context_proves_only_completed_pairs_without_tools() {
+    let a = api("proxy-pair", |_| {}).await;
+    let mut s = step(1, "2026-12-07T10:00:00Z");
+    s["calls"] = json!([]);
+    let request = json!({"version":2,"agent":"codex","turn":"u2","epoch":2,
+        "query":"continue","budget_tokens":8192,"timeout_ms":2000});
+    let path = "/api/v1/sessions/pair/context";
+    ok(
+        &post_steps(&a, &a.token, "pair", json!({"agent":"codex","steps":[s]})).await,
+        StatusCode::OK,
+    );
+    for _ in 0..2 {
+        let reply = a.t(Method::POST, path, Some(request.clone())).await;
+        ok(&reply, StatusCode::OK);
+        assert_eq!(
+            reply.json()["blocks"][0]["pair_sha256"],
+            zam_core::dialogue::pair_sha256("вопрос", "ответ")
+        );
+    }
+    let record = json!({"phase":"preserved","receipt":"b".repeat(64),"epoch":2,"attempt":1,
+        "gaps":0,"elapsed_ms":1,"cost":zam_core::dialogue::Cost::default()});
+    ok(
+        &a.t(Method::POST, &format!("{path}/receipts"), Some(record))
+            .await,
+        StatusCode::OK,
+    );
+}
+
+#[tokio::test]
+async fn context_blocks_version_access_and_delivery() {
+    let a = api("proxy-block-contract", |_| {}).await;
+    create_project(&a, G).await;
+    let mut first = step(1, "2026-12-07T10:00:00Z");
+    first["prompt"] = json!("Только замер, базу не менять");
+    let mut last = step(3, "2026-12-07T10:00:03Z");
+    last["answer"] = Value::Null;
+    let r = post_steps(
+        &a,
+        &a.token,
+        "contract",
+        json!({"agent":"codex","solution":G,"steps":[first,last]}),
+    )
+    .await;
+    ok(&r, StatusCode::OK);
+    let path = "/api/v1/sessions/contract/context";
+    let mut req = json!({"version":2,"agent":"codex","turn":"u4","epoch":7,"query":"Продолжай","budget_tokens":8192,"timeout_ms":2000});
+    let r = a.t(Method::POST, path, Some(req.clone())).await;
+    ok(&r, StatusCode::OK);
+    let data = r.json();
+    let reply: zam_core::dialogue::ContextResponse = serde_json::from_value(data.clone()).unwrap();
+    assert_eq!(reply.coverage.gaps, vec![[2, 2]]);
+    assert_eq!(reply.blocks.len(), 2);
+    assert!(reply.blocks.iter().all(|b| b.required));
+    assert!(reply.blocks.iter().all(|b| b.pair_sha256.is_none()));
+    assert!(reply.blocks[0].text.contains("не менять"));
+    assert_eq!(reply.blocks[1].status.as_deref(), Some("pending"));
+    assert_eq!(
+        reply.cost.total,
+        zam_core::dialogue::render(&reply.blocks).len()
+    );
+    let ack = format!("{path}/receipts");
+    let record = json!({"phase":"included","receipt":reply.receipt,"epoch":7,"attempt":1,"gaps":1,"elapsed_ms":2,"cost":reply.cost});
+    for _ in 0..2 {
+        ok(
+            &a.t(Method::POST, &ack, Some(record.clone())).await,
+            StatusCode::OK,
+        );
+    }
+    let report = a.t(Method::GET, &ack, None).await.json();
+    assert_eq!(report["count"], 1);
+    assert!(!report.to_string().contains("замер"));
+    let (_, other) = a.new_user("otherctx").await;
+    for (m, url, payload) in [
+        (Method::POST, path, Some(req.clone())),
+        (Method::GET, &*ack, None),
+    ] {
+        let r = a.tok(&other, m, url, payload).await;
+        assert!(matches!(
+            r.status,
+            StatusCode::NOT_FOUND | StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED
+        ));
+        assert!(!r.text().contains("замер"));
+    }
+    req["budget_tokens"] = json!(0);
+    let small = a.t(Method::POST, path, Some(req.clone())).await.json();
+    assert_eq!(small["cost"]["required_overflow"], true);
+    assert_eq!(small["blocks"], json!([]));
+    req["agent"] = json!("kimi-code");
+    ok(
+        &a.t(Method::POST, path, Some(req)).await,
+        StatusCode::NOT_FOUND,
+    );
+}
+
+#[tokio::test]
+async fn top_level_file_refs_feed_change_buffer() {
+    let a = api("proxy-change-projection", |_| {}).await;
+    create_project(&a, G).await;
+    let path = format!("/api/v1/spaces/{G}/entries");
+    for variant in 0..3 {
+        let mut data =
+            json!({"kind":"changelog","title":format!("source-{variant}"),"data":{"kind":"fix"}});
+        if variant != 0 {
+            data["data"]["refs"] = json!({"files":["src/a.rs#test"]});
+        }
+        if variant != 1 {
+            data["refs"] = json!({"files":[{"path":"src/a.rs","symbol":"test","commit":"abcd"}]});
+        }
+        ok(
+            &a.t(Method::POST, &path, Some(data)).await,
+            StatusCode::CREATED,
+        );
+    }
+    let result = a
+        .t(Method::GET, &format!("{path}?kind=changelog"), None)
+        .await
+        .json();
+    let items = result["items"].as_array().unwrap();
+    assert_eq!(items.len(), 3);
+    for e in items {
+        assert_eq!(e["data"]["refs"]["files"], json!(["src/a.rs#test"]));
+    }
+}
+
 /// Пакет содержит полные шаги, незавершённый ответ, задачи и записи проекта; повтор детерминирован.
 #[tokio::test]
 async fn context_pack_complete_and_stable() {
@@ -832,6 +1023,27 @@ async fn context_pack_complete_and_stable() {
         )
         .await;
     ok(&r, StatusCode::OK);
+
+    let query = format!("Сверь `k:{task}`, n:{}", zam_core::Id::new());
+    let request = json!({"version":2,"agent":"codex","turn":"t3","epoch":7,
+        "query":query,"budget_tokens":8192,"timeout_ms":2000});
+    let r = a
+        .t(
+            Method::POST,
+            "/api/v1/sessions/s-context/context",
+            Some(request),
+        )
+        .await;
+    ok(&r, StatusCode::OK);
+    let shown: zam_core::dialogue::ContextResponse = serde_json::from_value(r.json()).unwrap();
+    let selected = shown
+        .blocks
+        .iter()
+        .find(|b| b.source == format!("k:{task}"))
+        .unwrap();
+    assert!(selected.required);
+    assert_eq!(selected.rev, 2);
+    assert!(shown.missing.iter().any(|m| m == "read_required"));
 
     let first = get_context(&a, &a.token, "s-context").await;
     ok(&first, StatusCode::OK);

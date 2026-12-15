@@ -15,6 +15,7 @@ use super::paths::ProxyPaths;
 use super::state::Epoch;
 use crate::cmd::hook::Agent;
 use crate::cmd::hook::cache::private_options;
+use zam_core::dialogue::{self, Block, Kind};
 
 const PACK_OPEN: &str = "<session-memory version=\"1\">";
 const PACK_CLOSE: &str = "</session-memory>";
@@ -28,6 +29,7 @@ const PACKS_MAX: usize = 256;
 pub struct FetchedPack {
     pub pack: String,
     pub through_seq: u64,
+    pub preserve_prefix: bool,
 }
 
 /// Пересобранный запрос и эпоха, которую надо сохранить до ответа API.
@@ -136,56 +138,105 @@ pub fn save_pack(paths: &ProxyPaths, pack: &str) -> std::io::Result<String> {
     Ok(id)
 }
 
-pub fn merge_packs(server: Option<&str>, local: &str) -> String {
-    let mut lines = Vec::new();
-    if let Some(server) = server {
-        unpack_into(server, &mut lines);
+/// A v1 message stays opaque. No list markers or indentation are interpreted.
+pub fn opaque(pack: &str) -> Option<Block> {
+    let pack = pack.trim();
+    let body = pack
+        .strip_prefix(dialogue::OPEN)
+        .or_else(|| pack.strip_prefix(PACK_OPEN))?
+        .strip_suffix(PACK_CLOSE)?
+        .trim();
+    if body.is_empty() {
+        return None;
     }
-    unpack_into(local, &mut lines);
-    pack_wrap(lines)
+    Some(Block::new(
+        format!("v1:{}", pack_id(pack)),
+        Kind::Legacy,
+        body.to_owned(),
+    ))
+}
+
+/// Closed user/answer pairs are indivisible. A retained constraint can refer to
+/// the answer below it, and an isolated answer can invert the user's request.
+pub fn focused_local(blocks: Vec<Block>, query: &str) -> Vec<Block> {
+    let mut pairs: Vec<Block> = Vec::new();
+    for b in blocks {
+        if b.kind == Kind::Answer
+            && let Some(prev) = pairs.last_mut().filter(|p| p.kind == Kind::User)
+        {
+            prev.text.push('\n');
+            prev.text.push_str(&b.text);
+            prev.required |= b.required;
+            prev.kind = Kind::Step;
+        } else {
+            pairs.push(b);
+        }
+    }
+    let wanted = dialogue::terms(query);
+    let route = dialogue::need(query, 1);
+    // Keep chronological order even when the most useful fact is an earlier one.
+    pairs.retain(|b| {
+        b.required
+            || (matches!(route, dialogue::Need::Hybrid | dialogue::Need::Exact)
+                && !dialogue::terms(&b.text).is_disjoint(&wanted))
+    });
+    pairs
+}
+
+pub fn merge_packs(
+    mut server: Vec<Block>,
+    local: Vec<Block>,
+    cap: usize,
+) -> Option<(String, dialogue::Cost)> {
+    server.extend(local);
+    for b in &mut server {
+        b.text = masked_pack(std::mem::take(&mut b.text));
+    }
+    let (selected, cost) = dialogue::select(server, cap);
+    if cost.required_overflow || selected.is_empty() {
+        return None;
+    }
+    let pack = masked_pack(dialogue::render(&selected));
+    if pack.len() > cap || pack.len() != cost.total {
+        return None;
+    }
+    Some((pack, cost))
 }
 
 fn masked_pack(text: String) -> String {
     zam_secrets::mask_flags(&zam_secrets::mask_text(&text))
 }
 
-fn pack_wrap(lines: Vec<String>) -> String {
-    masked_pack(format!("{PACK_OPEN}\n{}\n{PACK_CLOSE}", lines.join("\n")))
-}
-
 fn clip(text: &str) -> String {
-    let text = text.trim();
-    if text.len() <= RESULT_EDGE * 2 {
-        return text.to_string();
-    }
-    let head = &text[..text.floor_char_boundary(RESULT_EDGE)];
-    let tail = &text[text.ceil_char_boundary(text.len() - RESULT_EDGE)..];
-    let omitted = text.len() - head.len() - tail.len();
-    format!("{head} […пропущено {omitted} байт…] {tail}")
+    dialogue::observation(text.trim(), RESULT_EDGE)
 }
 
-fn add(lines: &mut Vec<String>, line: String) {
-    if !lines.contains(&line) {
-        lines.push(line);
-    }
+fn add(lines: &mut Vec<Block>, kind: Kind, line: String) {
+    let mut b = Block::new(format!("local:{}", lines.len()), kind, line);
+    b.required = kind == Kind::Observation || (kind == Kind::User && dialogue::constraint(&b.text));
+    lines.push(b);
 }
 
-fn unpack_into(text: &str, lines: &mut Vec<String>) -> bool {
-    let Some(start) = text.find("<session-memory") else {
+fn unpack_into(text: &str, lines: &mut Vec<Block>) -> bool {
+    let Some(mut block) = opaque(text) else {
         return false;
     };
-    let Some(open_end) = text[start..].find('>').map(|n| start + n + 1) else {
-        return false;
-    };
-    let Some(end) = text[open_end..].find(PACK_CLOSE).map(|n| open_end + n) else {
-        return false;
-    };
-    for line in text[open_end..end].lines() {
-        if line.starts_with("- ") || line.starts_with("  ") {
-            add(lines, line.to_string());
-        }
-    }
+    // A previous summary can be the sole copy of a constraint after native compaction.
+    block.required = true;
+    lines.push(block);
     true
+}
+
+fn ordinary_user(text: &str) -> bool {
+    !text.is_empty()
+        && ![
+            "<system-reminder>",
+            "<hook_result>",
+            "<environment_context>",
+            "<turn_aborted>",
+        ]
+        .iter()
+        .any(|prefix| text.starts_with(prefix))
 }
 
 fn text_content(content: &Value) -> String {
@@ -207,7 +258,7 @@ fn text_content(content: &Value) -> String {
 
 #[derive(Default)]
 struct PackBuilder {
-    lines: Vec<String>,
+    lines: Vec<Block>,
     tools: Vec<String>,
     answer: String,
     results: Vec<(String, String)>,
@@ -218,6 +269,7 @@ impl PackBuilder {
         if !self.answer.trim().is_empty() {
             add(
                 &mut self.lines,
+                Kind::Answer,
                 format!(
                     "  вызовы: {}; итоговый ответ агента: {}",
                     if self.tools.is_empty() {
@@ -238,13 +290,18 @@ impl PackBuilder {
             };
             add(
                 &mut self.lines,
+                Kind::Observation,
                 format!(
                     "  вызовы: {}; {tag}; результаты вызовов:",
                     self.tools.join(", ")
                 ),
             );
             for (name, result) in &self.results {
-                add(&mut self.lines, format!("    [{name}] {}", clip(result)));
+                add(
+                    &mut self.lines,
+                    Kind::Observation,
+                    format!("    [{name}] {}", clip(result)),
+                );
             }
         }
     }
@@ -254,16 +311,26 @@ impl PackBuilder {
         self.tools.clear();
         self.answer.clear();
         self.results.clear();
-        add(&mut self.lines, format!("- Запрос пользователя: {text}"));
+        add(
+            &mut self.lines,
+            Kind::User,
+            format!("- Запрос пользователя: {text}"),
+        );
     }
 
-    fn finish(mut self) -> String {
+    fn finish(mut self) -> Vec<Block> {
         self.flush(false);
-        pack_wrap(self.lines)
+        if let Some(b) = self.lines.iter_mut().rev().find(|b| b.kind == Kind::User) {
+            b.required = true;
+        }
+        if let Some(b) = self.lines.last_mut() {
+            b.required = true;
+        }
+        self.lines
     }
 }
 
-fn build_anthropic(items: &[Value]) -> String {
+fn build_anthropic(items: &[Value]) -> Vec<Block> {
     let mut b = PackBuilder::default();
     let mut names = std::collections::HashMap::new();
     for message in items {
@@ -300,8 +367,7 @@ fn build_anthropic(items: &[Value]) -> String {
                                 continue;
                             }
                             let text = text.trim();
-                            if !text.is_empty()
-                                && !text.starts_with('<')
+                            if ordinary_user(text)
                                 && !text.starts_with("This session is being continued")
                             {
                                 b.request(text);
@@ -359,7 +425,7 @@ fn output_text(value: &Value) -> String {
     }
 }
 
-fn build_responses<F>(items: &[Value], mut resolve: F) -> String
+fn build_responses<F>(items: &[Value], mut resolve: F) -> Vec<Block>
 where
     F: FnMut(&str) -> Option<String>,
 {
@@ -383,7 +449,7 @@ where
             if unpack_into(text, &mut b.lines) {
                 continue;
             }
-            if !text.is_empty() && !text.starts_with('<') {
+            if ordinary_user(text) {
                 b.request(text);
             }
         } else if kind == "message" && role == Some("assistant") {
@@ -421,7 +487,7 @@ where
     b.finish()
 }
 
-fn build_chat(items: &[Value]) -> String {
+fn build_chat(items: &[Value]) -> Vec<Block> {
     let mut b = PackBuilder::default();
     let mut names = std::collections::HashMap::new();
     let mut previous_role = None;
@@ -454,8 +520,12 @@ fn build_chat(items: &[Value]) -> String {
                         continue;
                     }
                     let text = text.trim();
-                    if !text.is_empty() && !text.starts_with('<') {
-                        add(&mut b.lines, format!("- Запрос пользователя: {text}"));
+                    if ordinary_user(text) {
+                        add(
+                            &mut b.lines,
+                            Kind::User,
+                            format!("- Запрос пользователя: {text}"),
+                        );
                     }
                 }
             }
@@ -505,7 +575,7 @@ fn build_chat(items: &[Value]) -> String {
 
 /// Детерминированная локальная выжимка элементов истории. Серверный пакет предпочтительнее: эта
 /// выжимка дополняет его ещё не записанным последним ответом и служит запасным вариантом при сбое.
-pub fn build_pack<F>(agent: Agent, items: &[Value], resolve: F) -> String
+pub fn local_blocks<F>(agent: Agent, items: &[Value], resolve: F) -> Vec<Block>
 where
     F: FnMut(&str) -> Option<String>,
 {
@@ -516,8 +586,172 @@ where
     }
 }
 
+fn compact(blocks: Vec<Block>) -> Option<String> {
+    merge_packs(Vec::new(), blocks, dialogue::MAX_INSERT).map(|p| p.0)
+}
+
+#[cfg(test)]
+fn build_pack<F: FnMut(&str) -> Option<String>>(
+    agent: Agent,
+    items: &[Value],
+    resolve: F,
+) -> String {
+    compact(local_blocks(agent, items, resolve)).unwrap()
+}
+
 fn as_array<'a>(body: &'a Value, key: &str) -> Option<&'a Vec<Value>> {
     body.get(key).and_then(Value::as_array)
+}
+
+pub fn query(body: &Value) -> String {
+    let last = as_array(body, "input")
+        .or_else(|| as_array(body, "messages"))
+        .and_then(|a| a.iter().rev().find(|m| m["role"] == "user"));
+    let text = last
+        .map(|m| text_content(&m["content"]))
+        .unwrap_or_default();
+    masked_pack(dialogue::search_text(&text, 512))
+}
+
+/// This policy is only a conservative transport bound. Provider usage remains authoritative.
+pub fn within_window(body: &Value, window: Option<usize>) -> bool {
+    window.is_none_or(|w| window_cost(body, w) <= w)
+}
+
+/// Cache reads are cheaper than recomputing a changing summary. Break a prefix
+/// voluntarily only when a whole insertion budget can be retired and the new
+/// representation costs at most half the old one. Use wire bytes, not a claim
+/// about provider-specific billing. The final body is checked after escaping.
+pub fn worth_replacing(dropped: &[Value], pack: &str, pressure: bool) -> bool {
+    // A summary cannot express a change of authority, native compaction,
+    // multimodal input, or an unfinished batch of calls.
+    let mut pending = std::collections::BTreeSet::new();
+    for m in dropped {
+        if matches!(m["role"].as_str(), Some("developer" | "system"))
+            || m["type"] == "compaction"
+            || m["content"]
+                .as_array()
+                .is_some_and(|a| a.iter().any(|b| b.get("text").is_none()))
+        {
+            return false;
+        }
+        if let Some(calls) = m["tool_calls"].as_array() {
+            for call in calls {
+                let Some(id) = call["id"].as_str() else {
+                    return false;
+                };
+                pending.insert(id);
+            }
+        }
+        if matches!(
+            m["type"].as_str(),
+            Some("function_call" | "custom_tool_call" | "local_shell_call")
+        ) {
+            let Some(id) = m["call_id"].as_str() else {
+                return false;
+            };
+            pending.insert(id);
+        } else if m["role"] == "tool"
+            || m["type"]
+                .as_str()
+                .is_some_and(|s| s.ends_with("_call_output"))
+        {
+            let Some(id) = m["tool_call_id"].as_str().or_else(|| m["call_id"].as_str()) else {
+                return false;
+            };
+            if !pending.remove(id) {
+                return false;
+            }
+        }
+    }
+    if !pending.is_empty() {
+        return false;
+    }
+    let Ok(before) = serde_json::to_vec(dropped) else {
+        return false;
+    };
+    let Ok(after) = serde_json::to_vec(pack) else {
+        return false;
+    };
+    let new = after.len().saturating_add(64);
+    new < before.len()
+        && (pressure || (before.len() >= dialogue::MAX_INSERT && new <= before.len() / 2))
+}
+
+/// Remove only exact visible pairs, once each, from the *insertion*. Recovered
+/// history, tool results, cancelled constraints and external evidence have no
+/// matching key. Do not treat text in a tool result as a user message.
+pub fn delta_blocks(body: &Value, mut blocks: Vec<Block>) -> (Vec<Block>, usize) {
+    let Some(items) = as_array(body, "input").or_else(|| as_array(body, "messages")) else {
+        return (blocks, 0);
+    };
+    let mut visible = std::collections::BTreeMap::new();
+    let mut question = None;
+    for item in items {
+        let is_message = item.get("type").is_none_or(|t| t == "message");
+        if is_message && item["role"] == "user" {
+            let text = super::history::strip_reminders(&text_content(&item["content"]));
+            if !text.is_empty() {
+                question = Some(text);
+            }
+        } else if is_message && item["role"] == "assistant" {
+            if let Some(q) = question.take()
+                && item
+                    .get("tool_calls")
+                    .is_none_or(|v| v.is_null() || v.as_array().is_some_and(Vec::is_empty))
+            {
+                let answer = text_content(&item["content"]);
+                if !answer.is_empty() {
+                    *visible
+                        .entry(dialogue::pair_sha256(&q, &answer))
+                        .or_insert(0usize) += 1;
+                }
+            }
+        } else if item["type"] != "reasoning" {
+            question = None;
+        }
+    }
+    let before = blocks.len();
+    blocks.retain(|b| {
+        if b.kind == Kind::Step
+            && !b.stale
+            && b.status.as_deref() == Some("answered")
+            && let Some(n) = b.pair_sha256.as_ref().and_then(|k| visible.get_mut(k))
+            && *n > 0
+        {
+            *n -= 1;
+            return false;
+        }
+        true
+    });
+    let duplicates = before - blocks.len();
+    (blocks, duplicates)
+}
+
+fn window_cost(body: &Value, window: usize) -> usize {
+    let reserve = ["max_output_tokens", "max_completion_tokens", "max_tokens"]
+        .iter()
+        .filter_map(|k| body[*k].as_u64())
+        .max()
+        .unwrap_or(4096);
+    let size = serde_json::to_vec(body).map_or(usize::MAX, |v| v.len());
+    size.saturating_add(reserve as usize)
+        .saturating_add(window / 20)
+}
+
+/// Keep fixed fields and the entire current turn in the estimate. The real
+/// serialized body is checked once again after escaping the inserted text.
+pub fn remaining(agent: Agent, body: &Value, info: &ReqInfo, window: usize) -> usize {
+    let Some(base) = rewrite(agent, body, info, None, |_| {
+        Some(FetchedPack {
+            pack: String::new(),
+            through_seq: 0,
+            preserve_prefix: false,
+        })
+    }) else {
+        return 0;
+    };
+    window.saturating_sub(window_cost(&base.body, window))
 }
 
 fn prompt_message(message: &Value) -> bool {
@@ -626,6 +860,7 @@ where
                 turn_key,
                 pack: String::new(),
                 through_seq: 0,
+                preserve_prefix: false,
                 disabled: false,
             }
         }
@@ -635,6 +870,7 @@ where
         let fetched = fetch(&dropped)?;
         epoch.pack = fetched.pack;
         epoch.through_seq = fetched.through_seq;
+        epoch.preserve_prefix = fetched.preserve_prefix;
     }
     let anchor = epoch.anchor;
     let mut user = messages[anchor].clone();
@@ -736,8 +972,22 @@ where
                 turn_key,
                 pack: String::new(),
                 through_seq: 0,
+                preserve_prefix: false,
                 disabled: false,
             }
+        }
+        _ => return None,
+    };
+    let anchor = epoch.anchor;
+    let mut user = items[anchor].clone();
+    // Validate before fetching or committing an epoch. Unknown input shapes pass through.
+    if user["type"] != "message" {
+        return None;
+    }
+    let original = match &user["content"] {
+        Value::String(_) => text_blocks(&user["content"], "input_text"),
+        Value::Array(parts) if !parts.is_empty() && parts.iter().all(Value::is_object) => {
+            parts.clone()
         }
         _ => return None,
     };
@@ -745,18 +995,17 @@ where
         let fetched = fetch(&dropped)?;
         epoch.pack = fetched.pack;
         epoch.through_seq = fetched.through_seq;
+        epoch.preserve_prefix = fetched.preserve_prefix;
     }
-    let anchor = epoch.anchor;
-    let mut user = items[anchor].clone();
     let mut content = vec![json!({"type":"input_text","text":epoch.pack})];
-    content.extend(
-        user.get("content")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default(),
-    );
+    content.extend(original);
     user["content"] = Value::Array(content);
-    let mut rewritten = items[..epoch.head_n].to_vec();
+    let mut rewritten = items[..if epoch.preserve_prefix {
+        anchor
+    } else {
+        epoch.head_n
+    }]
+        .to_vec();
     rewritten.push(user);
     rewritten.extend_from_slice(&items[anchor + 1..]);
     let mut out = body.clone();
@@ -800,6 +1049,7 @@ where
         anchor -= 1;
     }
     let fresh = prior.is_none() && info.turn_start && anchor > first_assistant;
+    let user_anchor = anchor;
     let continuation = fresh
         && previous.is_some_and(|e| {
             e.head_sha256 == head_sha256 && e.turn_key == turn_key && e.head_n == first_assistant
@@ -832,6 +1082,7 @@ where
                 turn_key,
                 pack: String::new(),
                 through_seq: 0,
+                preserve_prefix: false,
                 disabled: false,
             }
         }
@@ -841,11 +1092,19 @@ where
         let fetched = fetch(&dropped)?;
         epoch.pack = fetched.pack;
         epoch.through_seq = fetched.through_seq;
+        epoch.preserve_prefix = fetched.preserve_prefix;
     }
-    let mut rewritten: Vec<Value> = messages[..epoch.head_n]
+    if epoch.preserve_prefix && fresh {
+        epoch.anchor = user_anchor;
+    }
+    let mut rewritten: Vec<Value> = messages[..if epoch.preserve_prefix {
+        epoch.anchor
+    } else {
+        epoch.head_n
+    }]
         .iter()
         .enumerate()
-        .filter(|(index, _)| *index != first_user)
+        .filter(|(index, _)| epoch.preserve_prefix || *index != first_user)
         .map(|(_, message)| message.clone())
         .collect();
     rewritten.push(json!({"role":"user","content":epoch.pack}));
@@ -941,7 +1200,7 @@ where
                     messages.pop();
                 }
             }
-            let pack = build_anthropic(&messages);
+            let pack = compact(build_anthropic(&messages))?;
             let text = format!(
                 "<analysis>Сводка собрана памятью zam из записи сессии.</analysis>\n<summary>\n{pack}\n</summary>"
             );
@@ -971,7 +1230,7 @@ where
             if items.is_empty() {
                 return None;
             }
-            let pack = build_responses(&items[..items.len() - 1], resolve);
+            let pack = compact(build_responses(&items[..items.len() - 1], resolve))?;
             let id = pack_id(&pack);
             let response_id = format!("resp_zam_{id}");
             let marker = format!("{ZAM_PACK}{id}");
@@ -1004,7 +1263,7 @@ where
                 .iter()
                 .position(|m| m.get("role").and_then(Value::as_str) == Some("user"))
                 .unwrap_or(first_assistant);
-            let pack = build_chat(&messages[first_user..messages.len() - 1]);
+            let pack = compact(build_chat(&messages[first_user..messages.len() - 1]))?;
             let id = format!("zam-{}", pack_id(&pack));
             let created = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -1077,15 +1336,132 @@ mod tests {
     }
 
     #[test]
+    fn prefix_delta_only_consumes_complete_visible_pairs() {
+        let body = json!({"messages":[
+            {"role":"user","content":"read"},
+            {"role":"tool","content":"ok"},
+            {"role":"user","content":"only preview"},
+            {"role":"assistant","content":"ok"},
+            {"role":"user","content":"next"}
+        ]});
+        let mut b = Block::new("step:1".into(), Kind::Step, "history".into());
+        b.pair_sha256 = Some(dialogue::pair_sha256("only preview", "ok"));
+        b.status = Some("answered".into());
+        let mut tool = b.clone();
+        tool.pair_sha256 = Some(dialogue::pair_sha256("read", "ok"));
+        let mut warning = b.clone();
+        warning.kind = Kind::Warning;
+        let mut pending = b.clone();
+        pending.status = Some("pending".into());
+        let expected = vec![b.clone(), tool, warning, pending];
+        let mut blocks = expected.clone();
+        blocks.insert(0, b);
+        assert_eq!(delta_blocks(&body, blocks), (expected, 1));
+        assert_ne!(
+            dialogue::pair_sha256("ab", "c"),
+            dialogue::pair_sha256("a", "bc")
+        );
+    }
+
+    #[test]
+    fn appended_memory_keeps_prefix_and_continuation() {
+        let fetch = || {
+            Some(FetchedPack {
+                pack: "delta".into(),
+                through_seq: 2,
+                preserve_prefix: true,
+            })
+        };
+        let body = kimi_body(false);
+        let first = rewrite(
+            Agent::Kimi,
+            &body,
+            &kimi_info(&body, "turn_start"),
+            None,
+            |_| fetch(),
+        )
+        .unwrap();
+        let more = kimi_body(true);
+        let next = rewrite(
+            Agent::Kimi,
+            &more,
+            &kimi_info(&more, "tool_results"),
+            Some(&first.epoch),
+            |_| panic!(),
+        )
+        .unwrap();
+        let before = body["messages"].as_array().unwrap();
+        let inserted = first.body["messages"].as_array().unwrap();
+        assert_eq!(inserted[..7], before[..7]);
+        assert_eq!(inserted[7]["content"], "delta");
+        assert_eq!(inserted[8], before[7]);
+        let requested = next.body["messages"].as_array().unwrap();
+        assert_eq!(&requested[..inserted.len()], inserted);
+        assert_eq!(requested[10], more["messages"][9]);
+        let codex = json!({"input":[
+            {"type":"message","role":"user","content":"first"},
+            {"type":"message","role":"assistant","content":"ok"},
+            {"type":"message","role":"user","content":"next"}
+        ]});
+        let headers = [(
+            "x-codex-turn-metadata",
+            json!({"session_id":"s","turn_id":"t","request_kind":"turn"}).to_string(),
+        )];
+        let result = rewrite(
+            Agent::Codex,
+            &codex,
+            &info(Agent::Codex, &headers, &codex),
+            None,
+            |_| fetch(),
+        )
+        .unwrap();
+        assert_eq!(result.body["input"][0], codex["input"][0]);
+        assert_eq!(result.body["input"][1], codex["input"][1]);
+        assert_eq!(result.body["input"][2]["content"][0]["text"], "delta");
+        assert_eq!(result.body["input"][2]["content"][1]["text"], "next");
+    }
+
+    #[test]
+    fn compression_requires_material_gain_or_window_pressure() {
+        let small = [json!({"role":"assistant","content":"a".repeat(200)})];
+        assert!(!worth_replacing(&small, "x", false));
+        assert!(worth_replacing(&small, "x", true));
+        assert!(!worth_replacing(&small, &"x".repeat(300), true));
+        let large = json!({"role":"assistant","content":"z".repeat(20000)});
+        assert!(worth_replacing(
+            std::slice::from_ref(&large),
+            "short",
+            false
+        ));
+        assert!(!worth_replacing(
+            std::slice::from_ref(&large),
+            &"z".repeat(11000),
+            false
+        ));
+        for unsafe_item in [
+            json!({"role":"developer"}),
+            json!({"type":"function_call","call_id":"c"}),
+            json!({"role":"user","content":[{"type":"image"}]}),
+        ] {
+            assert!(!worth_replacing(
+                &[large.clone(), unsafe_item],
+                "short",
+                true
+            ));
+        }
+    }
+
+    #[test]
     fn kimi_epoch_stable_and_keeps_current_turn() {
         let body = kimi_body(false);
         let info = kimi_info(&body, "turn_start");
         let first = rewrite(Agent::Kimi, &body, &info, None, |dropped| {
-            let local = build_chat(dropped);
+            let local = compact(build_chat(dropped)).unwrap();
             assert!(local.contains("Запрос пользователя: первый запрос"));
             Some(FetchedPack {
                 pack: local,
                 through_seq: 7,
+                preserve_prefix: false,
             })
         })
         .unwrap();
@@ -1132,6 +1508,7 @@ mod tests {
             Some(FetchedPack {
                 pack: "<session-memory version=\"1\">\n- Прежняя работа\n</session-memory>".into(),
                 through_seq: 3,
+                preserve_prefix: false,
             })
         })
         .unwrap();
@@ -1146,11 +1523,12 @@ mod tests {
         let info = kimi_info(&body, "turn_start");
         let next = rewrite(Agent::Kimi, &body, &info, Some(&first.epoch), |dropped| {
             assert!(dropped.iter().any(|m| m["content"] == "задача выполнена"));
-            let local = build_chat(dropped);
+            let local = compact(build_chat(dropped)).unwrap();
             assert!(local.contains("Запрос пользователя: первый запрос"));
             Some(FetchedPack {
                 pack: local,
                 through_seq: 6,
+                preserve_prefix: false,
             })
         })
         .unwrap();
@@ -1191,6 +1569,70 @@ mod tests {
     }
 
     #[test]
+    fn responses_preserves_current_content_and_tail() {
+        let headers = [(
+            "x-codex-turn-metadata",
+            json!({"session_id":"s","turn_id":"t","request_kind":"turn"}).to_string(),
+        )];
+        for content in [
+            json!("новый\r\n<>&🙂"),
+            json!([{"type":"input_text","text":"новый"}]),
+            json!([{"type":"input_text","text":"описание"},{"type":"input_image","image_url":"test"}]),
+            json!(23),
+            Value::Null,
+            json!({}),
+        ] {
+            let mut body = json!({"metadata":{"key":"val"},"input":[
+                {"type":"message","role":"user","content":"исходный"},
+                {"type":"message","role":"assistant","content":"ответ"},
+                {"type":"message","role":"user","content":content}]});
+            let expected = text_blocks(&content, "input_text");
+            let run = |body: &Value, epoch: Option<&Epoch>| {
+                rewrite(
+                    Agent::Codex,
+                    body,
+                    &info(Agent::Codex, &headers, body),
+                    epoch,
+                    |_| {
+                        assert!(epoch.is_none() && !expected.is_empty());
+                        Some(FetchedPack {
+                            pack: "история".into(),
+                            through_seq: 7,
+                            preserve_prefix: false,
+                        })
+                    },
+                )
+            };
+            let result = run(&body, None);
+            if expected.is_empty() {
+                assert!(result.is_none());
+                continue;
+            }
+            let first = result.unwrap();
+            let wire: Value =
+                serde_json::from_slice(&serde_json::to_vec(&first.body).unwrap()).unwrap();
+            assert_eq!(wire["metadata"], body["metadata"]);
+            assert_eq!(wire["input"].as_array().unwrap().len(), 2);
+            assert_eq!(
+                &wire["input"][1]["content"].as_array().unwrap()[1..],
+                expected
+            );
+            body["input"].as_array_mut().unwrap().extend([
+                json!({"type":"function_call","call_id":"c"}),
+                json!({"type":"function_call_output","call_id":"c","output":"ok"}),
+            ]);
+            let later = run(&body, Some(&first.epoch)).unwrap();
+            assert_eq!(
+                &later.body["input"].as_array().unwrap()[2..],
+                &body["input"].as_array().unwrap()[3..]
+            );
+            assert_eq!(later.body["input"][1], wire["input"][1]);
+            body["input"][2].as_object_mut().unwrap().remove("type");
+            assert!(run(&body, Some(&first.epoch)).is_none());
+        }
+    }
+
+    #[test]
     fn codex_epoch_and_marker_restore() {
         let body = json!({"model":"gpt","input":[
             {"type":"message","role":"user","content":[{"type":"input_text","text":"первый"}]},
@@ -1209,6 +1651,7 @@ mod tests {
             Some(FetchedPack {
                 pack: build_pack(Agent::Codex, &items[..items.len() - 1], |_| None),
                 through_seq: 0,
+                preserve_prefix: false,
             })
         })
         .unwrap();
@@ -1244,6 +1687,7 @@ mod tests {
             Some(FetchedPack {
                 pack: build_pack(Agent::Claude, dropped, |_| None),
                 through_seq: 0,
+                preserve_prefix: false,
             })
         })
         .unwrap();
@@ -1291,6 +1735,176 @@ mod tests {
     }
 
     #[test]
+    fn focus_retains_both_sides_of_an_earlier_match() {
+        let messages = [
+            json!({"role":"user","content":"storage migrations"}),
+            json!({"role":"assistant","content":"v7"}),
+            json!({"role":"user","content":"irrelevant"}),
+            json!({"role":"assistant","content":"unrelated answer"}),
+            json!({"role":"user","content":"не менять базу"}),
+            json!({"role":"assistant","content":"ok"}),
+        ];
+        let b = focused_local(build_chat(&messages), "storage");
+        let text = dialogue::render(&b);
+        assert!(text.contains("v7") && text.contains("не менять базу"));
+        assert!(!text.contains("unrelated"));
+        let pack = opaque(&text).unwrap();
+        assert_eq!(dialogue::render(&[pack]), text);
+    }
+
+    #[test]
+    fn replay_sessions_corpus() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../eval/sessions-corpus/transcripts");
+        let mut turns = 0;
+        let mut before = 0;
+        let mut after = 0;
+        let mut fallbacks = 0;
+        for name in [
+            "export-stream",
+            "flag-removal",
+            "keyset-index",
+            "keyset-outbox",
+            "token-refresh",
+        ] {
+            let input = std::fs::read_to_string(dir.join(format!("shop-{name}.jsonl"))).unwrap();
+            let mut prefix = Vec::new();
+            for line in input.lines() {
+                let item: Value = serde_json::from_str(line).unwrap();
+                if item["isSidechain"] == true {
+                    continue;
+                }
+                let msg = item["message"].clone();
+                if !prefix.is_empty()
+                    && msg["role"] == "user"
+                    && let Some(prompt) = msg["content"].as_str()
+                {
+                    // The next message has not been appended. Never expose a subsequent result.
+                    turns += 1;
+                    let raw = local_blocks(Agent::Claude, &prefix, |_| None);
+                    let focused = focused_local(raw.clone(), prompt);
+                    for block in raw.iter().filter(|b| b.required) {
+                        assert!(
+                            focused
+                                .iter()
+                                .any(|b| b.required && b.text.contains(&block.text))
+                        );
+                    }
+                    match (
+                        merge_packs(vec![], raw, dialogue::MAX_INSERT),
+                        merge_packs(vec![], focused, dialogue::MAX_INSERT),
+                    ) {
+                        (Some((a, _)), Some((b, _))) => {
+                            before += a.len();
+                            after += b.len();
+                            assert!(b.len() <= dialogue::MAX_INSERT);
+                        }
+                        _ => fallbacks += 1,
+                    }
+                }
+                prefix.push(msg);
+            }
+        }
+        assert!(turns >= 10);
+        println!(
+            "DIALOGUE_CORPUS turns={turns} before={before} after={after} fallbacks={fallbacks}"
+        );
+    }
+
+    #[test]
+    fn adaptive_prefix_sweep() {
+        for agent in [Agent::Codex, Agent::Kimi] {
+            for n in [3, 10, 32, 100, 500] {
+                let mut rows = Vec::new();
+                for i in 0..n {
+                    let request = match i {
+                        1 => "Только просмотр, без публикации".to_string(),
+                        2 => "Только новая метка OAK-82".to_string(),
+                        _ => format!("review item {i}"),
+                    };
+                    for (role, content) in [
+                        ("user", request),
+                        ("assistant", format!("item {i} {}", "data ".repeat(100))),
+                    ] {
+                        let mut row = json!({"role":role, "content":content});
+                        if agent == Agent::Codex {
+                            row["type"] = json!("message");
+                        }
+                        rows.push(row);
+                    }
+                }
+                let dropped = &rows[usize::from(agent == Agent::Codex)..];
+                let local = focused_local(local_blocks(agent, dropped, |_| None), "Продолжай");
+                let (pack, _) = merge_packs(Vec::new(), local, dialogue::MAX_INSERT).unwrap();
+                let replace = worth_replacing(dropped, &pack, false);
+                assert!(pack.contains("без публикации") && pack.contains("OAK-82"));
+                assert_eq!(replace, n >= 32);
+                println!(
+                    "PREFIX_PROBE {}",
+                    json!({
+                        "agent": if agent == Agent::Codex { "codex" } else { "kimi-code" },
+                        "pairs": n, "replace": replace, "before": serde_json::to_vec(dropped).unwrap().len(),
+                        "replacement": serde_json::to_vec(&pack).unwrap().len() + 64
+                    })
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn audit_dialog_growth() {
+        for n in [10, 100, 500] {
+            let rows=(0..n).flat_map(|i|[
+                json!({"type":"message","role":"user","content":format!("u{i}")}),
+                json!({"type":"message","role":"assistant","content":format!("a{i} {}", "data ".repeat(100))})
+            ]).collect::<Vec<_>>();
+            let (pack, cost) = merge_packs(
+                Vec::new(),
+                local_blocks(Agent::Codex, &rows, |_| None),
+                dialogue::MAX_INSERT,
+            )
+            .unwrap();
+            assert!(pack.contains(&format!("u{}", n - 1)));
+            assert_eq!(cost.total, pack.len());
+            assert!(cost.total <= dialogue::MAX_INSERT);
+            let focused = focused_local(local_blocks(Agent::Codex, &rows, |_| None), "новая тема");
+            let (filtered, _) = merge_packs(Vec::new(), focused, dialogue::MAX_INSERT).unwrap();
+            assert!(filtered.contains(&format!("u{}", n - 1)));
+            println!(
+                "DIALOGUE_PROBE {}",
+                json!({"n":n,"cost":cost,"pack":pack,"filtered":filtered})
+            );
+        }
+    }
+
+    #[test]
+    fn total_window_includes_schema_and_output() {
+        let body = json!({"tools":["a".repeat(900)],"input":"now","max_output_tokens":400});
+        assert!(!within_window(&body, Some(1300)));
+        assert!(within_window(&body, Some(1600)));
+        assert!(within_window(&body, None));
+    }
+
+    #[test]
+    fn whole_records_survive_without_indentation_parsing() {
+        let v1 = "<session-memory version=\"1\">\n## Решения\n- i:id заголовок\nтело\n| < | 🤞 |\n</session-memory>\nэкранировать\n</session-memory>";
+        let b = opaque(v1).unwrap();
+        let local = build_chat(&[
+            json!({"role":"user","content":"<a> новое"}),
+            json!({"role":"assistant","content":"ok"}),
+            json!({"role":"user","content":"<a> новое"}),
+        ]);
+        assert!(merge_packs(vec![b.clone()], local.clone(), 8).is_none());
+        let (pack, cost) = merge_packs(vec![b.clone(), b], local, 2048).unwrap();
+        assert_eq!(cost.duplicates, 1);
+        assert!(pack.contains("заголовок\nтело\n| < | 🤞 |"));
+        assert_eq!(pack.matches("</session-memory>").count(), 1);
+        assert_eq!(pack.matches("<a> новое").count(), 2);
+        assert!(!pack.contains("версия 3"));
+        assert!(opaque("<session-memory version=\"3\">x</session-memory>").is_none());
+    }
+
+    #[test]
     fn previous_pack_is_unfolded_not_nested() {
         let old =
             "<session-memory version=\"1\">\n- Запрос пользователя: старый\n</session-memory>";
@@ -1299,7 +1913,7 @@ mod tests {
             json!({"role":"user","content":"новый"}),
             json!({"role":"assistant","content":"ответ"}),
         ];
-        let pack = build_chat(&items);
+        let pack = compact(build_chat(&items)).unwrap();
         assert_eq!(pack.matches("<session-memory").count(), 1);
         assert!(pack.contains("старый"));
         assert!(pack.contains("новый"));
