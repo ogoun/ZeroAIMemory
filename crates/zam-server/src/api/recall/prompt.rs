@@ -139,10 +139,7 @@ pub(super) async fn prompt_sections(
 
 /// Первые [`zam_store::search::QUERY_MAX_CHARS`] символов промпта — запрос поиска подсказок.
 fn query_head(prompt: &str) -> String {
-    prompt
-        .chars()
-        .take(zam_store::search::QUERY_MAX_CHARS)
-        .collect()
+    zam_core::dialogue::search_text(prompt, zam_store::search::QUERY_MAX_CHARS)
 }
 
 /// Покрытие подсказок `prompt` без модели (M7.5 §8.3 п. 1): правило `rule`
@@ -217,7 +214,18 @@ async fn prompt_hints(
         "format": "json",
     });
     let area = req.area.as_deref();
-    let Some(v) = inner_search(st, p, headers, area, body, None, health, deadline).await? else {
+    let Some(v) = inner_search(
+        st,
+        p,
+        headers,
+        area,
+        body,
+        super::SearchPath::Prompt,
+        health,
+        deadline,
+    )
+    .await?
+    else {
         return Ok(Vec::new());
     };
     let min = prompt_min_score(st, &v);

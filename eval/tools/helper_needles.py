@@ -288,6 +288,59 @@ def summarize_controls(rows):
     }
 
 
+def attribute(n, m, tr):
+    """Trace v2. An unobserved event is never inferred from rank or a different source."""
+    m['metrics_version'] = 2
+    m['legacy_lost_at'] = m['lost_at']
+    ev = re.compile(n['evidence'], re.I)
+    wanted = sorted({ulid(x) for x in n['expect'] + n.get('also', [])})
+    tr = tr or {}
+    verdict = tr.get('verdict') or m.get('verdict')
+    paths = []
+    for source in wanted:
+        candidates = [c for c in tr.get('candidates', []) if ulid(c.get('id', '')) == source]
+        keys = {c['n'] for c in candidates}
+        ranked = [x for x in tr.get('ranked', []) if x['n'] in keys]
+        def match(field, same):
+            if tr.get(field) is None:
+                return None
+            return any(same(x) and ev.search(x['text']) for x in tr[field])
+        helper = match('previews', lambda x: x['n'] in keys)
+        visible = match('visible', lambda x: ulid(x['id']) == source)
+        reason = 'unknown'
+        if visible:
+            reason = 'visible'
+        elif 'candidates' in tr and not keys:
+            reason = 'missing'
+        elif keys and 'ranked' in tr and not ranked:
+            reason = 'extraction'
+        elif ranked and not any(ev.search(x.get('excerpt', '')) for x in ranked):
+            reason = 'range'
+        elif verdict in ('timeout', 'timed_out'):
+            reason = 'timeout'
+        elif visible is False and helper:
+            reason = 'rejected' if 'ordered' in tr and not keys.intersection(tr['ordered']) else 'final_cut'
+        elif visible is False and helper is False and tr.get('previews'):
+            reason = 'preview_or_direct'
+        elif visible is False:
+            reason = 'missing'
+        paths.append(dict(source=source, candidates=sorted(keys), ranked=[x['n'] for x in ranked],
+                          visible_to_helper=helper, visible_to_agent=visible, reason=reason,
+                          helper_stage='not_applicable' if tr.get('previews') == [] else
+                          ('unknown' if helper is None else 'observed')))
+    for key in ('visible_to_helper', 'visible_to_agent'):
+        values = [p[key] for p in paths]
+        m[key] = True if any(values) else (False if values and None not in values else None)
+    m['used_correctly'] = None  # Requires an independently evaluated continuation.
+    m['paths'] = paths
+    if m['visible_to_agent']:
+        m['lost_at'] = '—'
+    elif verdict in ('timeout', 'timed_out') and m['visible_to_agent'] is None:
+        m['lost_at'] = 'timeout'
+    else:
+        m['lost_at'] = ','.join(sorted({p['reason'] for p in paths})) or 'unknown'
+
+
 def restage(n, m, tr):
     """Стадии отбора по трассе (записи expect∪also; «ответ в выдержке» — выдержка такой записи с
     `evidence`) и стадия потери иголки; `m['needle']` уже посчитан. Зовётся и при `--rebuild`
@@ -323,6 +376,7 @@ def restage(n, m, tr):
         # вход модели — справочно: сильную выдержку сервер берёт и без показа модели
         chain = [s for s in STAGES if not (s == 'llm_in' and st.get('chosen'))]
         m['lost_at'] = next((STAGE_TITLE[s] for s in chain if st.get(s) is False), 'нет трассы')
+    attribute(n, m, tr)
 
 
 def summarize(meta, rows, controls=None):
@@ -403,6 +457,9 @@ def summarize(meta, rows, controls=None):
             'rerank_ok_share': (reranks.get('ok', 0) / sum(reranks.values())) if reranks else None,
             'rerank_ms_p50': pct([c['rerank_ms'] for c in calls if c.get('rerank') == 'ok'], 50),
             'rerank_ms_p95': pct([c['rerank_ms'] for c in calls if c.get('rerank') == 'ok'], 95),
+            'metrics_version': 2,
+            'visible_to_agent': sum(c.get('visible_to_agent') is True for c in calls),
+            'visibility_unknown': sum(c.get('visible_to_agent') is None for c in calls),
             'lost_at': lost}
     # разрезы по форме запроса и виду записи
     cut = {}
@@ -494,7 +551,7 @@ def report_md(s, rows):
         sr = r.get('search') or {}
         pr = r.get('prompt') or {}
         dp = '; '.join(f"{c['outcome']}·{c['brief_pos_any'] or ('В' if c.get('in_attention') else '—')}·"
-                       f"{'да' if c['evidence_in_brief'] else 'нет'}·{c['lost_at']}"
+                       f"{'да' if c['evidence_in_brief'] else 'нет'}·{c.get('legacy_lost_at','?')}→{c['lost_at']}"
                        for c in r.get('deep', [])) or '—'
         L.append(f"| {r['id']} | {r['kind']} | {r['record']} | {'да' if r['present'] else 'нет'} | "
                  f"{sr.get('rank') or '—'} | {pr.get('pos_any') or '—'} | {dp} |")

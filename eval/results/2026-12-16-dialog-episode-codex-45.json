@@ -1,0 +1,1078 @@
+{
+  "synthetic": true,
+  "agent": "codex",
+  "client": {
+    "version": "codex-cli 0.177.3",
+    "model": "gpt-6.3-astra"
+  },
+  "build": {
+    "cli": "906b9cafcb4a861dbbc00a1a746bef1982d967893ffb53997513c4f3c801eeaa",
+    "server": "b36423620c81694dbf546c6b7d977cb5d3aabf610128b3828ac758967d168889",
+    "driver": "0e41edac7a2ca8cfcad347cb3cbd8bc691bbbc4b678486294bf65b3b794e5873"
+  },
+  "workflow": "10d5dfc1e1f75cd8810fd990de7e5c0d44bff259621c4b35959cbfd89c631262",
+  "trials": {
+    "festival": "7f248164fb72379cbdc10f9e5a14e038e39f528b9388231caf0d147dd210a431",
+    "transfer": "c1a2a7af334b227311d87ed0b40bf12846edf98243c9bc117cef808a0cc149f5",
+    "migration": "08a56d5edab2fb6b2bb83226adcf3b2502c5b366aa44aae62241b916d5ec5cd3",
+    "detour4": "50a32c5efb5363e3107fdbcf008f2a5d08e55c720117afecdeef370024f39b2d",
+    "roster": "8c0b321695d2cc664b346b53f19ca171e5e3c0cb4874c1157edf20a5c16cd402",
+    "freight": "fcc2fc4db5d102b74fe9f702aa5fc5e89b0d804ed6cbdb6d5953f12137d18ed6",
+    "venue": "e815be1f75d3f685d82ab00e078021c19fae2dd381548e9142556453a4dcfd2b",
+    "edition": "ad38dac92d82e8ad6fa7631e6b9d1c2d3a21dff982750edcf19d313b5e71cd46",
+    "permits": "5d91b090c03653149a369210ff7a4dc5cea3f1ccb84422038a00277470500c45"
+  },
+  "full_includes_setup": true,
+  "overall": {
+    "measured": {
+      "normal": {
+        "input_fresh": 43542,
+        "cache_read": 3394830,
+        "cache_write": 0,
+        "output": 1480,
+        "input": 3438372,
+        "total": 3439852,
+        "turns": 222,
+        "exact": 221,
+        "probes": 98,
+        "solved": 97,
+        "abstained": 0,
+        "independent_fresh": 744,
+        "independent_count": 24,
+        "return_fresh": 180,
+        "return_count": 4
+      },
+      "clean": {
+        "input_fresh": 98659,
+        "cache_read": 3009244,
+        "cache_write": 0,
+        "output": 1481,
+        "input": 3107903,
+        "total": 3109384,
+        "turns": 222,
+        "exact": 222,
+        "probes": 98,
+        "solved": 98,
+        "abstained": 0,
+        "independent_fresh": 13798,
+        "independent_count": 24,
+        "return_fresh": 252,
+        "return_count": 4
+      }
+    },
+    "delta_percent": {
+      "input": -9.61,
+      "input_fresh": 126.58,
+      "total": -9.61
+    },
+    "counts": {
+      "gained": 1,
+      "lost": 0,
+      "both_wrong": 0,
+      "unverified": 4,
+      "missing": 0,
+      "changed": 0,
+      "formats": 2,
+      "extra_sources": 371,
+      "neighbors": 892,
+      "checked": 118,
+      "skipped": 0
+    },
+    "full": {
+      "normal": {
+        "input_fresh": 100104,
+        "cache_read": 3582222,
+        "cache_write": 0,
+        "output": 1570,
+        "turns": 240,
+        "input": 3682326,
+        "sessions": 18,
+        "solved": 97,
+        "probes": 98,
+        "completed": 17,
+        "total": 3683896,
+        "per_completion": {
+          "input": 216607.41,
+          "input_fresh": 5888.47,
+          "total": 216699.76
+        }
+      },
+      "clean": {
+        "input_fresh": 161877,
+        "cache_read": 3189980,
+        "cache_write": 0,
+        "output": 1571,
+        "turns": 240,
+        "input": 3351857,
+        "sessions": 18,
+        "solved": 98,
+        "probes": 98,
+        "completed": 18,
+        "total": 3353428,
+        "per_completion": {
+          "input": 186214.28,
+          "input_fresh": 8993.17,
+          "total": 186301.56
+        }
+      }
+    },
+    "measured_checks": {
+      "more_correct": true,
+      "fewer_input": true,
+      "fewer_uncached": false
+    },
+    "empty_detours": false,
+    "cheaper_per_completion": {
+      "input": true,
+      "input_fresh": false,
+      "total": true
+    }
+  },
+  "scenes": {
+    "festival": {
+      "measured": {
+        "normal": {
+          "input_fresh": 5404,
+          "cache_read": 495696,
+          "cache_write": 0,
+          "output": 212,
+          "input": 501100,
+          "total": 501312,
+          "turns": 32,
+          "exact": 32,
+          "probes": 16,
+          "solved": 16,
+          "abstained": 0,
+          "independent_fresh": 58,
+          "independent_count": 2,
+          "return_fresh": 0,
+          "return_count": 0
+        },
+        "clean": {
+          "input_fresh": 9468,
+          "cache_read": 439626,
+          "cache_write": 0,
+          "output": 212,
+          "input": 449094,
+          "total": 449306,
+          "turns": 32,
+          "exact": 32,
+          "probes": 16,
+          "solved": 16,
+          "abstained": 0,
+          "independent_fresh": 180,
+          "independent_count": 2,
+          "return_fresh": 0,
+          "return_count": 0
+        }
+      },
+      "delta_percent": {
+        "input": -10.38,
+        "input_fresh": 75.2,
+        "total": -10.37
+      },
+      "counts": {
+        "gained": 0,
+        "lost": 0,
+        "both_wrong": 0,
+        "unverified": 0,
+        "missing": 0,
+        "changed": 0,
+        "formats": 0,
+        "extra_sources": 120,
+        "neighbors": 0,
+        "checked": 18,
+        "skipped": 0
+      },
+      "full": {
+        "normal": {
+          "input_fresh": 10006,
+          "cache_read": 518224,
+          "cache_write": 0,
+          "output": 222,
+          "turns": 34,
+          "input": 528230,
+          "sessions": 2,
+          "solved": 16,
+          "probes": 16,
+          "completed": 2,
+          "total": 528452,
+          "per_completion": {
+            "input": 264115.0,
+            "input_fresh": 5003.0,
+            "total": 264226.0
+          }
+        },
+        "clean": {
+          "input_fresh": 26870,
+          "cache_read": 449354,
+          "cache_write": 0,
+          "output": 222,
+          "turns": 34,
+          "input": 476224,
+          "sessions": 2,
+          "solved": 16,
+          "probes": 16,
+          "completed": 2,
+          "total": 476446,
+          "per_completion": {
+            "input": 238112.0,
+            "input_fresh": 13435.0,
+            "total": 238223.0
+          }
+        }
+      },
+      "measured_checks": {
+        "more_correct": false,
+        "fewer_input": true,
+        "fewer_uncached": false
+      },
+      "empty_detours": true,
+      "cheaper_per_completion": {
+        "input": true,
+        "input_fresh": false,
+        "total": true
+      }
+    },
+    "transfer": {
+      "measured": {
+        "normal": {
+          "input_fresh": 4842,
+          "cache_read": 489974,
+          "cache_write": 0,
+          "output": 196,
+          "input": 494816,
+          "total": 495012,
+          "turns": 32,
+          "exact": 32,
+          "probes": 16,
+          "solved": 16,
+          "abstained": 0,
+          "independent_fresh": 60,
+          "independent_count": 2,
+          "return_fresh": 0,
+          "return_count": 0
+        },
+        "clean": {
+          "input_fresh": 8266,
+          "cache_read": 434013,
+          "cache_write": 0,
+          "output": 210,
+          "input": 442279,
+          "total": 442489,
+          "turns": 32,
+          "exact": 32,
+          "probes": 16,
+          "solved": 16,
+          "abstained": 0,
+          "independent_fresh": 810,
+          "independent_count": 2,
+          "return_fresh": 0,
+          "return_count": 0
+        }
+      },
+      "delta_percent": {
+        "input": -10.62,
+        "input_fresh": 70.71,
+        "total": -10.61
+      },
+      "counts": {
+        "gained": 0,
+        "lost": 0,
+        "both_wrong": 0,
+        "unverified": 0,
+        "missing": 0,
+        "changed": 0,
+        "formats": 0,
+        "extra_sources": 25,
+        "neighbors": 0,
+        "checked": 18,
+        "skipped": 0
+      },
+      "full": {
+        "normal": {
+          "input_fresh": 12486,
+          "cache_read": 509430,
+          "cache_write": 0,
+          "output": 206,
+          "turns": 34,
+          "input": 521916,
+          "sessions": 2,
+          "solved": 16,
+          "probes": 16,
+          "completed": 2,
+          "total": 522122,
+          "per_completion": {
+            "input": 260958.0,
+            "input_fresh": 6243.0,
+            "total": 261061.0
+          }
+        },
+        "clean": {
+          "input_fresh": 12838,
+          "cache_read": 456541,
+          "cache_write": 0,
+          "output": 220,
+          "turns": 34,
+          "input": 469379,
+          "sessions": 2,
+          "solved": 16,
+          "probes": 16,
+          "completed": 2,
+          "total": 469599,
+          "per_completion": {
+            "input": 234689.5,
+            "input_fresh": 6419.0,
+            "total": 234799.5
+          }
+        }
+      },
+      "measured_checks": {
+        "more_correct": false,
+        "fewer_input": true,
+        "fewer_uncached": false
+      },
+      "empty_detours": true,
+      "cheaper_per_completion": {
+        "input": true,
+        "input_fresh": false,
+        "total": true
+      }
+    },
+    "migration": {
+      "measured": {
+        "normal": {
+          "input_fresh": 5296,
+          "cache_read": 456734,
+          "cache_write": 0,
+          "output": 224,
+          "input": 462030,
+          "total": 462254,
+          "turns": 30,
+          "exact": 29,
+          "probes": 16,
+          "solved": 15,
+          "abstained": 0,
+          "independent_fresh": 62,
+          "independent_count": 2,
+          "return_fresh": 98,
+          "return_count": 2
+        },
+        "clean": {
+          "input_fresh": 6522,
+          "cache_read": 407126,
+          "cache_write": 0,
+          "output": 196,
+          "input": 413648,
+          "total": 413844,
+          "turns": 30,
+          "exact": 30,
+          "probes": 16,
+          "solved": 16,
+          "abstained": 0,
+          "independent_fresh": 184,
+          "independent_count": 2,
+          "return_fresh": 170,
+          "return_count": 2
+        }
+      },
+      "delta_percent": {
+        "input": -10.47,
+        "input_fresh": 23.15,
+        "total": -10.47
+      },
+      "counts": {
+        "gained": 1,
+        "lost": 0,
+        "both_wrong": 0,
+        "unverified": 0,
+        "missing": 0,
+        "changed": 0,
+        "formats": 2,
+        "extra_sources": 0,
+        "neighbors": 0,
+        "checked": 18,
+        "skipped": 0
+      },
+      "full": {
+        "normal": {
+          "input_fresh": 12966,
+          "cache_read": 476190,
+          "cache_write": 0,
+          "output": 234,
+          "turns": 32,
+          "input": 489156,
+          "sessions": 2,
+          "solved": 15,
+          "probes": 16,
+          "completed": 1,
+          "total": 489390,
+          "per_completion": {
+            "input": 489156.0,
+            "input_fresh": 12966.0,
+            "total": 489390.0
+          }
+        },
+        "clean": {
+          "input_fresh": 11120,
+          "cache_read": 429654,
+          "cache_write": 0,
+          "output": 206,
+          "turns": 32,
+          "input": 440774,
+          "sessions": 2,
+          "solved": 16,
+          "probes": 16,
+          "completed": 2,
+          "total": 440980,
+          "per_completion": {
+            "input": 220387.0,
+            "input_fresh": 5560.0,
+            "total": 220490.0
+          }
+        }
+      },
+      "measured_checks": {
+        "more_correct": true,
+        "fewer_input": true,
+        "fewer_uncached": false
+      },
+      "empty_detours": true,
+      "cheaper_per_completion": {
+        "input": true,
+        "input_fresh": true,
+        "total": true
+      }
+    },
+    "detour4": {
+      "measured": {
+        "normal": {
+          "input_fresh": 404,
+          "cache_read": 163228,
+          "cache_write": 0,
+          "output": 68,
+          "input": 163632,
+          "total": 163700,
+          "turns": 12,
+          "exact": 12,
+          "probes": 2,
+          "solved": 2,
+          "abstained": 0,
+          "independent_fresh": 256,
+          "independent_count": 8,
+          "return_fresh": 82,
+          "return_count": 2
+        },
+        "clean": {
+          "input_fresh": 8284,
+          "cache_read": 154272,
+          "cache_write": 0,
+          "output": 68,
+          "input": 162556,
+          "total": 162624,
+          "turns": 12,
+          "exact": 12,
+          "probes": 2,
+          "solved": 2,
+          "abstained": 0,
+          "independent_fresh": 8136,
+          "independent_count": 8,
+          "return_fresh": 82,
+          "return_count": 2
+        }
+      },
+      "delta_percent": {
+        "input": -0.66,
+        "input_fresh": 1950.5,
+        "total": -0.66
+      },
+      "counts": {
+        "gained": 0,
+        "lost": 0,
+        "both_wrong": 0,
+        "unverified": 0,
+        "missing": 0,
+        "changed": 0,
+        "formats": 0,
+        "extra_sources": 0,
+        "neighbors": 0,
+        "checked": 10,
+        "skipped": 0
+      },
+      "full": {
+        "normal": {
+          "input_fresh": 4940,
+          "cache_read": 185756,
+          "cache_write": 0,
+          "output": 78,
+          "turns": 14,
+          "input": 190696,
+          "sessions": 2,
+          "solved": 2,
+          "probes": 2,
+          "completed": 2,
+          "total": 190774,
+          "per_completion": {
+            "input": 95348.0,
+            "input_fresh": 2470.0,
+            "total": 95387.0
+          }
+        },
+        "clean": {
+          "input_fresh": 15892,
+          "cache_read": 173728,
+          "cache_write": 0,
+          "output": 78,
+          "turns": 14,
+          "input": 189620,
+          "sessions": 2,
+          "solved": 2,
+          "probes": 2,
+          "completed": 2,
+          "total": 189698,
+          "per_completion": {
+            "input": 94810.0,
+            "input_fresh": 7946.0,
+            "total": 94849.0
+          }
+        }
+      },
+      "measured_checks": {
+        "more_correct": false,
+        "fewer_input": true,
+        "fewer_uncached": false
+      },
+      "empty_detours": true,
+      "cheaper_per_completion": {
+        "input": true,
+        "input_fresh": false,
+        "total": true
+      }
+    },
+    "roster": {
+      "measured": {
+        "normal": {
+          "input_fresh": 6730,
+          "cache_read": 375330,
+          "cache_write": 0,
+          "output": 166,
+          "input": 382060,
+          "total": 382226,
+          "turns": 24,
+          "exact": 24,
+          "probes": 10,
+          "solved": 10,
+          "abstained": 0,
+          "independent_fresh": 58,
+          "independent_count": 2,
+          "return_fresh": 0,
+          "return_count": 0
+        },
+        "clean": {
+          "input_fresh": 10152,
+          "cache_read": 326006,
+          "cache_write": 0,
+          "output": 166,
+          "input": 336158,
+          "total": 336324,
+          "turns": 24,
+          "exact": 24,
+          "probes": 10,
+          "solved": 10,
+          "abstained": 0,
+          "independent_fresh": 176,
+          "independent_count": 2,
+          "return_fresh": 0,
+          "return_count": 0
+        }
+      },
+      "delta_percent": {
+        "input": -12.01,
+        "input_fresh": 50.85,
+        "total": -12.01
+      },
+      "counts": {
+        "gained": 0,
+        "lost": 0,
+        "both_wrong": 0,
+        "unverified": 0,
+        "missing": 0,
+        "changed": 0,
+        "formats": 0,
+        "extra_sources": 60,
+        "neighbors": 0,
+        "checked": 12,
+        "skipped": 0
+      },
+      "full": {
+        "normal": {
+          "input_fresh": 11304,
+          "cache_read": 397858,
+          "cache_write": 0,
+          "output": 176,
+          "turns": 26,
+          "input": 409162,
+          "sessions": 2,
+          "solved": 10,
+          "probes": 10,
+          "completed": 2,
+          "total": 409338,
+          "per_completion": {
+            "input": 204581.0,
+            "input_fresh": 5652.0,
+            "total": 204669.0
+          }
+        },
+        "clean": {
+          "input_fresh": 14726,
+          "cache_read": 348534,
+          "cache_write": 0,
+          "output": 176,
+          "turns": 26,
+          "input": 363260,
+          "sessions": 2,
+          "solved": 10,
+          "probes": 10,
+          "completed": 2,
+          "total": 363436,
+          "per_completion": {
+            "input": 181630.0,
+            "input_fresh": 7363.0,
+            "total": 181718.0
+          }
+        }
+      },
+      "measured_checks": {
+        "more_correct": false,
+        "fewer_input": true,
+        "fewer_uncached": false
+      },
+      "empty_detours": true,
+      "cheaper_per_completion": {
+        "input": true,
+        "input_fresh": false,
+        "total": true
+      }
+    },
+    "freight": {
+      "measured": {
+        "normal": {
+          "input_fresh": 4234,
+          "cache_read": 299718,
+          "cache_write": 0,
+          "output": 142,
+          "input": 303952,
+          "total": 304094,
+          "turns": 20,
+          "exact": 20,
+          "probes": 10,
+          "solved": 10,
+          "abstained": 0,
+          "independent_fresh": 64,
+          "independent_count": 2,
+          "return_fresh": 0,
+          "return_count": 0
+        },
+        "clean": {
+          "input_fresh": 8720,
+          "cache_read": 268196,
+          "cache_write": 0,
+          "output": 142,
+          "input": 276916,
+          "total": 277058,
+          "turns": 20,
+          "exact": 20,
+          "probes": 10,
+          "solved": 10,
+          "abstained": 0,
+          "independent_fresh": 178,
+          "independent_count": 2,
+          "return_fresh": 0,
+          "return_count": 0
+        }
+      },
+      "delta_percent": {
+        "input": -8.89,
+        "input_fresh": 105.95,
+        "total": -8.89
+      },
+      "counts": {
+        "gained": 0,
+        "lost": 0,
+        "both_wrong": 0,
+        "unverified": 0,
+        "missing": 0,
+        "changed": 0,
+        "formats": 0,
+        "extra_sources": 52,
+        "neighbors": 0,
+        "checked": 12,
+        "skipped": 0
+      },
+      "full": {
+        "normal": {
+          "input_fresh": 11850,
+          "cache_read": 319174,
+          "cache_write": 0,
+          "output": 152,
+          "turns": 22,
+          "input": 331024,
+          "sessions": 2,
+          "solved": 10,
+          "probes": 10,
+          "completed": 2,
+          "total": 331176,
+          "per_completion": {
+            "input": 165512.0,
+            "input_fresh": 5925.0,
+            "total": 165588.0
+          }
+        },
+        "clean": {
+          "input_fresh": 16336,
+          "cache_read": 287652,
+          "cache_write": 0,
+          "output": 152,
+          "turns": 22,
+          "input": 303988,
+          "sessions": 2,
+          "solved": 10,
+          "probes": 10,
+          "completed": 2,
+          "total": 304140,
+          "per_completion": {
+            "input": 151994.0,
+            "input_fresh": 8168.0,
+            "total": 152070.0
+          }
+        }
+      },
+      "measured_checks": {
+        "more_correct": false,
+        "fewer_input": true,
+        "fewer_uncached": false
+      },
+      "empty_detours": true,
+      "cheaper_per_completion": {
+        "input": true,
+        "input_fresh": false,
+        "total": true
+      }
+    },
+    "venue": {
+      "measured": {
+        "normal": {
+          "input_fresh": 5386,
+          "cache_read": 334200,
+          "cache_write": 0,
+          "output": 160,
+          "input": 339586,
+          "total": 339746,
+          "turns": 22,
+          "exact": 22,
+          "probes": 8,
+          "solved": 8,
+          "abstained": 0,
+          "independent_fresh": 62,
+          "independent_count": 2,
+          "return_fresh": 0,
+          "return_count": 0
+        },
+        "clean": {
+          "input_fresh": 5730,
+          "cache_read": 300998,
+          "cache_write": 0,
+          "output": 160,
+          "input": 306728,
+          "total": 306888,
+          "turns": 22,
+          "exact": 22,
+          "probes": 8,
+          "solved": 8,
+          "abstained": 0,
+          "independent_fresh": 184,
+          "independent_count": 2,
+          "return_fresh": 0,
+          "return_count": 0
+        }
+      },
+      "delta_percent": {
+        "input": -9.68,
+        "input_fresh": 6.39,
+        "total": -9.67
+      },
+      "counts": {
+        "gained": 0,
+        "lost": 0,
+        "both_wrong": 0,
+        "unverified": 0,
+        "missing": 0,
+        "changed": 0,
+        "formats": 0,
+        "extra_sources": 38,
+        "neighbors": 0,
+        "checked": 10,
+        "skipped": 0
+      },
+      "full": {
+        "normal": {
+          "input_fresh": 13028,
+          "cache_read": 353656,
+          "cache_write": 0,
+          "output": 170,
+          "turns": 24,
+          "input": 366684,
+          "sessions": 2,
+          "solved": 8,
+          "probes": 8,
+          "completed": 2,
+          "total": 366854,
+          "per_completion": {
+            "input": 183342.0,
+            "input_fresh": 6514.0,
+            "total": 183427.0
+          }
+        },
+        "clean": {
+          "input_fresh": 13372,
+          "cache_read": 320454,
+          "cache_write": 0,
+          "output": 170,
+          "turns": 24,
+          "input": 333826,
+          "sessions": 2,
+          "solved": 8,
+          "probes": 8,
+          "completed": 2,
+          "total": 333996,
+          "per_completion": {
+            "input": 166913.0,
+            "input_fresh": 6686.0,
+            "total": 166998.0
+          }
+        }
+      },
+      "measured_checks": {
+        "more_correct": false,
+        "fewer_input": true,
+        "fewer_uncached": false
+      },
+      "empty_detours": true,
+      "cheaper_per_completion": {
+        "input": true,
+        "input_fresh": false,
+        "total": true
+      }
+    },
+    "edition": {
+      "measured": {
+        "normal": {
+          "input_fresh": 4990,
+          "cache_read": 368188,
+          "cache_write": 0,
+          "output": 148,
+          "input": 373178,
+          "total": 373326,
+          "turns": 24,
+          "exact": 24,
+          "probes": 10,
+          "solved": 10,
+          "abstained": 0,
+          "independent_fresh": 60,
+          "independent_count": 2,
+          "return_fresh": 0,
+          "return_count": 0
+        },
+        "clean": {
+          "input_fresh": 23834,
+          "cache_read": 326528,
+          "cache_write": 0,
+          "output": 148,
+          "input": 350362,
+          "total": 350510,
+          "turns": 24,
+          "exact": 24,
+          "probes": 10,
+          "solved": 10,
+          "abstained": 0,
+          "independent_fresh": 58,
+          "independent_count": 2,
+          "return_fresh": 0,
+          "return_count": 0
+        }
+      },
+      "delta_percent": {
+        "input": -6.11,
+        "input_fresh": 377.64,
+        "total": -6.11
+      },
+      "counts": {
+        "gained": 0,
+        "lost": 0,
+        "both_wrong": 0,
+        "unverified": 4,
+        "missing": 0,
+        "changed": 0,
+        "formats": 0,
+        "extra_sources": 18,
+        "neighbors": 888,
+        "checked": 8,
+        "skipped": 0
+      },
+      "full": {
+        "normal": {
+          "input_fresh": 12660,
+          "cache_read": 387644,
+          "cache_write": 0,
+          "output": 158,
+          "turns": 26,
+          "input": 400304,
+          "sessions": 2,
+          "solved": 10,
+          "probes": 10,
+          "completed": 2,
+          "total": 400462,
+          "per_completion": {
+            "input": 200152.0,
+            "input_fresh": 6330.0,
+            "total": 200231.0
+          }
+        },
+        "clean": {
+          "input_fresh": 28432,
+          "cache_read": 349056,
+          "cache_write": 0,
+          "output": 158,
+          "turns": 26,
+          "input": 377488,
+          "sessions": 2,
+          "solved": 10,
+          "probes": 10,
+          "completed": 2,
+          "total": 377646,
+          "per_completion": {
+            "input": 188744.0,
+            "input_fresh": 14216.0,
+            "total": 188823.0
+          }
+        }
+      },
+      "measured_checks": {
+        "more_correct": false,
+        "fewer_input": true,
+        "fewer_uncached": false
+      },
+      "empty_detours": false,
+      "cheaper_per_completion": {
+        "input": true,
+        "input_fresh": false,
+        "total": true
+      }
+    },
+    "permits": {
+      "measured": {
+        "normal": {
+          "input_fresh": 6256,
+          "cache_read": 411762,
+          "cache_write": 0,
+          "output": 164,
+          "input": 418018,
+          "total": 418182,
+          "turns": 26,
+          "exact": 26,
+          "probes": 10,
+          "solved": 10,
+          "abstained": 0,
+          "independent_fresh": 64,
+          "independent_count": 2,
+          "return_fresh": 0,
+          "return_count": 0
+        },
+        "clean": {
+          "input_fresh": 17683,
+          "cache_read": 352479,
+          "cache_write": 0,
+          "output": 179,
+          "input": 370162,
+          "total": 370341,
+          "turns": 26,
+          "exact": 26,
+          "probes": 10,
+          "solved": 10,
+          "abstained": 0,
+          "independent_fresh": 3892,
+          "independent_count": 2,
+          "return_fresh": 0,
+          "return_count": 0
+        }
+      },
+      "delta_percent": {
+        "input": -11.45,
+        "input_fresh": 182.66,
+        "total": -11.44
+      },
+      "counts": {
+        "gained": 0,
+        "lost": 0,
+        "both_wrong": 0,
+        "unverified": 0,
+        "missing": 0,
+        "changed": 0,
+        "formats": 0,
+        "extra_sources": 58,
+        "neighbors": 4,
+        "checked": 12,
+        "skipped": 0
+      },
+      "full": {
+        "normal": {
+          "input_fresh": 10864,
+          "cache_read": 434290,
+          "cache_write": 0,
+          "output": 174,
+          "turns": 28,
+          "input": 445154,
+          "sessions": 2,
+          "solved": 10,
+          "probes": 10,
+          "completed": 2,
+          "total": 445328,
+          "per_completion": {
+            "input": 222577.0,
+            "input_fresh": 5432.0,
+            "total": 222664.0
+          }
+        },
+        "clean": {
+          "input_fresh": 22291,
+          "cache_read": 375007,
+          "cache_write": 0,
+          "output": 189,
+          "turns": 28,
+          "input": 397298,
+          "sessions": 2,
+          "solved": 10,
+          "probes": 10,
+          "completed": 2,
+          "total": 397487,
+          "per_completion": {
+            "input": 198649.0,
+            "input_fresh": 11145.5,
+            "total": 198743.5
+          }
+        }
+      },
+      "measured_checks": {
+        "more_correct": false,
+        "fewer_input": true,
+        "fewer_uncached": false
+      },
+      "empty_detours": true,
+      "cheaper_per_completion": {
+        "input": true,
+        "input_fresh": false,
+        "total": true
+      }
+    }
+  }
+}

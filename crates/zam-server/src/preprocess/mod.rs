@@ -194,6 +194,9 @@ pub enum Origin {
 /// (маска секретов). Модели — превью под номером `[label]`; агенту — текст целиком.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Evidence {
+    /// Dependencies changed since the observation. Empty is not a freshness proof.
+    pub stale_refs: Vec<String>,
+    pub status: Option<String>,
     /// Номер фрагмента (ставит цикл, с 1).
     pub label: usize,
     /// Ссылка агенту: `i:|n:|c:|k:|q:|t:<id>`, у символа карты — `<путь>#<qual>`.
@@ -230,6 +233,8 @@ impl Evidence {
     /// Фрагмент без номера и текста.
     pub fn new(id: impl Into<String>, kind: impl Into<String>, title: impl Into<String>) -> Self {
         Evidence {
+            stale_refs: Vec::new(),
+            status: None,
             label: 0,
             id: id.into(),
             kind: kind.into(),

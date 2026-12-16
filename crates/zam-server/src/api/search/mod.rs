@@ -2931,7 +2931,7 @@ pub async fn search(
         headers,
         origin,
         body,
-        None,
+        SearchPath::Standard,
         Accounting::Normal,
         None,
     )
@@ -2955,6 +2955,14 @@ pub struct LightProbe {
 pub static TEST_LIGHT_SEARCHES: std::sync::Mutex<Vec<LightProbe>> =
     std::sync::Mutex::new(Vec::new());
 
+/// У автоматической подсказки к реплике не должно быть единственным
+/// основанием совпадение служебных слов при ослаблении FTS.
+pub(crate) enum SearchPath {
+    Standard,
+    Prompt,
+    Ideas(LightSearch),
+}
+
 /// [`search`] с облегчением `light` (M6 §16, задача 16) — только для внутреннего поиска
 /// подсказок-идей к `prompt` и похожих пакета разбора идей (`api/recall/ideas.rs`; у пакета — ещё и
 /// [`LightSearch::any_terms`]: FTS сразу ослабленным запросом, M6.5 §7): каналы FTS не длиннее
@@ -2964,7 +2972,7 @@ pub static TEST_LIGHT_SEARCHES: std::sync::Mutex<Vec<LightProbe>> =
 /// и баллы элементов — те же, что у обычного поиска с той же глубиной каналов, **при живых
 /// целях**: вместе со счётчиком пропадает его побочный эффект — сбой `pending_count` в базе
 /// чужого решения больше не исключает это решение до каналов ([`Health::soft`]); такая база
-/// исключается первым же следующим чтением (каналы FTS). `None` — обычный поиск, побайтово
+/// исключается первым же следующим чтением (каналы FTS). `SearchPath::Standard` — обычный поиск, побайтово
 /// прежний: в API параметра нет.
 ///
 /// `acc` — учёт выдачи (M7.3 §6.5 п. 2): [`Accounting::Off`] (ночная проверка памяти) — без
@@ -2982,11 +2990,16 @@ pub(crate) async fn search_with(
     headers: HeaderMap,
     origin: Option<Extension<McpOrigin>>,
     body: Result<Bytes, BytesRejection>,
-    light: Option<LightSearch>,
+    path: SearchPath,
     acc: Accounting,
     until: Option<tokio::time::Instant>,
 ) -> Result<Response, ApiError> {
     let total_t = Instant::now();
+    let drop_stop_words = !st.cfg.search.fts_stop_words || matches!(path, SearchPath::Prompt);
+    let light = match path {
+        SearchPath::Ideas(options) => Some(options),
+        _ => None,
+    };
     let req: SearchReq = json_body(body)?;
     let mode = req.mode.unwrap_or(SearchMode::Brief);
     let format = req.format.unwrap_or(OutFormat::Json);
@@ -3077,7 +3090,7 @@ pub(crate) async fn search_with(
             let spaces: Vec<Id> = g.iter().flat_map(|&i| targets[i].space_ids()).collect();
             let (exp, named) = glossary_for(&st, &tg.db, &spaces, &qterms, &req.query, want).await;
             let q = FtsQuery {
-                drop_stop_words: !st.cfg.search.fts_stop_words,
+                drop_stop_words,
                 text: req.query.clone(),
                 space_ids: spaces,
                 path_prefix: prefix.clone(),

@@ -265,12 +265,25 @@ impl GlossaryIndex {
     /// (индекс по первому слову); в каждой позиции — самое длинное имя (при равной длине — имена
     /// всех терминов), следующее ищется после него, как у расширения запроса.
     pub fn find_in_head(&self, text: &str, spaces: &[Id], chars: usize) -> Vec<&GlossaryEntry> {
+        self.find_for_prompt(text, spaces, chars, false)
+    }
+
+    /// Расширение только подсказок к реплике. Поиск, предупреждения и идентификаторы
+    /// сохраняют точные границы. Явное имя всегда сильнее предполагаемой формы.
+    pub(crate) fn find_for_prompt(
+        &self,
+        text: &str,
+        spaces: &[Id],
+        chars: usize,
+        inflect: bool,
+    ) -> Vec<&GlossaryEntry> {
         if self.is_empty() {
             return Vec::new();
         }
         let prose = ProseText::head(text, chars);
         // (начало, конец, имя) всех вхождений имён-кандидатов
         let mut found: Vec<(usize, usize, usize)> = Vec::new();
+        let mut inferred = Vec::new();
         let words = lower_words(prose.as_str());
         let mut tried: HashSet<&str> = HashSet::new();
         for w in &words {
@@ -288,9 +301,33 @@ impl GlossaryIndex {
                             .spans(&s.text, s.acronym)
                             .map(|r| (r.start, r.end, ni)),
                     );
+                    if inflect && !s.acronym && n.words.len() == 2 && s.text.contains('-') {
+                        // Два русских слова с дефисом. Для последнего допускаем
+                        // только добавление падежного окончания без замены основы.
+                        let base = s.text.to_lowercase();
+                        let tail = &n.words[1];
+                        if tail.chars().count() < 3
+                            || !base.chars().all(|c| matches!(c, 'а'..='я' | 'ё' | '-'))
+                            || !tail.ends_with(|c| "бвгджзклмнпрстфхцчшщ".contains(c))
+                        {
+                            continue;
+                        }
+                        for suffix in ["а", "у", "ом", "е", "ы", "ов", "ам", "ами", "ах"]
+                        {
+                            if words.iter().any(|w| w.strip_prefix(tail) == Some(suffix)) {
+                                inferred.extend(
+                                    prose
+                                        .spans(&format!("{base}{suffix}"), false)
+                                        .map(|r| (r.start, r.end, ni)),
+                                );
+                            }
+                        }
+                    }
                 }
             }
         }
+        inferred.retain(|&(a, b, _)| !found.iter().any(|&(i, j, _)| i < b && j > a));
+        found.extend(inferred);
         found.sort_by_key(|&(start, end, ni)| (start, Reverse(end), ni));
         let mut out: Vec<&GlossaryEntry> = Vec::new();
         let (mut i, mut cursor) = (0, 0);
@@ -541,6 +578,35 @@ mod tests {
         // написания, отличные регистром: явный «Zam» снимает учёт регистра
         let idx = GlossaryIndex::build(vec![entry(sp, "ZAM", &["Zam"])]);
         assert_eq!(idx.find_in_text("zam тут", &[sp]).len(), 1);
+    }
+
+    #[test]
+    fn prompt_inflection_is_scoped_and_respects_prose_and_exact_names() {
+        let sp = Id::new();
+        let idx = GlossaryIndex::build(vec![
+            entry(sp, "Прайс-лист", &["прайс"]),
+            entry(sp, "Бизнес-план", &[]),
+            entry(sp, "Бизнес-плана", &[]),
+        ]);
+        let find = |q: &str| idx.find_for_prompt(q, &[sp], 512, true);
+        assert_eq!(find("импорт прайс-листа и ПРАЙС-ЛИСТОМ").len(), 1);
+        assert!(idx.find_in_text("импорт прайс-листа", &[sp]).is_empty());
+        assert!(
+            idx.find_for_prompt("импорт прайс-листа", &[Id::new()], 512, true)
+                .is_empty()
+        );
+        let exact = find("нет бизнес-плана");
+        assert_eq!(exact.len(), 1);
+        assert_eq!(exact[0].title, "Бизнес-плана");
+        for q in [
+            "`прайс-листа`",
+            "dir/прайс-листа.csv",
+            "прайс-листами_2",
+            "бизнес-планета",
+            "нет бизнес-планшета",
+        ] {
+            assert!(find(q).is_empty(), "{q}");
+        }
     }
 
     /// M7.7 §13.7: термины, названные в запросе поиска (тот же разбор, что у подсказок): имя

@@ -2045,6 +2045,8 @@ async fn refs_max_counts_symbol_refs_and_stale_refs_of_names_symbol() {
 /// `symbol` NULL, индекс и правило устарелости работают.
 #[tokio::test]
 async fn migration_0023_on_realistic_0022_db() {
+    use sha2::{Digest, Sha256};
+
     let dd = datadir("migration-real");
     let user = Id::new();
     let path = dd.user_db(&user);
@@ -2071,17 +2073,26 @@ async fn migration_0023_on_realistic_0022_db() {
             };
             for i in 0..5 {
                 let id = Id::new();
+                // Перенарезка и граф при открытии M5.5 читают текущую ревизию заметки.
+                let text = format!("---\nrefs: [src/n{i}.rs, src/common.rs]\n---\nЗаметка {i}\n");
+                let hash = format!("{:x}", Sha256::digest(text.as_bytes()));
                 tx.execute(
                     "INSERT INTO nodes (id, space_id, kind, name, path, index_state, created_at,
-                                        updated_at, deleted_at)
-                     VALUES (?1, ?2, 'note', ?3, ?3, 'excluded', ?4, ?4, ?5)",
+                                        updated_at, deleted_at, current_rev, content_hash)
+                     VALUES (?1, ?2, 'note', ?3, ?3, 'excluded', ?4, ?4, ?5, 1, ?6)",
                     rusqlite::params![
                         id,
                         sol,
                         format!("n{i}"),
                         now,
-                        (i == 4).then_some(now.clone())
+                        (i == 4).then_some(now.clone()),
+                        hash
                     ],
+                )?;
+                tx.execute(
+                    "INSERT INTO revisions (node_id, rev, content, content_hash, size, author_kind, ts)
+                     VALUES (?1, 1, ?2, ?3, length(CAST(?2 AS BLOB)), 'agent', ?4)",
+                    rusqlite::params![id, text, hash, now],
                 )?;
                 fref("node", id, &format!("src/n{i}.rs"), None)?;
                 fref("node", id, "src/common.rs", None)?;
@@ -2102,6 +2113,12 @@ async fn migration_0023_on_realistic_0022_db() {
                                       index_state, created_at, updated_at)
                  VALUES (?1, ?2, 'report', 'отчёт', 'отчёт', 'agent', 'excluded', ?3, ?3)",
                 rusqlite::params![Id::new(), sol, now],
+            )?;
+            tx.execute(
+                "INSERT INTO entry_revisions (entry_id, rev, title, body, data, tags, ts, author_kind)
+                 SELECT id, current_rev, title, body, data, tags, updated_at, author_kind
+                 FROM entries WHERE space_id = ?1",
+                [sol],
             )?;
             tx.execute(
                 "UPDATE file_refs SET state = 'stale', stale_reason = 'source_changed',
@@ -2132,8 +2149,13 @@ async fn migration_0023_on_realistic_0022_db() {
     let dbs = UserDbs::new(dd.users_dir());
     let db = dbs.get(user).await.unwrap();
     dbs.wait_rechunk(user).await;
-    let (after, nulls, violations) = db
+    let (after, nulls, violations, pending) = db
         .read(move |c| {
+            let pending: i64 = c.query_row(
+                "SELECT count(*) FROM meta WHERE key IN ('rechunk_v4', 'edges_backfill')",
+                [],
+                |r| r.get(0),
+            )?;
             let nulls: i64 = c.query_row(
                 "SELECT count(*) FROM file_refs WHERE symbol IS NULL AND symbol_hash IS NULL",
                 [],
@@ -2141,12 +2163,13 @@ async fn migration_0023_on_realistic_0022_db() {
             )?;
             let mut st = c.prepare("PRAGMA foreign_key_check")?;
             let violations = st.query_map([], |_| Ok(()))?.count();
-            Ok((snapshot(c), nulls, violations))
+            Ok((snapshot(c), nulls, violations, pending))
         })
         .await
         .unwrap();
     assert_eq!(after, before);
     assert_eq!(nulls, 20);
+    assert_eq!(pending, 0, "фоновая миграция не завершена");
     assert_eq!(violations, 0);
     let idx = refs_index(&db, G, &[sol]).await.unwrap();
     let common = idx.iter().find(|p| p.path == "src/common.rs").unwrap();

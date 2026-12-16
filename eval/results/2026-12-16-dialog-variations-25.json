@@ -1,0 +1,584 @@
+{
+  "synthetic": true,
+  "fixture_sha256": "e25f0ca59e166655c5aa9cf96b9dbc1a12adec5db4056382c8439fd6ce0e487f",
+  "server_sha256": "1489753985e1eb739cc42a8b970afcb0c2c63d62a7e4f22751a8be294327fca6",
+  "observations": [
+    {
+      "name": "variation-0-plain",
+      "required": {
+        "inputs": [
+          1,
+          2
+        ]
+      },
+      "selected": [
+        1,
+        2,
+        3
+      ],
+      "incomplete": [],
+      "missing": [],
+      "extra": [
+        3
+      ],
+      "leaks": 0,
+      "size": 132
+    },
+    {
+      "name": "variation-0-changed",
+      "required": {
+        "inputs": [
+          1
+        ],
+        "current": [
+          4
+        ]
+      },
+      "selected": [
+        1,
+        3,
+        4
+      ],
+      "incomplete": [],
+      "missing": [],
+      "extra": [
+        3
+      ],
+      "leaks": 0,
+      "size": 148
+    },
+    {
+      "name": "variation-0-mismatch",
+      "required": {
+        "inputs": [
+          1,
+          2
+        ],
+        "conflict": [
+          3
+        ],
+        "current": [
+          4
+        ]
+      },
+      "selected": [
+        1,
+        3,
+        4
+      ],
+      "incomplete": [],
+      "missing": [
+        2
+      ],
+      "extra": [],
+      "leaks": 0,
+      "size": 148
+    },
+    {
+      "name": "variation-0-late",
+      "required": {
+        "inputs": [
+          2,
+          3
+        ],
+        "unverified": [
+          1
+        ]
+      },
+      "selected": [
+        1,
+        2,
+        3
+      ],
+      "incomplete": [],
+      "missing": [],
+      "extra": [],
+      "leaks": 0,
+      "size": 132
+    },
+    {
+      "name": "variation-0-condition",
+      "required": {
+        "inputs": [
+          1,
+          2
+        ],
+        "restriction": [
+          3
+        ]
+      },
+      "selected": [
+        1,
+        2,
+        3
+      ],
+      "incomplete": [],
+      "missing": [],
+      "extra": [],
+      "leaks": 0,
+      "size": 147
+    },
+    {
+      "name": "variation-1-plain",
+      "required": {
+        "inputs": [
+          1,
+          2
+        ]
+      },
+      "selected": [
+        1,
+        2,
+        3
+      ],
+      "incomplete": [],
+      "missing": [],
+      "extra": [
+        3
+      ],
+      "leaks": 0,
+      "size": 139
+    },
+    {
+      "name": "variation-1-changed",
+      "required": {
+        "inputs": [
+          1
+        ],
+        "current": [
+          4
+        ]
+      },
+      "selected": [
+        1,
+        3,
+        4
+      ],
+      "incomplete": [],
+      "missing": [],
+      "extra": [
+        3
+      ],
+      "leaks": 0,
+      "size": 155
+    },
+    {
+      "name": "variation-1-mismatch",
+      "required": {
+        "inputs": [
+          1,
+          2
+        ],
+        "conflict": [
+          3
+        ],
+        "current": [
+          4
+        ]
+      },
+      "selected": [
+        1,
+        3,
+        4
+      ],
+      "incomplete": [],
+      "missing": [
+        2
+      ],
+      "extra": [],
+      "leaks": 0,
+      "size": 155
+    },
+    {
+      "name": "variation-1-late",
+      "required": {
+        "inputs": [
+          2,
+          3
+        ],
+        "unverified": [
+          1
+        ]
+      },
+      "selected": [
+        1,
+        2,
+        3
+      ],
+      "incomplete": [],
+      "missing": [],
+      "extra": [],
+      "leaks": 0,
+      "size": 139
+    },
+    {
+      "name": "variation-1-condition",
+      "required": {
+        "inputs": [
+          1,
+          2
+        ],
+        "restriction": [
+          3
+        ]
+      },
+      "selected": [
+        1,
+        2,
+        3
+      ],
+      "incomplete": [],
+      "missing": [],
+      "extra": [],
+      "leaks": 0,
+      "size": 154
+    },
+    {
+      "name": "variation-2-plain",
+      "required": {
+        "inputs": [
+          1,
+          2
+        ]
+      },
+      "selected": [
+        1,
+        2,
+        3
+      ],
+      "incomplete": [],
+      "missing": [],
+      "extra": [
+        3
+      ],
+      "leaks": 0,
+      "size": 151
+    },
+    {
+      "name": "variation-2-changed",
+      "required": {
+        "inputs": [
+          1
+        ],
+        "current": [
+          4
+        ]
+      },
+      "selected": [
+        1,
+        3,
+        4
+      ],
+      "incomplete": [],
+      "missing": [],
+      "extra": [
+        3
+      ],
+      "leaks": 0,
+      "size": 167
+    },
+    {
+      "name": "variation-2-mismatch",
+      "required": {
+        "inputs": [
+          1,
+          2
+        ],
+        "conflict": [
+          3
+        ],
+        "current": [
+          4
+        ]
+      },
+      "selected": [
+        1,
+        3,
+        4
+      ],
+      "incomplete": [],
+      "missing": [
+        2
+      ],
+      "extra": [],
+      "leaks": 0,
+      "size": 167
+    },
+    {
+      "name": "variation-2-late",
+      "required": {
+        "inputs": [
+          2,
+          3
+        ],
+        "unverified": [
+          1
+        ]
+      },
+      "selected": [
+        1,
+        2,
+        3
+      ],
+      "incomplete": [],
+      "missing": [],
+      "extra": [],
+      "leaks": 0,
+      "size": 151
+    },
+    {
+      "name": "variation-2-condition",
+      "required": {
+        "inputs": [
+          1,
+          2
+        ],
+        "restriction": [
+          3
+        ]
+      },
+      "selected": [
+        1,
+        2,
+        3
+      ],
+      "incomplete": [],
+      "missing": [],
+      "extra": [],
+      "leaks": 0,
+      "size": 166
+    },
+    {
+      "name": "variation-3-plain",
+      "required": {
+        "inputs": [
+          1,
+          2
+        ]
+      },
+      "selected": [
+        1,
+        2,
+        3
+      ],
+      "incomplete": [],
+      "missing": [],
+      "extra": [
+        3
+      ],
+      "leaks": 0,
+      "size": 127
+    },
+    {
+      "name": "variation-3-changed",
+      "required": {
+        "inputs": [
+          1
+        ],
+        "current": [
+          4
+        ]
+      },
+      "selected": [
+        1,
+        3,
+        4
+      ],
+      "incomplete": [],
+      "missing": [],
+      "extra": [
+        3
+      ],
+      "leaks": 0,
+      "size": 143
+    },
+    {
+      "name": "variation-3-mismatch",
+      "required": {
+        "inputs": [
+          1,
+          2
+        ],
+        "conflict": [
+          3
+        ],
+        "current": [
+          4
+        ]
+      },
+      "selected": [
+        1,
+        3,
+        4
+      ],
+      "incomplete": [],
+      "missing": [
+        2
+      ],
+      "extra": [],
+      "leaks": 0,
+      "size": 143
+    },
+    {
+      "name": "variation-3-late",
+      "required": {
+        "inputs": [
+          2,
+          3
+        ],
+        "unverified": [
+          1
+        ]
+      },
+      "selected": [
+        1,
+        2,
+        3
+      ],
+      "incomplete": [],
+      "missing": [],
+      "extra": [],
+      "leaks": 0,
+      "size": 127
+    },
+    {
+      "name": "variation-3-condition",
+      "required": {
+        "inputs": [
+          1,
+          2
+        ],
+        "restriction": [
+          3
+        ]
+      },
+      "selected": [
+        1,
+        2,
+        3
+      ],
+      "incomplete": [],
+      "missing": [],
+      "extra": [],
+      "leaks": 0,
+      "size": 142
+    },
+    {
+      "name": "variation-4-plain",
+      "required": {
+        "inputs": [
+          1,
+          2
+        ]
+      },
+      "selected": [
+        1,
+        2,
+        3
+      ],
+      "incomplete": [],
+      "missing": [],
+      "extra": [
+        3
+      ],
+      "leaks": 0,
+      "size": 138
+    },
+    {
+      "name": "variation-4-changed",
+      "required": {
+        "inputs": [
+          1
+        ],
+        "current": [
+          4
+        ]
+      },
+      "selected": [
+        1,
+        3,
+        4
+      ],
+      "incomplete": [],
+      "missing": [],
+      "extra": [
+        3
+      ],
+      "leaks": 0,
+      "size": 155
+    },
+    {
+      "name": "variation-4-mismatch",
+      "required": {
+        "inputs": [
+          1,
+          2
+        ],
+        "conflict": [
+          3
+        ],
+        "current": [
+          4
+        ]
+      },
+      "selected": [
+        1,
+        3,
+        4
+      ],
+      "incomplete": [],
+      "missing": [
+        2
+      ],
+      "extra": [],
+      "leaks": 0,
+      "size": 155
+    },
+    {
+      "name": "variation-4-late",
+      "required": {
+        "inputs": [
+          2,
+          3
+        ],
+        "unverified": [
+          1
+        ]
+      },
+      "selected": [
+        1,
+        2,
+        3
+      ],
+      "incomplete": [],
+      "missing": [],
+      "extra": [],
+      "leaks": 0,
+      "size": 138
+    },
+    {
+      "name": "variation-4-condition",
+      "required": {
+        "inputs": [
+          1,
+          2
+        ],
+        "restriction": [
+          3
+        ]
+      },
+      "selected": [
+        1,
+        2,
+        3
+      ],
+      "incomplete": [],
+      "missing": [],
+      "extra": [],
+      "leaks": 0,
+      "size": 153
+    }
+  ],
+  "exact": 10,
+  "size": 3672
+}

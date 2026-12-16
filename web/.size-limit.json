@@ -12,6 +12,8 @@
   { "name": "CodeView (страница «Код»)", "path": "dist/assets/CodeView-*.js", "gzip": true, "limit": "9 KB" },
   { "name": "SessionsView (страница «Сессии»; M8.8 — +0,9 KB: раздел «Субагенты (N)» с итогами и блок «Итог субагента» снимка; +0,3 KB — «завершена без сигнала конца» (8f36b87b: 8,86 → 9,12 KB, предел не поднят) и имена импортов общих чанков после страницы «Обновление» M8.9; +0,4 KB — расход моделей посредника памяти: ленивый чанк ModelUsage — вызов, признак memory_proxy, список зависимостей чанка, M9.1)", "path": "dist/assets/SessionsView-*.js", "gzip": true, "limit": "9.7 KB" },
   { "name": "ModelUsage (расход моделей посредника памяти на «Сессиях»: «Расход модели» по шагам в карточке сессии и «Расход моделей за 7 дней» по агентам и проектам в списке — ленивый чанк SessionsView, M9.1)", "path": "dist/assets/ModelUsage-*.js", "gzip": true, "limit": "3.1 KB" },
+  { "name": "ContextReceipt (квитанция в карточке сессии с контекстом v2)", "path": "dist/assets/ContextReceipt-*.js", "gzip": true, "limit": "1.5 KB" },
+  { "name": "SubagentResult (итог субагента при наличии снимка)", "path": "dist/assets/SubagentResult-*.js", "gzip": true, "limit": "1.6 KB" },
   { "name": "IdeasView (журнал «Идеи»)", "path": "dist/assets/IdeasView-*.js", "gzip": true, "limit": "13.2 KB" },
   { "name": "IdeaForm (формы карточки идеи, по нажатию)", "path": "dist/assets/IdeaForm-*.js", "gzip": true, "limit": "3.4 KB" },
   { "name": "EntryEdit (форма правки записи журнала, по нажатию)", "path": "dist/assets/EntryEdit-*.js", "gzip": true, "limit": "3.8 KB" },

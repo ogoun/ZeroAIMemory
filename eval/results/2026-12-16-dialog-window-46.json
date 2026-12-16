@@ -1,0 +1,807 @@
+{
+  "synthetic": true,
+  "setup_excluded": true,
+  "provider_calls": 0,
+  "unit": "tokenized_json",
+  "overflow_policy": "full",
+  "tokenizer": "0997f410c57a1f4e53b09e4be8f4a172d90edd9564368fb0847030937229b9f3",
+  "server": "54aa3fe5c51e29ec336bd133645ad50ad3e245259b8ff8d38c1c37f4f9ba3914",
+  "driver": "de58a134ab9d043c01767ff1cd4ed7a90905e98270e8cf30ab3ba93bf1169e12",
+  "consumer": "9c5c51c29951f11508f6a6b60c328e6b23ab4d6668f401bd5b2e5e87a3117379",
+  "scenes": {
+    "festival": {
+      "overflow": [],
+      "missing": {},
+      "modes": {
+        "full": {
+          "total": {
+            "tokens": 48173,
+            "last": 6996,
+            "fifo2": 6996,
+            "anchored2": 6996,
+            "block128_last": 8109,
+            "block128_fifo2": 8109,
+            "block128_anchored2": 8109
+          },
+          "phases": {
+            "other": {
+              "tokens": 43619,
+              "last": 5501,
+              "fifo2": 5501,
+              "anchored2": 5501,
+              "block128_last": 6499,
+              "block128_fifo2": 6499,
+              "block128_anchored2": 6499
+            },
+            "detour": {
+              "tokens": 1579,
+              "last": 77,
+              "fifo2": 77,
+              "anchored2": 77,
+              "block128_last": 171,
+              "block128_fifo2": 171,
+              "block128_anchored2": 171
+            },
+            "return": {
+              "tokens": 2975,
+              "last": 1418,
+              "fifo2": 1418,
+              "anchored2": 1418,
+              "block128_last": 1439,
+              "block128_fifo2": 1439,
+              "block128_anchored2": 1439
+            }
+          }
+        },
+        "clean": {
+          "total": {
+            "tokens": 11031,
+            "last": 6335,
+            "fifo2": 5697,
+            "anchored2": 6242,
+            "block128_last": 7447,
+            "block128_fifo2": 6807,
+            "block128_anchored2": 7319
+          },
+          "phases": {
+            "other": {
+              "tokens": 9357,
+              "last": 4735,
+              "fifo2": 4190,
+              "anchored2": 4735,
+              "block128_last": 5773,
+              "block128_fifo2": 5261,
+              "block128_anchored2": 5773
+            },
+            "detour": {
+              "tokens": 59,
+              "last": 22,
+              "fifo2": 22,
+              "anchored2": 22,
+              "block128_last": 59,
+              "block128_fifo2": 59,
+              "block128_anchored2": 59
+            },
+            "return": {
+              "tokens": 1615,
+              "last": 1578,
+              "fifo2": 1485,
+              "anchored2": 1485,
+              "block128_last": 1615,
+              "block128_fifo2": 1487,
+              "block128_anchored2": 1487
+            }
+          }
+        }
+      }
+    },
+    "transfer": {
+      "overflow": [],
+      "missing": {},
+      "modes": {
+        "full": {
+          "total": {
+            "tokens": 46845,
+            "last": 6655,
+            "fifo2": 6655,
+            "anchored2": 6655,
+            "block128_last": 7677,
+            "block128_fifo2": 7677,
+            "block128_anchored2": 7677
+          },
+          "phases": {
+            "other": {
+              "tokens": 42350,
+              "last": 5177,
+              "fifo2": 5177,
+              "anchored2": 5177,
+              "block128_last": 5998,
+              "block128_fifo2": 5998,
+              "block128_anchored2": 5998
+            },
+            "detour": {
+              "tokens": 1553,
+              "last": 66,
+              "fifo2": 66,
+              "anchored2": 66,
+              "block128_last": 145,
+              "block128_fifo2": 145,
+              "block128_anchored2": 145
+            },
+            "return": {
+              "tokens": 2942,
+              "last": 1412,
+              "fifo2": 1412,
+              "anchored2": 1412,
+              "block128_last": 1534,
+              "block128_fifo2": 1534,
+              "block128_anchored2": 1534
+            }
+          }
+        },
+        "clean": {
+          "total": {
+            "tokens": 6807,
+            "last": 5048,
+            "fifo2": 4436,
+            "anchored2": 4940,
+            "block128_last": 6295,
+            "block128_fifo2": 5527,
+            "block128_anchored2": 6167
+          },
+          "phases": {
+            "other": {
+              "tokens": 5195,
+              "last": 3510,
+              "fifo2": 3006,
+              "anchored2": 3510,
+              "block128_last": 4683,
+              "block128_fifo2": 4043,
+              "block128_anchored2": 4683
+            },
+            "detour": {
+              "tokens": 60,
+              "last": 23,
+              "fifo2": 23,
+              "anchored2": 23,
+              "block128_last": 60,
+              "block128_fifo2": 60,
+              "block128_anchored2": 60
+            },
+            "return": {
+              "tokens": 1552,
+              "last": 1515,
+              "fifo2": 1407,
+              "anchored2": 1407,
+              "block128_last": 1552,
+              "block128_fifo2": 1424,
+              "block128_anchored2": 1424
+            }
+          }
+        }
+      }
+    },
+    "migration": {
+      "overflow": [],
+      "missing": {},
+      "modes": {
+        "full": {
+          "total": {
+            "tokens": 44435,
+            "last": 7750,
+            "fifo2": 7750,
+            "anchored2": 7750,
+            "block128_last": 8851,
+            "block128_fifo2": 8851,
+            "block128_anchored2": 8851
+          },
+          "phases": {
+            "other": {
+              "tokens": 40750,
+              "last": 7598,
+              "fifo2": 7598,
+              "anchored2": 7598,
+              "block128_last": 8494,
+              "block128_fifo2": 8494,
+              "block128_anchored2": 8494
+            },
+            "detour": {
+              "tokens": 1812,
+              "last": 67,
+              "fifo2": 67,
+              "anchored2": 67,
+              "block128_last": 148,
+              "block128_fifo2": 148,
+              "block128_anchored2": 148
+            },
+            "return": {
+              "tokens": 1873,
+              "last": 85,
+              "fifo2": 85,
+              "anchored2": 85,
+              "block128_last": 209,
+              "block128_fifo2": 209,
+              "block128_anchored2": 209
+            }
+          }
+        },
+        "clean": {
+          "total": {
+            "tokens": 6371,
+            "last": 4576,
+            "fifo2": 4325,
+            "anchored2": 4455,
+            "block128_last": 5731,
+            "block128_fifo2": 5347,
+            "block128_anchored2": 5603
+          },
+          "phases": {
+            "other": {
+              "tokens": 6114,
+              "last": 4393,
+              "fifo2": 4263,
+              "anchored2": 4393,
+              "block128_last": 5474,
+              "block128_fifo2": 5218,
+              "block128_anchored2": 5474
+            },
+            "detour": {
+              "tokens": 61,
+              "last": 24,
+              "fifo2": 24,
+              "anchored2": 24,
+              "block128_last": 61,
+              "block128_fifo2": 61,
+              "block128_anchored2": 61
+            },
+            "return": {
+              "tokens": 196,
+              "last": 159,
+              "fifo2": 38,
+              "anchored2": 38,
+              "block128_last": 196,
+              "block128_fifo2": 68,
+              "block128_anchored2": 68
+            }
+          }
+        }
+      }
+    },
+    "detour4": {
+      "overflow": [],
+      "missing": {},
+      "modes": {
+        "full": {
+          "total": {
+            "tokens": 1278,
+            "last": 402,
+            "fifo2": 402,
+            "anchored2": 402,
+            "block128_last": 894,
+            "block128_fifo2": 894,
+            "block128_anchored2": 894
+          },
+          "phases": {
+            "other": {
+              "tokens": 108,
+              "last": 71,
+              "fifo2": 71,
+              "anchored2": 71,
+              "block128_last": 108,
+              "block128_fifo2": 108,
+              "block128_anchored2": 108
+            },
+            "detour": {
+              "tokens": 844,
+              "last": 257,
+              "fifo2": 257,
+              "anchored2": 257,
+              "block128_last": 588,
+              "block128_fifo2": 588,
+              "block128_anchored2": 588
+            },
+            "return": {
+              "tokens": 326,
+              "last": 74,
+              "fifo2": 74,
+              "anchored2": 74,
+              "block128_last": 198,
+              "block128_fifo2": 198,
+              "block128_anchored2": 198
+            }
+          }
+        },
+        "clean": {
+          "total": {
+            "tokens": 490,
+            "last": 244,
+            "fifo2": 240,
+            "anchored2": 202,
+            "block128_last": 490,
+            "block128_fifo2": 490,
+            "block128_anchored2": 490
+          },
+          "phases": {
+            "other": {
+              "tokens": 104,
+              "last": 67,
+              "fifo2": 67,
+              "anchored2": 67,
+              "block128_last": 104,
+              "block128_fifo2": 104,
+              "block128_anchored2": 104
+            },
+            "detour": {
+              "tokens": 236,
+              "last": 64,
+              "fifo2": 60,
+              "anchored2": 64,
+              "block128_last": 236,
+              "block128_fifo2": 236,
+              "block128_anchored2": 236
+            },
+            "return": {
+              "tokens": 150,
+              "last": 113,
+              "fifo2": 113,
+              "anchored2": 71,
+              "block128_last": 150,
+              "block128_fifo2": 150,
+              "block128_anchored2": 150
+            }
+          }
+        }
+      }
+    },
+    "roster": {
+      "overflow": [],
+      "missing": {},
+      "modes": {
+        "full": {
+          "total": {
+            "tokens": 40972,
+            "last": 7992,
+            "fifo2": 7992,
+            "anchored2": 7992,
+            "block128_last": 8844,
+            "block128_fifo2": 8844,
+            "block128_anchored2": 8844
+          },
+          "phases": {
+            "other": {
+              "tokens": 35401,
+              "last": 6150,
+              "fifo2": 6150,
+              "anchored2": 6150,
+              "block128_last": 6857,
+              "block128_fifo2": 6857,
+              "block128_anchored2": 6857
+            },
+            "detour": {
+              "tokens": 1917,
+              "last": 83,
+              "fifo2": 83,
+              "anchored2": 83,
+              "block128_last": 125,
+              "block128_fifo2": 125,
+              "block128_anchored2": 125
+            },
+            "return": {
+              "tokens": 3654,
+              "last": 1759,
+              "fifo2": 1759,
+              "anchored2": 1759,
+              "block128_last": 1862,
+              "block128_fifo2": 1862,
+              "block128_anchored2": 1862
+            }
+          }
+        },
+        "clean": {
+          "total": {
+            "tokens": 8359,
+            "last": 5765,
+            "fifo2": 5372,
+            "anchored2": 5680,
+            "block128_last": 6695,
+            "block128_fifo2": 6311,
+            "block128_anchored2": 6695
+          },
+          "phases": {
+            "other": {
+              "tokens": 6346,
+              "last": 3826,
+              "fifo2": 3518,
+              "anchored2": 3826,
+              "block128_last": 4682,
+              "block128_fifo2": 4298,
+              "block128_anchored2": 4682
+            },
+            "detour": {
+              "tokens": 59,
+              "last": 22,
+              "fifo2": 22,
+              "anchored2": 22,
+              "block128_last": 59,
+              "block128_fifo2": 59,
+              "block128_anchored2": 59
+            },
+            "return": {
+              "tokens": 1954,
+              "last": 1917,
+              "fifo2": 1832,
+              "anchored2": 1832,
+              "block128_last": 1954,
+              "block128_fifo2": 1954,
+              "block128_anchored2": 1954
+            }
+          }
+        }
+      }
+    },
+    "freight": {
+      "overflow": [],
+      "missing": {},
+      "modes": {
+        "full": {
+          "total": {
+            "tokens": 23548,
+            "last": 5559,
+            "fifo2": 5559,
+            "anchored2": 5559,
+            "block128_last": 6140,
+            "block128_fifo2": 6140,
+            "block128_anchored2": 6140
+          },
+          "phases": {
+            "other": {
+              "tokens": 19528,
+              "last": 4228,
+              "fifo2": 4228,
+              "anchored2": 4228,
+              "block128_last": 4680,
+              "block128_fifo2": 4680,
+              "block128_anchored2": 4680
+            },
+            "detour": {
+              "tokens": 1391,
+              "last": 68,
+              "fifo2": 68,
+              "anchored2": 68,
+              "block128_last": 111,
+              "block128_fifo2": 111,
+              "block128_anchored2": 111
+            },
+            "return": {
+              "tokens": 2629,
+              "last": 1263,
+              "fifo2": 1263,
+              "anchored2": 1263,
+              "block128_last": 1349,
+              "block128_fifo2": 1349,
+              "block128_anchored2": 1349
+            }
+          }
+        },
+        "clean": {
+          "total": {
+            "tokens": 4930,
+            "last": 3431,
+            "fifo2": 3305,
+            "anchored2": 3337,
+            "block128_last": 3906,
+            "block128_fifo2": 3778,
+            "block128_anchored2": 3778
+          },
+          "phases": {
+            "other": {
+              "tokens": 3612,
+              "last": 2191,
+              "fifo2": 2069,
+              "anchored2": 2097,
+              "block128_last": 2588,
+              "block128_fifo2": 2460,
+              "block128_anchored2": 2460
+            },
+            "detour": {
+              "tokens": 62,
+              "last": 25,
+              "fifo2": 21,
+              "anchored2": 25,
+              "block128_last": 62,
+              "block128_fifo2": 62,
+              "block128_anchored2": 62
+            },
+            "return": {
+              "tokens": 1256,
+              "last": 1215,
+              "fifo2": 1215,
+              "anchored2": 1215,
+              "block128_last": 1256,
+              "block128_fifo2": 1256,
+              "block128_anchored2": 1256
+            }
+          }
+        }
+      }
+    },
+    "venue": {
+      "overflow": [],
+      "missing": {},
+      "modes": {
+        "full": {
+          "total": {
+            "tokens": 28739,
+            "last": 6209,
+            "fifo2": 6209,
+            "anchored2": 6209,
+            "block128_last": 6851,
+            "block128_fifo2": 6851,
+            "block128_anchored2": 6851
+          },
+          "phases": {
+            "other": {
+              "tokens": 24447,
+              "last": 4788,
+              "fifo2": 4788,
+              "anchored2": 4788,
+              "block128_last": 5375,
+              "block128_fifo2": 5375,
+              "block128_anchored2": 5375
+            },
+            "detour": {
+              "tokens": 1487,
+              "last": 79,
+              "fifo2": 79,
+              "anchored2": 79,
+              "block128_last": 79,
+              "block128_fifo2": 79,
+              "block128_anchored2": 79
+            },
+            "return": {
+              "tokens": 2805,
+              "last": 1342,
+              "fifo2": 1342,
+              "anchored2": 1342,
+              "block128_last": 1397,
+              "block128_fifo2": 1397,
+              "block128_anchored2": 1397
+            }
+          }
+        },
+        "clean": {
+          "total": {
+            "tokens": 6430,
+            "last": 4036,
+            "fifo2": 3842,
+            "anchored2": 3987,
+            "block128_last": 4894,
+            "block128_fifo2": 4638,
+            "block128_anchored2": 4894
+          },
+          "phases": {
+            "other": {
+              "tokens": 4933,
+              "last": 2613,
+              "fifo2": 2468,
+              "anchored2": 2613,
+              "block128_last": 3397,
+              "block128_fifo2": 3141,
+              "block128_anchored2": 3397
+            },
+            "detour": {
+              "tokens": 61,
+              "last": 24,
+              "fifo2": 24,
+              "anchored2": 24,
+              "block128_last": 61,
+              "block128_fifo2": 61,
+              "block128_anchored2": 61
+            },
+            "return": {
+              "tokens": 1436,
+              "last": 1399,
+              "fifo2": 1350,
+              "anchored2": 1350,
+              "block128_last": 1436,
+              "block128_fifo2": 1436,
+              "block128_anchored2": 1436
+            }
+          }
+        }
+      }
+    },
+    "edition": {
+      "overflow": [],
+      "missing": {},
+      "modes": {
+        "full": {
+          "total": {
+            "tokens": 37904,
+            "last": 7313,
+            "fifo2": 7313,
+            "anchored2": 7313,
+            "block128_last": 8080,
+            "block128_fifo2": 8080,
+            "block128_anchored2": 8080
+          },
+          "phases": {
+            "other": {
+              "tokens": 32706,
+              "last": 5608,
+              "fifo2": 5608,
+              "anchored2": 5608,
+              "block128_last": 6210,
+              "block128_fifo2": 6210,
+              "block128_anchored2": 6210
+            },
+            "detour": {
+              "tokens": 1795,
+              "last": 75,
+              "fifo2": 75,
+              "anchored2": 75,
+              "block128_last": 131,
+              "block128_fifo2": 131,
+              "block128_anchored2": 131
+            },
+            "return": {
+              "tokens": 3403,
+              "last": 1630,
+              "fifo2": 1630,
+              "anchored2": 1630,
+              "block128_last": 1739,
+              "block128_fifo2": 1739,
+              "block128_anchored2": 1739
+            }
+          }
+        },
+        "clean": {
+          "total": {
+            "tokens": 7682,
+            "last": 4628,
+            "fifo2": 4409,
+            "anchored2": 4628,
+            "block128_last": 5378,
+            "block128_fifo2": 5122,
+            "block128_anchored2": 5378
+          },
+          "phases": {
+            "other": {
+              "tokens": 5756,
+              "last": 2922,
+              "fifo2": 2756,
+              "anchored2": 2922,
+              "block128_last": 3452,
+              "block128_fifo2": 3324,
+              "block128_anchored2": 3452
+            },
+            "detour": {
+              "tokens": 132,
+              "last": 22,
+              "fifo2": 18,
+              "anchored2": 22,
+              "block128_last": 132,
+              "block128_fifo2": 132,
+              "block128_anchored2": 132
+            },
+            "return": {
+              "tokens": 1794,
+              "last": 1684,
+              "fifo2": 1635,
+              "anchored2": 1684,
+              "block128_last": 1794,
+              "block128_fifo2": 1666,
+              "block128_anchored2": 1794
+            }
+          }
+        }
+      }
+    },
+    "permits": {
+      "overflow": [],
+      "missing": {},
+      "modes": {
+        "full": {
+          "total": {
+            "tokens": 45951,
+            "last": 8177,
+            "fifo2": 8177,
+            "anchored2": 8177,
+            "block128_last": 9087,
+            "block128_fifo2": 9087,
+            "block128_anchored2": 9087
+          },
+          "phases": {
+            "other": {
+              "tokens": 40245,
+              "last": 6294,
+              "fifo2": 6294,
+              "anchored2": 6294,
+              "block128_last": 7093,
+              "block128_fifo2": 7093,
+              "block128_anchored2": 7093
+            },
+            "detour": {
+              "tokens": 1969,
+              "last": 91,
+              "fifo2": 91,
+              "anchored2": 91,
+              "block128_last": 177,
+              "block128_fifo2": 177,
+              "block128_anchored2": 177
+            },
+            "return": {
+              "tokens": 3737,
+              "last": 1792,
+              "fifo2": 1792,
+              "anchored2": 1792,
+              "block128_last": 1817,
+              "block128_fifo2": 1817,
+              "block128_anchored2": 1817
+            }
+          }
+        },
+        "clean": {
+          "total": {
+            "tokens": 9135,
+            "last": 5869,
+            "fifo2": 5379,
+            "anchored2": 5790,
+            "block128_last": 6575,
+            "block128_fifo2": 6319,
+            "block128_anchored2": 6575
+          },
+          "phases": {
+            "other": {
+              "tokens": 7156,
+              "last": 3964,
+              "fifo2": 3553,
+              "anchored2": 3964,
+              "block128_last": 4596,
+              "block128_fifo2": 4340,
+              "block128_anchored2": 4596
+            },
+            "detour": {
+              "tokens": 61,
+              "last": 24,
+              "fifo2": 24,
+              "anchored2": 24,
+              "block128_last": 61,
+              "block128_fifo2": 61,
+              "block128_anchored2": 61
+            },
+            "return": {
+              "tokens": 1918,
+              "last": 1881,
+              "fifo2": 1802,
+              "anchored2": 1802,
+              "block128_last": 1918,
+              "block128_fifo2": 1918,
+              "block128_anchored2": 1918
+            }
+          }
+        }
+      }
+    }
+  },
+  "totals": {
+    "full": {
+      "tokens": 317845,
+      "last": 57053,
+      "fifo2": 57053,
+      "anchored2": 57053,
+      "block128_last": 64533,
+      "block128_fifo2": 64533,
+      "block128_anchored2": 64533
+    },
+    "clean": {
+      "tokens": 61235,
+      "last": 39932,
+      "fifo2": 37005,
+      "anchored2": 39261,
+      "block128_last": 47411,
+      "block128_fifo2": 44339,
+      "block128_anchored2": 46899
+    }
+  }
+}

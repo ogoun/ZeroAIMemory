@@ -1,0 +1,244 @@
+{
+  "synthetic": true,
+  "fixture_sha256": "1072cc118c4a27b731770705b8ad1dafa9d10fdc8ebadb4564c1853b33839604",
+  "setup_id": 0,
+  "before": {
+    "server": "1ea5ef81544778f04d0dbb2b56262fa30e9d46695651b0ce9020cacd8a12e96c",
+    "tokenizer": "0997f410c57a1f4e53b09e4be8f4a172d90edd9564368fb0847030937229b9f3",
+    "totals": {
+      "history": {
+        "tokens": 23697,
+        "last": 4443,
+        "best": 4443
+      },
+      "clean": {
+        "tokens": 6280,
+        "last": 5282,
+        "best": 4965
+      },
+      "catalog": {
+        "tokens": 7556,
+        "last": 5282,
+        "best": 4965
+      },
+      "id_first": {
+        "tokens": 6327,
+        "last": 6292,
+        "best": 6291
+      },
+      "id_last": {
+        "tokens": 6316,
+        "last": 5318,
+        "best": 5001
+      }
+    },
+    "evidence": [
+      {
+        "turn": 3,
+        "selected": [],
+        "missing": 0,
+        "extra": 0,
+        "bytes": 0
+      },
+      {
+        "turn": 4,
+        "selected": [
+          0,
+          1
+        ],
+        "missing": 0,
+        "extra": 0,
+        "bytes": 288
+      },
+      {
+        "turn": 6,
+        "selected": [
+          0,
+          4,
+          5
+        ],
+        "missing": 0,
+        "extra": 0,
+        "bytes": 488
+      },
+      {
+        "turn": 8,
+        "selected": [
+          0,
+          4,
+          6,
+          7
+        ],
+        "missing": 0,
+        "extra": 0,
+        "bytes": 606
+      },
+      {
+        "turn": 9,
+        "selected": [
+          0,
+          1,
+          2,
+          5,
+          6,
+          7,
+          8
+        ],
+        "missing": 0,
+        "extra": 4,
+        "bytes": 3525
+      },
+      {
+        "turn": 10,
+        "selected": [
+          0,
+          1,
+          4,
+          5,
+          6,
+          7,
+          8,
+          9
+        ],
+        "missing": 0,
+        "extra": 3,
+        "bytes": 975
+      },
+      {
+        "turn": 11,
+        "selected": [
+          0,
+          1,
+          5,
+          6,
+          7,
+          8,
+          9
+        ],
+        "missing": 0,
+        "extra": 3,
+        "bytes": 747
+      }
+    ],
+    "exact_markers": 4,
+    "text_bytes": 6629,
+    "table_in_calculations": 0,
+    "measurements": [
+      "13757806c7da8a32e34a55d72dc132fa8a80564cbdcdb27c0651117f76aec07b",
+      "9dd76c062e1a90dee6129967eacc78d1291d218a4b43704437b8e280616f91ba"
+    ]
+  },
+  "after": {
+    "server": "1489753985e1eb739cc42a8b970afcb0c2c63d62a7e4f22751a8be294327fca6",
+    "tokenizer": "0997f410c57a1f4e53b09e4be8f4a172d90edd9564368fb0847030937229b9f3",
+    "totals": {
+      "history": {
+        "tokens": 23697,
+        "last": 4443,
+        "best": 4443
+      },
+      "clean": {
+        "tokens": 3858,
+        "last": 2804,
+        "best": 2651
+      },
+      "catalog": {
+        "tokens": 5134,
+        "last": 2804,
+        "best": 2651
+      },
+      "id_first": {
+        "tokens": 3905,
+        "last": 3870,
+        "best": 3869
+      },
+      "id_last": {
+        "tokens": 3894,
+        "last": 2840,
+        "best": 2687
+      }
+    },
+    "evidence": [
+      {
+        "turn": 3,
+        "selected": [],
+        "missing": 0,
+        "extra": 0,
+        "bytes": 0
+      },
+      {
+        "turn": 4,
+        "selected": [
+          0,
+          1
+        ],
+        "missing": 0,
+        "extra": 0,
+        "bytes": 288
+      },
+      {
+        "turn": 6,
+        "selected": [
+          0,
+          1,
+          4,
+          5
+        ],
+        "missing": 0,
+        "extra": 0,
+        "bytes": 570
+      },
+      {
+        "turn": 8,
+        "selected": [
+          0,
+          1,
+          4,
+          6,
+          7
+        ],
+        "missing": 0,
+        "extra": 0,
+        "bytes": 688
+      },
+      {
+        "turn": 9,
+        "selected": [
+          0,
+          5,
+          6,
+          7,
+          8
+        ],
+        "missing": 0,
+        "extra": 0,
+        "bytes": 539
+      },
+      {
+        "turn": 10,
+        "selected": [
+          0
+        ],
+        "missing": 0,
+        "extra": 0,
+        "bytes": 206
+      },
+      {
+        "turn": 11,
+        "selected": [
+          0
+        ],
+        "missing": 0,
+        "extra": 0,
+        "bytes": 206
+      }
+    ],
+    "exact_markers": 7,
+    "text_bytes": 2497,
+    "table_in_calculations": 2,
+    "measurements": [
+      "32512a0aefdcdb4a073435589460a547f482734bb344dc134d1d1d459de842c7",
+      "eb0e47a4f62e26fa251bea94bd6154dfe337a34f92cc0a1bca16c33cc394922d"
+    ]
+  }
+}

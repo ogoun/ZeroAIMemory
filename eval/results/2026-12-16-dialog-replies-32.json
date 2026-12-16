@@ -1,0 +1,561 @@
+{
+  "synthetic": true,
+  "driver": "9f6b564731ec188cba94edfdb01aa9224f0cba52c00cb6a31fa9919f2b92ace1",
+  "migration": "9759d51701a472d42fed9af184419bccaf99f2eaf40bde23dd1f7b3e6a44b89c",
+  "transfer_cost": {
+    "tokenizer": "0997f410c57a1f4e53b09e4be8f4a172d90edd9564368fb0847030937229b9f3",
+    "unit": "tokenized_json",
+    "rows": [
+      {
+        "turn": 1,
+        "removed": [],
+        "history": {
+          "tokens": 1468,
+          "last": 1431,
+          "best": 1431
+        },
+        "clean": {
+          "tokens": 1464,
+          "last": 1427,
+          "best": 1427
+        },
+        "labelled": {
+          "tokens": 1464,
+          "last": 1427,
+          "best": 1427
+        }
+      },
+      {
+        "turn": 2,
+        "removed": [],
+        "history": {
+          "tokens": 1512,
+          "last": 1413,
+          "best": 1413
+        },
+        "clean": {
+          "tokens": 170,
+          "last": 75,
+          "best": 75
+        },
+        "labelled": {
+          "tokens": 170,
+          "last": 75,
+          "best": 75
+        }
+      },
+      {
+        "turn": 3,
+        "removed": [],
+        "history": {
+          "tokens": 1553,
+          "last": 66,
+          "best": 66
+        },
+        "clean": {
+          "tokens": 60,
+          "last": 23,
+          "best": 19
+        },
+        "labelled": {
+          "tokens": 60,
+          "last": 23,
+          "best": 19
+        }
+      },
+      {
+        "turn": 4,
+        "removed": [],
+        "history": {
+          "tokens": 2942,
+          "last": 1412,
+          "best": 1412
+        },
+        "clean": {
+          "tokens": 1552,
+          "last": 1515,
+          "best": 1407
+        },
+        "labelled": {
+          "tokens": 1552,
+          "last": 1515,
+          "best": 1407
+        }
+      },
+      {
+        "turn": 5,
+        "removed": [
+          2
+        ],
+        "history": {
+          "tokens": 3004,
+          "last": 1430,
+          "best": 1430
+        },
+        "clean": {
+          "tokens": 276,
+          "last": 92,
+          "best": 92
+        },
+        "labelled": {
+          "tokens": 237,
+          "last": 83,
+          "best": 83
+        }
+      },
+      {
+        "turn": 6,
+        "removed": [
+          5
+        ],
+        "history": {
+          "tokens": 3062,
+          "last": 101,
+          "best": 101
+        },
+        "clean": {
+          "tokens": 295,
+          "last": 141,
+          "best": 141
+        },
+        "labelled": {
+          "tokens": 225,
+          "last": 27,
+          "best": 27
+        }
+      },
+      {
+        "turn": 7,
+        "removed": [],
+        "history": {
+          "tokens": 3110,
+          "last": 79,
+          "best": 79
+        },
+        "clean": {
+          "tokens": 382,
+          "last": 228,
+          "best": 149
+        },
+        "labelled": {
+          "tokens": 382,
+          "last": 228,
+          "best": 198
+        }
+      },
+      {
+        "turn": 8,
+        "removed": [
+          5,
+          6
+        ],
+        "history": {
+          "tokens": 3159,
+          "last": 78,
+          "best": 78
+        },
+        "clean": {
+          "tokens": 337,
+          "last": 233,
+          "best": 233
+        },
+        "labelled": {
+          "tokens": 217,
+          "last": 113,
+          "best": 113
+        }
+      },
+      {
+        "turn": 9,
+        "removed": [
+          5,
+          6
+        ],
+        "history": {
+          "tokens": 3211,
+          "last": 82,
+          "best": 82
+        },
+        "clean": {
+          "tokens": 247,
+          "last": 143,
+          "best": 143
+        },
+        "labelled": {
+          "tokens": 127,
+          "last": 32,
+          "best": 28
+        }
+      },
+      {
+        "turn": 10,
+        "removed": [],
+        "history": {
+          "tokens": 3254,
+          "last": 75,
+          "best": 75
+        },
+        "clean": {
+          "tokens": 240,
+          "last": 21,
+          "best": 21
+        },
+        "labelled": {
+          "tokens": 240,
+          "last": 145,
+          "best": 136
+        }
+      },
+      {
+        "turn": 11,
+        "removed": [],
+        "history": {
+          "tokens": 3300,
+          "last": 71,
+          "best": 71
+        },
+        "clean": {
+          "tokens": 563,
+          "last": 459,
+          "best": 210
+        },
+        "labelled": {
+          "tokens": 563,
+          "last": 459,
+          "best": 210
+        }
+      },
+      {
+        "turn": 12,
+        "removed": [
+          5,
+          6
+        ],
+        "history": {
+          "tokens": 3348,
+          "last": 76,
+          "best": 76
+        },
+        "clean": {
+          "tokens": 325,
+          "last": 221,
+          "best": 110
+        },
+        "labelled": {
+          "tokens": 205,
+          "last": 101,
+          "best": 101
+        }
+      },
+      {
+        "turn": 13,
+        "removed": [],
+        "history": {
+          "tokens": 3407,
+          "last": 87,
+          "best": 87
+        },
+        "clean": {
+          "tokens": 665,
+          "last": 561,
+          "best": 130
+        },
+        "labelled": {
+          "tokens": 665,
+          "last": 561,
+          "best": 130
+        }
+      },
+      {
+        "turn": 14,
+        "removed": [
+          5,
+          6,
+          10,
+          11,
+          12
+        ],
+        "history": {
+          "tokens": 3449,
+          "last": 84,
+          "best": 84
+        },
+        "clean": {
+          "tokens": 421,
+          "last": 317,
+          "best": 124
+        },
+        "labelled": {
+          "tokens": 174,
+          "last": 70,
+          "best": 69
+        }
+      },
+      {
+        "turn": 15,
+        "removed": [
+          5,
+          6,
+          10,
+          12,
+          14
+        ],
+        "history": {
+          "tokens": 3499,
+          "last": 72,
+          "best": 72
+        },
+        "clean": {
+          "tokens": 471,
+          "last": 72,
+          "best": 72
+        },
+        "labelled": {
+          "tokens": 225,
+          "last": 120,
+          "best": 120
+        }
+      },
+      {
+        "turn": 16,
+        "removed": [
+          2,
+          5,
+          6,
+          7,
+          8,
+          9,
+          14
+        ],
+        "history": {
+          "tokens": 3567,
+          "last": 98,
+          "best": 98
+        },
+        "clean": {
+          "tokens": 635,
+          "last": 531,
+          "best": 144
+        },
+        "labelled": {
+          "tokens": 300,
+          "last": 196,
+          "best": 106
+        }
+      }
+    ],
+    "totals": {
+      "history": {
+        "tokens": 46845,
+        "last": 6655,
+        "best": 6655
+      },
+      "clean": {
+        "tokens": 8103,
+        "last": 6059,
+        "best": 4497
+      },
+      "labelled": {
+        "tokens": 6806,
+        "last": 5175,
+        "best": 4249
+      }
+    }
+  },
+  "transfer": "1e8f25012cd3229db85b770a58adbe0fdd0d0faf44380f05173a3ad394a0d68a",
+  "transfer_turns": 16,
+  "transfer_changed": [],
+  "before": {
+    "server": "b8f465c5971d65f57595b139dca667168a505e112069c15e59b8bb3637fa173c",
+    "variants": {
+      "reference": {
+        "13": [
+          0,
+          1,
+          8
+        ],
+        "14": [
+          0
+        ],
+        "15": [
+          0
+        ]
+      },
+      "site": {
+        "13": [
+          0,
+          1,
+          8,
+          12
+        ],
+        "14": [
+          0,
+          12
+        ],
+        "15": [
+          0,
+          12
+        ]
+      },
+      "labels": {
+        "13": [
+          0,
+          1,
+          8,
+          12
+        ],
+        "14": [
+          0,
+          12
+        ],
+        "15": [
+          0,
+          12
+        ]
+      },
+      "disputed": {
+        "13": [
+          0,
+          1,
+          8,
+          12
+        ],
+        "14": [
+          0
+        ],
+        "15": [
+          0,
+          12
+        ]
+      },
+      "invented": {
+        "13": [
+          0,
+          1,
+          8,
+          12
+        ],
+        "14": [
+          0,
+          12
+        ],
+        "15": [
+          0,
+          1,
+          2,
+          4,
+          5,
+          6,
+          7,
+          8,
+          9,
+          10,
+          11,
+          12,
+          13,
+          14
+        ]
+      }
+    },
+    "neighbors": {
+      "2": [
+        64
+      ],
+      "9": [
+        62
+      ]
+    }
+  },
+  "after": {
+    "server": "f38dcff44bbf40f1bf2482c4264398312041691873d1a24ad6252b0240c2f37a",
+    "variants": {
+      "reference": {
+        "13": [
+          0,
+          1,
+          8
+        ],
+        "14": [
+          0
+        ],
+        "15": [
+          0
+        ]
+      },
+      "site": {
+        "13": [
+          0,
+          1,
+          8,
+          12
+        ],
+        "14": [
+          0
+        ],
+        "15": [
+          0
+        ]
+      },
+      "labels": {
+        "13": [
+          0,
+          1,
+          8,
+          12
+        ],
+        "14": [
+          0
+        ],
+        "15": [
+          0
+        ]
+      },
+      "disputed": {
+        "13": [
+          0,
+          1,
+          8,
+          12
+        ],
+        "14": [
+          0
+        ],
+        "15": [
+          0,
+          12
+        ]
+      },
+      "invented": {
+        "13": [
+          0,
+          1,
+          8,
+          12
+        ],
+        "14": [
+          0
+        ],
+        "15": [
+          0,
+          1,
+          2,
+          4,
+          5,
+          6,
+          7,
+          8,
+          9,
+          10,
+          11,
+          12,
+          13,
+          14
+        ]
+      }
+    },
+    "neighbors": {
+      "2": [],
+      "9": []
+    }
+  }
+}

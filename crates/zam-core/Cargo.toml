@@ -12,6 +12,7 @@ sqlite = ["dep:rusqlite"]
 [dependencies]
 uuid.workspace = true
 rand.workspace = true
+rust-stemmers.workspace = true
 sha2.workspace = true
 serde.workspace = true
 # снимок из шагов посредника и таблица инструментов агентов (M9.1 §8.4): аргументы вызовов — JSON

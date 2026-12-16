@@ -302,6 +302,7 @@ async fn source_change_makes_stale_with_list() {
         .json();
     assert_eq!(g["stale"].as_array().unwrap().len(), 2, "{g}");
     assert_eq!(g["stale"][1]["reason"], "deleted");
+    assert_eq!(g["summary"], "", "deleted source leaked via cache: {g}");
     let l = a
         .t(Method::GET, "/api/v1/cache?state=stale", None)
         .await

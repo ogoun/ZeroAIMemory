@@ -25,15 +25,33 @@ use crate::attrib::attribution;
 use crate::auth::{Client, Principal};
 use crate::error::ApiError;
 
+#[derive(Deserialize)]
+pub struct RevisionQuery {
+    as_of: Option<String>,
+}
+
 /// `GET /nodes/{id}/revisions` → `[RevisionInfo]`, новые первыми.
 pub async fn revisions(
     State(st): State<AppState>,
     p: Principal,
     headers: HeaderMap,
     Path(id): Path<String>,
+    q: Result<Query<RevisionQuery>, QueryRejection>,
 ) -> Result<Json<Vec<RevisionInfo>>, ApiError> {
     let sc = node_scope(&st, &p, &headers, &id, Mode::Read).await?;
     let mut revs = list_revisions(&sc.db, sc.node.id).await?;
+    if let Some(raw) = query(q)?.as_of {
+        live(&sc)?;
+        let at = raw
+            .parse::<jiff::Timestamp>()
+            .map_err(|_| ApiError::BadRequest("as_of: RFC 3339".into()))?;
+        revs = revs
+            .into_iter()
+            .filter(|r| r.ts <= at)
+            .max_by_key(|r| (r.ts, r.rev))
+            .into_iter()
+            .collect();
+    }
     // сообщение правки — свободный текст автора
     for m in revs.iter_mut().filter_map(|r| r.message.as_mut()) {
         agent_view::view_in_place(&p, m);

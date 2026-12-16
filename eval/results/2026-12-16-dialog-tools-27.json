@@ -1,0 +1,204 @@
+{
+  "synthetic": true,
+  "scripted": true,
+  "provider_calls": 0,
+  "helper_calls": 0,
+  "retries": 0,
+  "unit": "tokenized_json",
+  "server": "77b57f85fcf6b84282e2c4e1550b593573ec44eb152f52eb39f0f8eb1200e59e",
+  "tokenizer": "0997f410c57a1f4e53b09e4be8f4a172d90edd9564368fb0847030937229b9f3",
+  "driver": "80d70f863c17be6e1655b4c73475c0e026e9cf89a8170a4ee05bb2d88875f592",
+  "client": "9c5c51c29951f11508f6a6b60c328e6b23ab4d6668f401bd5b2e5e87a3117379",
+  "receipts": 4,
+  "rejected": 15,
+  "reads": 2,
+  "reservations": 1,
+  "rows": [
+    {
+      "turn": 1,
+      "granted": 1,
+      "calls": 1,
+      "scripted_output": 17,
+      "scoped": [
+        {
+          "tokens": 181,
+          "last": 181
+        },
+        {
+          "tokens": 204,
+          "last": 25
+        }
+      ],
+      "catalog": [
+        {
+          "tokens": 299,
+          "last": 299
+        },
+        {
+          "tokens": 322,
+          "last": 25
+        }
+      ],
+      "tools_last": [
+        {
+          "tokens": 180,
+          "last": 180
+        },
+        {
+          "tokens": 204,
+          "last": 25
+        }
+      ],
+      "evidence_first": [
+        {
+          "tokens": 181,
+          "last": 181
+        },
+        {
+          "tokens": 204,
+          "last": 25
+        }
+      ]
+    },
+    {
+      "turn": 2,
+      "granted": 0,
+      "calls": 0,
+      "scripted_output": 3,
+      "scoped": [
+        {
+          "tokens": 151,
+          "last": 118
+        }
+      ],
+      "catalog": [
+        {
+          "tokens": 307,
+          "last": 76
+        }
+      ],
+      "tools_last": [
+        {
+          "tokens": 151,
+          "last": 79
+        }
+      ],
+      "evidence_first": [
+        {
+          "tokens": 151,
+          "last": 79
+        }
+      ]
+    },
+    {
+      "turn": 3,
+      "granted": 1,
+      "calls": 1,
+      "scripted_output": 17,
+      "scoped": [
+        {
+          "tokens": 224,
+          "last": 191
+        },
+        {
+          "tokens": 247,
+          "last": 25
+        }
+      ],
+      "catalog": [
+        {
+          "tokens": 340,
+          "last": 45
+        },
+        {
+          "tokens": 363,
+          "last": 25
+        }
+      ],
+      "tools_last": [
+        {
+          "tokens": 223,
+          "last": 87
+        },
+        {
+          "tokens": 247,
+          "last": 25
+        }
+      ],
+      "evidence_first": [
+        {
+          "tokens": 224,
+          "last": 88
+        },
+        {
+          "tokens": 247,
+          "last": 25
+        }
+      ]
+    },
+    {
+      "turn": 4,
+      "granted": 1,
+      "calls": 1,
+      "scripted_output": 17,
+      "scoped": [
+        {
+          "tokens": 256,
+          "last": 220
+        },
+        {
+          "tokens": 279,
+          "last": 25
+        }
+      ],
+      "catalog": [
+        {
+          "tokens": 374,
+          "last": 47
+        },
+        {
+          "tokens": 397,
+          "last": 25
+        }
+      ],
+      "tools_last": [
+        {
+          "tokens": 255,
+          "last": 87
+        },
+        {
+          "tokens": 279,
+          "last": 25
+        }
+      ],
+      "evidence_first": [
+        {
+          "tokens": 256,
+          "last": 88
+        },
+        {
+          "tokens": 279,
+          "last": 25
+        }
+      ]
+    }
+  ],
+  "totals": {
+    "scoped": {
+      "tokens": 1542,
+      "last": 785
+    },
+    "catalog": {
+      "tokens": 2402,
+      "last": 542
+    },
+    "tools_last": {
+      "tokens": 1539,
+      "last": 508
+    },
+    "evidence_first": {
+      "tokens": 1542,
+      "last": 511
+    }
+  }
+}

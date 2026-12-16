@@ -31,7 +31,7 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{Receiver, channel};
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -48,6 +48,8 @@ use super::split::{Part, split};
 use super::tokens::{Counter, READ_BUDGET, read_elements, reread_items, reread_need};
 use super::{Device, EvalArgs, Mode, Paths};
 use crate::smoke::{admin_login, agent_with, api_with, scrub_zam_env};
+
+mod fixture;
 
 /// Минимум сессий набора, стандартного и тяжёлого профилей (§3.1).
 /// Ревью задачи 4 (I1): стандартных ≥ 16 — holdout профиля ≥ 6; тяжёлых ≥ 6 с разными мирами.
@@ -657,6 +659,7 @@ pub mod class {
 pub enum HookAgent {
     Claude,
     Codex,
+    Kimi,
 }
 
 impl HookAgent {
@@ -664,6 +667,7 @@ impl HookAgent {
         match self {
             HookAgent::Claude => "claude",
             HookAgent::Codex => "codex",
+            HookAgent::Kimi => "kimi",
         }
     }
 }
@@ -1169,7 +1173,7 @@ impl Play<'_> {
             self.run.steps[i].bad_output = true;
             self.run
                 .notes
-                .push(format!("{cmd} ({label}): вывод хука — не JSON Claude Code"));
+                .push(format!("{cmd} ({label}): неизвестный формат вывода хука"));
         }
         Ok(i)
     }
@@ -2421,12 +2425,25 @@ struct RealDriver {
 impl Driver for RealDriver {
     fn hook(&mut self, cmd: &str, mut input: Value) -> Result<HookOut> {
         input["cwd"] = json!(self.hooks.project.to_string_lossy());
-        if let Some(t) = &self.transcript {
+        let kimi = self.hooks.agent == Some("kimi");
+        if kimi {
+            fixture::kimi_input(&mut input);
+        } else if let Some(t) = &self.transcript {
             input["transcript_path"] = json!(t.to_string_lossy());
         }
         let before = self.hooks.log_lines();
         let (out, _) = self.hooks.run(cmd, &input)?;
-        let (text, bad_output) = hook_text(&out);
+        // Claude Code принимает инструкцию PreCompact прямо в stdout.
+        let (text, bad_output) = if kimi {
+            fixture::kimi_output(&input, &out)
+        } else if input["hook_event_name"] == "PreCompact"
+            && self.hooks.agent.unwrap_or("claude") == "claude"
+            && !out.trim_start().starts_with('{')
+        {
+            (out.trim_end().to_owned(), false)
+        } else {
+            hook_text(&out)
+        };
         Ok(HookOut {
             text,
             log: self.hooks.new_log(before),
@@ -2462,7 +2479,7 @@ fn db_time(t: jiff::Timestamp) -> String {
     )
 }
 
-/// «Обрыв» сессии `session` в базе пользователя сервера `data` (§8а): последнее обращение
+/// «Обрыв» сессии `session` с потомками в тестовой базе (§8а): последнее обращение
 /// сдвигается на [`ABANDON_MIN`] минут назад — сервер перестаёт считать её живой. Часы сервера
 /// подменить нельзя (release-сборка), ждать 10 минут на сессию — тоже; конца сессии
 /// (`ended_at`) при этом нет, как и у настоящего обрыва. Сервер работает: правка — одной
@@ -2479,13 +2496,7 @@ fn abandon_session(data: &Path, session: &str) -> Result<()> {
         }
         let c = rusqlite::Connection::open(&db).with_context(|| db.display().to_string())?;
         c.busy_timeout(Duration::from_secs(5))?;
-        // база без таблицы сессий (старая схема) — пропуск
-        n += c
-            .execute(
-                "UPDATE sessions SET last_seen_at = ?2 WHERE id = ?1 AND ended_at IS NULL",
-                rusqlite::params![session, at],
-            )
-            .unwrap_or(0);
+        n += usize::from(fixture::abandon_tree(&c, session, &at)?);
     }
     if n != 1 {
         bail!("обрыв сессии {session}: обновлено строк {n} (сессии нет или она завершена)");
@@ -2502,6 +2513,7 @@ fn prepare_transcript(
     dir: &Path,
     project: &Path,
     sid: &str,
+    agent: Option<HookAgent>,
 ) -> Result<PathBuf> {
     let src = corpus_dir
         .join(TRANSCRIPTS_DIR)
@@ -2512,9 +2524,33 @@ fn prepare_transcript(
         .replace("\r\n", "\n")
         .replace("@ROOT@", &root[1..root.len() - 1])
         .replace("@SESSION@", sid);
-    let out_dir = dir.join("agent-transcripts");
+    let (out_dir, file_name, text) = match agent {
+        Some(HookAgent::Kimi) => {
+            ensure!(
+                !sid.is_empty()
+                    && !sid.contains("..")
+                    && sid
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)),
+                "недопустимый id сессии Kimi"
+            );
+            (
+                dir.join("home/.kimi-code/sessions/ts2")
+                    .join(sid)
+                    .join("agents/main"),
+                "wire.jsonl".to_owned(),
+                fixture::kimi_transcript(&text)?,
+            )
+        }
+        Some(HookAgent::Codex) => (
+            dir.join("agent-transcripts"),
+            format!("{sid}.jsonl"),
+            fixture::codex_transcript(&text, sid, project)?,
+        ),
+        _ => (dir.join("agent-transcripts"), format!("{sid}.jsonl"), text),
+    };
     fs::create_dir_all(&out_dir)?;
-    let out = out_dir.join(format!("{sid}.jsonl"));
+    let out = out_dir.join(file_name);
     fs::write(&out, text).with_context(|| format!("запись {}", out.display()))?;
     Ok(out)
 }
@@ -2909,6 +2945,7 @@ fn run_session(
     label: &str,
     count: Count<'_>,
     agent: Option<HookAgent>,
+    kimi_bin: Option<&Path>,
     team: bool,
 ) -> Result<SessionRun> {
     let w = world(sp, corpus)?;
@@ -2935,6 +2972,13 @@ fn run_session(
     let dir = p.work.join(&name);
     let mut hooks = Hooks::prepare(&dir, zam.to_path_buf(), &s.base, s.token())?;
     hooks.agent = agent.map(HookAgent::as_str);
+    if let Some(bin) = kimi_bin {
+        let dest = hooks.home.join(".kimi-code/bin");
+        fs::create_dir_all(&dest)?;
+        let path = dest.join(format!("kimi{}", std::env::consts::EXE_SUFFIX));
+        // Ссылка только на копию в каталоге прогона, не на установленный клиент.
+        fs::hard_link(bin, &path).or_else(|_| fixture::copy_new(bin, &path))?;
+    }
     // свой репозиторий git: иначе карта кода видит ветку и коммит рабочей копии разработчика
     let gi = Command::new("git")
         .args(["init", "-q"])
@@ -2973,6 +3017,7 @@ fn run_session(
             &dir,
             &hooks.project,
             &sid,
+            agent,
         )?),
         None => None,
     };
@@ -2984,6 +3029,19 @@ fn run_session(
     };
     let mut r =
         play(&mut d, sp, &w, f, &refs, count, &sid).with_context(|| format!("сессия {}", sp.id))?;
+    if kimi_bin.is_some() {
+        let version: Value = serde_json::from_slice(&fs::read(
+            d.hooks.home.join(".zeroaimemory/kimi-version.json"),
+        )?)?;
+        ensure!(
+            version["version"].as_str().is_some_and(|s| !s.is_empty()),
+            "не удалось определить версию Kimi, проверьте hooks.log"
+        );
+        snotes.push(format!(
+            "Kimi Code {}, прогретый запуск",
+            version["version"]
+        ));
+    }
     if let Some(n) = wait_code_sync(&d.hooks) {
         snotes.push(n);
     }
@@ -3132,6 +3190,9 @@ pub fn main(a: &EvalArgs, p: &Paths) -> Result<()> {
     let Some(part) = a.split else {
         bail!("--sessions: укажите --split dev|holdout");
     };
+    if (a.hook_agent == Some(HookAgent::Kimi)) != a.kimi_bin.is_some() {
+        bail!("--hook-agent kimi и --kimi-bin используются вместе");
+    }
     let pts = session_points(a)?;
     let set_path = p.repo.join("eval").join("sessions.toml");
     let set = load_set(&set_path)?;
@@ -3253,6 +3314,12 @@ pub fn main(a: &EvalArgs, p: &Paths) -> Result<()> {
         .map(|(k, v)| (run::env_key(k), v.clone()))
         .collect();
     caps::check_known(&base_env)?;
+    let kimi_probe = a
+        .kimi_bin
+        .as_deref()
+        .map(|bin| fixture::warm_kimi(bin, &p.work))
+        .transpose()?;
+    let kimi_bin = kimi_probe.as_ref().map(fixture::KimiProbe::binary);
     // точки: сетка (задача 8c) или одна точка без имени; переопределения точки — поверх общих
     let mut results: Vec<(String, PathBuf, SessionsResult)> = Vec::new();
     let mut failed: Vec<String> = Vec::new();
@@ -3308,6 +3375,7 @@ pub fn main(a: &EvalArgs, p: &Paths) -> Result<()> {
                     &run_label,
                     &count,
                     a.hook_agent,
+                    kimi_bin.as_deref(),
                     a.team,
                 )
                 .with_context(|| {

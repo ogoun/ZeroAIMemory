@@ -1296,6 +1296,7 @@ fn session_start_sends_local_live_and_gone() {
     let text = std::fs::read_to_string(&me).unwrap();
     let b: Value = serde_json::from_str(&text).unwrap();
     assert_eq!(b["session_id"], "s-live", "{b}");
+    assert_eq!(b["agent_pid"], std::process::id(), "{b}");
     assert!(b["agent_started_at"].as_u64().is_some(), "{b}");
     assert!(
         b["agent_exe"].as_str().is_some_and(|s| !s.is_empty()),
@@ -1327,7 +1328,13 @@ fn session_start_sends_local_live_and_gone() {
         own["local_sessions"].clone()
     };
     // агента в цепочке нет: своего процесса агента нет, `s-live` — текущая сессия процесса теста
-    p.hook_env(&url, "session-start", "claude", &start("s-own"), &[collect]);
+    p.hook_env(
+        &url,
+        "session-start",
+        "claude",
+        &start("s-own"),
+        &[collect, ("ZAM_TEST_BINDING_AGENT", "none")],
+    );
     assert_eq!(
         local("s-own"),
         json!({"live": ["s-live"], "gone": ["s-gone"]}),

@@ -557,6 +557,16 @@ fn verify(c: &Connection, entries: Vec<CacheEntry>) -> Result<Vec<CacheHit>, Sto
             }
         }
         entry.sources = load_deps(c, entry.id)?;
+        // Never expose derived text after a source disappears or is withdrawn,
+        // even through a direct cache lookup outside the search path.
+        if stale.iter().any(|s| {
+            matches!(
+                s.reason,
+                StaleKind::Deleted | StaleKind::Retracted | StaleKind::Superseded
+            )
+        }) {
+            entry.summary.clear();
+        }
         out.push(CacheHit {
             entry,
             stale,

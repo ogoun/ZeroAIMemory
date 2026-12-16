@@ -1,0 +1,80 @@
+{
+  "synthetic": true,
+  "setup_included": true,
+  "scenes": [
+    "festival",
+    "transfer",
+    "migration",
+    "detour4",
+    "roster",
+    "freight",
+    "venue",
+    "edition",
+    "permits"
+  ],
+  "budget": 4096,
+  "diagnostic_budget": 16384,
+  "workflow": "32fec74b92e51ba964195c6cb706fca0da16dcc163b28bd0caed3c93653dce4a",
+  "consumer": "9c5c51c29951f11508f6a6b60c328e6b23ab4d6668f401bd5b2e5e87a3117379",
+  "servers": {
+    "before": "984a7170db40735c932285381ce0db1e66f33e64d777f852bb78b5432f310a59",
+    "after": "0789adc75637ce49e51a36e3ca240a30b47f4a0784ea212b3f453c1d37d97910"
+  },
+  "turns": 120,
+  "before": {
+    "sha256": "7b3498df67c3189f726371ce120c41ac50e4600af42231598c1458d391f18685",
+    "overflow": []
+  },
+  "after": {
+    "sha256": "d35777d731489155427308f01817ed0e67c4f943a0aaa1308c2e46eade802655",
+    "overflow": []
+  },
+  "changes": [
+    {
+      "scene": "edition",
+      "turn": 10,
+      "before": {
+        "overflow": false,
+        "request_bytes": 1883,
+        "diagnostic_bytes": null,
+        "sha256": "5030e29791f2feecb3bba7fa0e21ec24be70cb39acf61e67a25174c870b78fc4",
+        "sources": [
+          0,
+          1,
+          2,
+          4,
+          5,
+          6,
+          7,
+          8,
+          9
+        ],
+        "table_lines": {
+          "1": 4,
+          "4": 4
+        }
+      },
+      "after": {
+        "overflow": false,
+        "request_bytes": 1875,
+        "diagnostic_bytes": null,
+        "sha256": "3775848d3640da7d20c7917ee80acc5bf4b90695a5362e6d60759c870249d62a",
+        "sources": [
+          0,
+          1,
+          2,
+          4,
+          5,
+          6,
+          7,
+          8,
+          9
+        ],
+        "table_lines": {
+          "1": 4,
+          "4": 4
+        }
+      }
+    }
+  ]
+}

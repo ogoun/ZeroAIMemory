@@ -313,6 +313,8 @@ pub struct V2Input {
 /// есть».
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BriefV2 {
+    /// Text after all cuts, grouped by source. Never persisted in the run journal.
+    pub visible: Vec<(String, String, &'static str)>,
     pub text: String,
     pub included: Vec<usize>,
     pub attention: Vec<usize>,
@@ -546,6 +548,7 @@ pub fn assemble_v2(input: &V2Input, budget: usize, room: Option<Room>) -> BriefV
     }
     if (groups.is_empty() && attention.is_empty()) || !fits(&groups, &attention, &more) {
         return BriefV2 {
+            visible: Vec::new(),
             text: String::new(),
             included: Vec::new(),
             attention: Vec::new(),
@@ -553,6 +556,23 @@ pub fn assemble_v2(input: &V2Input, budget: usize, room: Option<Room>) -> BriefV
         };
     }
     BriefV2 {
+        visible: attention
+            .iter()
+            .filter_map(|a| {
+                Some((
+                    input.excerpts.get(a.excerpt)?.id.clone(),
+                    clip_word(&a.text, 240),
+                    "attention",
+                ))
+            })
+            .chain(groups.iter().map(|g| {
+                (
+                    g.excerpt.id.clone(),
+                    g.excerpt.text.trim().to_owned(),
+                    "excerpt",
+                )
+            }))
+            .collect(),
         text: render_v2(input, &groups, &attention, &more),
         included: groups
             .iter()
