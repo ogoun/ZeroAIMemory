@@ -7,7 +7,7 @@
 кода. Агенты (Claude Code, Codex, Kimi Code и другие) пользуются этой памятью сами, а вы видите и
 правите её в браузере.
 
-> **Статус: ранняя разработка.** Текущая версия — `0.0.40` (2026-12-14). До версии 1.0 API
+> **Статус: ранняя разработка.** Текущая версия — `0.0.41` (2026-12-17). До версии 1.0 API
 > и формат данных могут меняться. Что вошло в каждую версию — [CHANGELOG](CHANGELOG.md), этапы и
 > планы — [docs/status.md](docs/status.md).
 
@@ -771,6 +771,7 @@ Code, Codex, Kimi Code. У каждого участника решения св
 | [deploy/README-install.md](deploy/README-install.md) | установка и эксплуатация: первый запуск, службы, подключение агента, Vault, совместный доступ, модели, GPU, Qdrant, прокси, `doctor`, копии, обновление, перенос на другую машину, известные ограничения |
 | [docs/cli-reference.md](docs/cli-reference.md) | подробный справочник CLI, REST API и MCP: флаги и версии, с которых они работают |
 | [docs/api-compat.md](docs/api-compat.md) | для своих клиентов: правило совместимости `/api/v1`, признаки `features`, сессии, идемпотентность |
+| [Блоки контекста](docs/context-v2.schema.json) | схема `context_blocks_v2` и [пример клиента](eval/tools/dialogue_agent.py) для собственного агента |
 | [docs/features.md](docs/features.md) | полный перечень возможностей по этапам |
 | [docs/architecture.md](docs/architecture.md) | компоненты сервера, принципы хранения, каталог данных |
 | [docs/status.md](docs/status.md) | статус этапов и дорожная карта |

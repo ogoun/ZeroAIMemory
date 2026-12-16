@@ -8,6 +8,7 @@ pub mod blobs;
 pub mod cache;
 pub mod check;
 pub mod code;
+pub(crate) mod context_receipts;
 pub mod doc_import;
 pub mod doc_locator;
 pub mod doc_retry;
@@ -22,6 +23,7 @@ pub mod ideas;
 pub mod index;
 pub mod insights;
 pub mod nodes;
+pub(crate) mod observations;
 pub mod ocr;
 pub mod opened;
 pub mod previews;
@@ -517,10 +519,27 @@ fn service_routes(cfg: &ServerConfig) -> Router<AppState> {
                 .layer(DefaultBodyLimit::max(proxy_steps::STEPS_BODY_MAX)),
         )
         .route(
+            "/api/v1/sessions/{id}/steps/{seq}/observations/{call}",
+            get(observations::get)
+                .post(observations::add)
+                .layer(DefaultBodyLimit::max(4 * 1024 * 1024)),
+        )
+        .route(
             "/api/v1/sessions/{id}/usage",
             get(proxy_steps::session_totals),
         )
-        .route("/api/v1/sessions/{id}/context", get(proxy_steps::context))
+        .route(
+            "/api/v1/sessions/{id}/context/receipts",
+            get(context_receipts::get)
+                .post(context_receipts::add)
+                .layer(DefaultBodyLimit::max(4096)),
+        )
+        .route(
+            "/api/v1/sessions/{id}/context",
+            get(proxy_steps::context)
+                .post(proxy_steps::context_blocks)
+                .layer(DefaultBodyLimit::max(32 * 1024)),
+        )
         .route(
             "/api/v1/usage/models",
             get(proxy_steps::usage).post(proxy_steps::add_usage),

@@ -57,8 +57,8 @@ pub use zam_core::snapshot::LOCAL_SESSIONS_MAX;
 /// время, сохранённое при создании, переводом часов не затрагивается).
 pub const SAME_START_MS: u64 = 1000;
 
-/// Отладочная подмена агента цепочки (интеграционные тесты: родитель хука — процесс тестов, не
-/// агент): `parent` — непосредственный родитель считается агентом.
+/// В отладочном режиме `parent` назначает агентом непосредственного родителя хука,
+/// а `none` моделирует запуск без агента. Оба режима изолируют тест от внешнего клиента.
 #[cfg(debug_assertions)]
 pub const TEST_BINDING_AGENT_ENV: &str = "ZAM_TEST_BINDING_AGENT";
 
@@ -125,6 +125,9 @@ pub fn binding_path(root: &Path, pid: u32) -> PathBuf {
 
 /// Предки до первого процесса агента включительно; агента нет — только родитель.
 pub fn chain() -> Vec<Proc> {
+    if test_agent_parent().is_some() {
+        return procs::ancestors(1);
+    }
     let all = procs::ancestors(BINDING_ANCESTORS_MAX);
     match all.iter().position(procs::is_agent) {
         Some(i) => all.into_iter().take(i + 1).collect(),
@@ -279,14 +282,15 @@ impl AgentKey {
     }
 }
 
-/// Непосредственный родитель считается агентом ([`TEST_BINDING_AGENT_ENV`] = `parent`, только
-/// отладочная сборка).
-fn test_agent_parent() -> bool {
+/// Подмена роли родителя хука действует только в отладочной сборке.
+fn test_agent_parent() -> Option<bool> {
     #[cfg(debug_assertions)]
-    if std::env::var(TEST_BINDING_AGENT_ENV).is_ok_and(|v| v == "parent") {
-        return true;
+    match std::env::var(TEST_BINDING_AGENT_ENV).as_deref() {
+        Ok("parent") => return Some(true),
+        Ok("none") => return Some(false),
+        _ => {}
     }
-    false
+    None
 }
 
 /// Процесс агента цепочки `chain` в среде `host` (M8.10 §7 п. 6): последний процесс цепочки —
@@ -295,7 +299,7 @@ fn test_agent_parent() -> bool {
 /// свидетельствовала бы о нём (рецензия T11а, Important 2).
 fn agent_key(chain: &[Proc], host: String) -> Option<AgentKey> {
     let last = chain.last()?;
-    if !procs::is_agent(last) && !test_agent_parent() {
+    if !test_agent_parent().unwrap_or_else(|| procs::is_agent(last)) {
         return None;
     }
     let me = procs::info(last.pid);

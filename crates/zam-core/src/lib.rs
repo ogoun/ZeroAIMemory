@@ -1,6 +1,7 @@
 //! Ядро ZeroAIMemory: общие типы и логика.
 
 pub mod agent_hooks;
+pub mod dialogue;
 pub mod fsx;
 pub mod id;
 pub mod link;
@@ -199,7 +200,7 @@ pub const AGENT_MEMORY_ENV_VARS: [&str; 7] = [
 /// их из окружения дочернего `zam`. Новая переменная, которую читает `zam`, добавляется сюда.
 /// `ZAM_URL` и `ZAM_TOKEN` `zam` тоже читает, но они не здесь: это адрес и секрет, сервер
 /// пропускает их своим списком (`RESERVED_ENV` в `zam-server`).
-pub const CLIENT_ENV_VARS: [&str; 10] = [
+pub const CLIENT_ENV_VARS: [&str; 14] = [
     SESSION_ENV,
     AGENT_FLAG_ENV,
     MACHINE_ENV,
@@ -210,6 +211,10 @@ pub const CLIENT_ENV_VARS: [&str; 10] = [
     AUTO_UPDATE_ENV,
     KIMI_INJECT_ENV,
     CODEX_BIN_ENV,
+    "ZAM_CONTEXT_V2",
+    "ZAM_CONTEXT_CAP",
+    "ZAM_CONTEXT_WINDOW",
+    "ZAM_MEASURE_PREFIX",
 ];
 
 #[cfg(test)]

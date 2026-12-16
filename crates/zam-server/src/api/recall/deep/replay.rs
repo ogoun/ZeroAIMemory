@@ -168,7 +168,8 @@ fn replay_v2_grid() {
         params.whole_max = whole_max;
         let has_rerank = seed.lists.iter().any(|(name, _, _)| *name == "rerank");
         let shown_limit = shown_limit(has_rerank, params);
-        let mut selected = select(&seed, params);
+        // Historical profiles used independent votes for the two lists.
+        let mut selected = select(&seed, params, false);
         let confident = match (selected.ranked.first(), selected.ranked.get(1)) {
             (Some(first), second) => {
                 first.best > 0.0

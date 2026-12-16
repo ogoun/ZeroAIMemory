@@ -886,6 +886,8 @@ async fn acceptance_mcp_11_tools_same_map() {
 /// ссылки работают на мигрированной базе, старые ссылки устаревают как в M4.5.
 #[tokio::test]
 async fn acceptance_migration_from_m55_db() {
+    use sha2::{Digest, Sha256};
+
     let a = api("m56-migration", |_| {}).await;
     // пользователь без открытой базы: файл базы создаётся до первого запроса — схема M5.5
     let u = a.st.system.create_user("Мира", false).await.unwrap();
@@ -919,12 +921,19 @@ async fn acceptance_migration_from_m55_db() {
              VALUES ('{kind}', '{owner}', '{G}', '{p}', {hash}, '{TS}', 'ok');\n"
         )
     };
+    // При открытии старой базы перенарезка и граф читают текущие ревизии.
+    // Заметка без текста ревизии вызывает повторные попытки фоновой миграции.
     for i in 0..4 {
         let id = zam_core::Id::new();
+        let text = format!("---\nrefs: [src/n{i}.rs, src/common.rs]\n---\nЗаметка {i}\n");
+        let hash = format!("{:x}", Sha256::digest(text.as_bytes()));
+        let size = text.len();
         sql.push_str(&format!(
             "INSERT INTO nodes (id, space_id, kind, name, path, index_state, created_at,
-                                updated_at)
-             VALUES ('{id}', '{sol}', 'note', 'n{i}', 'n{i}', 'excluded', '{TS}', '{TS}');\n"
+                                updated_at, current_rev, content_hash)
+             VALUES ('{id}', '{sol}', 'note', 'n{i}', 'n{i}', 'excluded', '{TS}', '{TS}', 1, '{hash}');
+             INSERT INTO revisions (node_id, rev, content, content_hash, size, author_kind, ts)
+             VALUES ('{id}', 1, '{text}', '{hash}', {size}, 'agent', '{TS}');\n"
         ));
         sql.push_str(&fref("node", &id, &format!("src/n{i}.rs"), None));
         sql.push_str(&fref("node", &id, "src/common.rs", None));
@@ -935,7 +944,10 @@ async fn acceptance_migration_from_m55_db() {
             "INSERT INTO entries (id, space_id, kind, title, title_norm, author_kind,
                                   created_at, updated_at)
              VALUES ('{id}', '{sol}', 'changelog', 'правка {i}', 'правка {i}', 'agent',
-                     '{TS}', '{TS}');\n"
+                     '{TS}', '{TS}');
+             INSERT INTO entry_revisions (entry_id, rev, title, body, data, tags, ts, author_kind)
+             SELECT id, current_rev, title, body, data, tags, updated_at, author_kind
+             FROM entries WHERE id = '{id}';\n"
         ));
         sql.push_str(&fref("entry", &id, &format!("src/e{i}.rs"), Some(&h(1))));
     }
@@ -995,6 +1007,17 @@ async fn acceptance_migration_from_m55_db() {
     assert_eq!(r.json()["id"], sol.to_string(), "прежнее пространство");
     let db = a.st.users.get(u.id).await.unwrap();
     a.st.users.wait_rechunk(u.id).await;
+    let pending = db
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT count(*) FROM meta WHERE key IN ('rechunk_v4', 'edges_backfill')",
+                [],
+                |r| r.get::<_, i64>(0),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(pending, 0, "фоновая миграция не завершена");
     let (v1, after, nulls, violations) = rows(db.clone()).await;
     assert_eq!(v1, USER_MIGRATIONS.len() as u32);
     assert!(v1 >= 23);

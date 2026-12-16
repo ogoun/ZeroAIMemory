@@ -1,0 +1,104 @@
+{
+  "agents": {
+    "codex": {
+      "change_percent": {
+        "input": -9.96,
+        "input_fresh": 98.27,
+        "total": -9.95
+      },
+      "clean": {
+        "abstained": 0,
+        "cache_read": 1435404,
+        "cache_write": 0,
+        "exact": 106,
+        "independent_count": 14,
+        "independent_fresh": 9290,
+        "input": 1468565,
+        "input_fresh": 33161,
+        "output": 672,
+        "probes": 50,
+        "return_count": 4,
+        "return_fresh": 252,
+        "solved": 50,
+        "total": 1469237,
+        "turns": 106
+      },
+      "fresh_delta_by_order": [
+        8983,
+        7453
+      ],
+      "normal": {
+        "abstained": 0,
+        "cache_read": 1614234,
+        "cache_write": 0,
+        "exact": 106,
+        "independent_count": 14,
+        "independent_fresh": 436,
+        "input": 1630959,
+        "input_fresh": 16725,
+        "output": 709,
+        "probes": 50,
+        "return_count": 4,
+        "return_fresh": 180,
+        "solved": 50,
+        "total": 1631668,
+        "turns": 106
+      },
+      "unverified": 1
+    },
+    "kimi-code": {
+      "change_percent": {
+        "input": -14.57,
+        "input_fresh": 51.19,
+        "total": -14.5
+      },
+      "clean": {
+        "abstained": 0,
+        "cache_read": 1431876,
+        "cache_write": 0,
+        "exact": 106,
+        "independent_count": 14,
+        "independent_fresh": 5318,
+        "input": 1480834,
+        "input_fresh": 48958,
+        "output": 4481,
+        "probes": 50,
+        "return_count": 4,
+        "return_fresh": 1189,
+        "solved": 50,
+        "total": 1485315,
+        "turns": 106
+      },
+      "fresh_delta_by_order": [
+        7806,
+        8771
+      ],
+      "normal": {
+        "abstained": 0,
+        "cache_read": 1700998,
+        "cache_write": 0,
+        "exact": 106,
+        "independent_count": 14,
+        "independent_fresh": 2466,
+        "input": 1733379,
+        "input_fresh": 32381,
+        "output": 3882,
+        "probes": 50,
+        "return_count": 4,
+        "return_fresh": 747,
+        "solved": 50,
+        "total": 1737261,
+        "turns": 106
+      },
+      "unverified": 2
+    }
+  },
+  "setup_excluded": true,
+  "sources": {
+    "detour4": "5ce7818a226fc61cf010afe35bba829f41cc061cd62361e3f6c43b6498078c5a",
+    "festival": "d5b273a6e854ad3babb03ea90ff64794662fb0d5d25cf332da8731533e856a7f",
+    "migration": "f25da3c199f1476e4d225506f5e0b8276cce64724f94e9d142439011c7ae2bf5",
+    "transfer": "516e6cc88d400c6424e32acb838b6a588c06c66e227fdb5eecb916883f96bd68"
+  },
+  "synthetic": true
+}

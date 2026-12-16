@@ -1,0 +1,1320 @@
+{
+  "synthetic": true,
+  "fixture": "9759d51701a472d42fed9af184419bccaf99f2eaf40bde23dd1f7b3e6a44b89c",
+  "workflow": "fc80c39e2f73aa55a54311f70b42569b58007da7b19d67834e91f1d88b88988e",
+  "scope_fixture": "22cee01e6d5538160268c3186746f00c725e1e3b1c961c9c0d4cbd07dd510ae8",
+  "builds": {
+    "27": {
+      "replay_sha256": "3097dab32db8cbd9aefc25f453479f6c28b4708753a43b751cf308c33692acc8",
+      "server": "77b57f85fcf6b84282e2c4e1550b593573ec44eb152f52eb39f0f8eb1200e59e",
+      "exact": 1,
+      "size": 17642,
+      "default_overflow": [
+        12
+      ],
+      "observations": [
+        {
+          "turn": 3,
+          "selected": [],
+          "missing": [],
+          "extra": [],
+          "size": 0,
+          "exact": true
+        },
+        {
+          "turn": 4,
+          "selected": [
+            0,
+            1,
+            2,
+            3
+          ],
+          "missing": [],
+          "extra": [
+            0,
+            1,
+            2,
+            7
+          ],
+          "size": 3205,
+          "exact": false
+        },
+        {
+          "turn": 6,
+          "selected": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5
+          ],
+          "missing": [],
+          "extra": [
+            2,
+            4
+          ],
+          "size": 986,
+          "exact": false
+        },
+        {
+          "turn": 10,
+          "selected": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9
+          ],
+          "missing": [],
+          "extra": [
+            2,
+            3,
+            4,
+            7,
+            8,
+            9,
+            10
+          ],
+          "size": 1507,
+          "exact": false
+        },
+        {
+          "turn": 11,
+          "selected": [
+            0,
+            1,
+            2,
+            7,
+            8,
+            9
+          ],
+          "missing": [],
+          "extra": [
+            7,
+            8
+          ],
+          "size": 668,
+          "exact": false
+        },
+        {
+          "turn": 12,
+          "selected": [
+            0,
+            1,
+            2,
+            7,
+            8,
+            9,
+            11
+          ],
+          "missing": [],
+          "extra": [
+            0,
+            1,
+            6,
+            7,
+            8,
+            9
+          ],
+          "size": 6165,
+          "exact": false
+        },
+        {
+          "turn": 13,
+          "selected": [
+            0,
+            1,
+            8,
+            11,
+            12
+          ],
+          "missing": [],
+          "extra": [
+            5,
+            6,
+            7,
+            8,
+            9
+          ],
+          "size": 730,
+          "exact": false
+        },
+        {
+          "turn": 14,
+          "selected": [
+            0,
+            1,
+            2,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            13
+          ],
+          "missing": [],
+          "extra": [
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12
+          ],
+          "size": 2083,
+          "exact": false
+        },
+        {
+          "turn": 15,
+          "selected": [
+            0,
+            1,
+            2,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14
+          ],
+          "missing": [],
+          "extra": [
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12
+          ],
+          "size": 2298,
+          "exact": false
+        }
+      ],
+      "totals": {
+        "clean": {
+          "tokens": 13532,
+          "last": 10942,
+          "best": 8733
+        },
+        "history": {
+          "tokens": 44435,
+          "last": 7750,
+          "best": 7750
+        }
+      }
+    },
+    "28": {
+      "replay_sha256": "5ae68b26fc4bb17a3db9962e33a049a060f51c9181bc0933f9b393f5c7d12007",
+      "server": "927def6bc506768485062c376ace08995330a3a98c04fd7a1f3002a88fd55b36",
+      "exact": 1,
+      "size": 8659,
+      "default_overflow": [],
+      "observations": [
+        {
+          "turn": 3,
+          "selected": [],
+          "missing": [],
+          "extra": [],
+          "size": 0,
+          "exact": true
+        },
+        {
+          "turn": 4,
+          "selected": [
+            0,
+            1,
+            2
+          ],
+          "missing": [],
+          "extra": [
+            7
+          ],
+          "size": 434,
+          "exact": false
+        },
+        {
+          "turn": 6,
+          "selected": [
+            0,
+            1,
+            2,
+            4,
+            5
+          ],
+          "missing": [],
+          "extra": [
+            4
+          ],
+          "size": 882,
+          "exact": false
+        },
+        {
+          "turn": 10,
+          "selected": [
+            0,
+            1,
+            2,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9
+          ],
+          "missing": [],
+          "extra": [
+            3,
+            4,
+            7,
+            8,
+            9,
+            10
+          ],
+          "size": 1403,
+          "exact": false
+        },
+        {
+          "turn": 11,
+          "selected": [
+            0,
+            1,
+            2,
+            7,
+            8,
+            9
+          ],
+          "missing": [],
+          "extra": [
+            7,
+            8
+          ],
+          "size": 668,
+          "exact": false
+        },
+        {
+          "turn": 12,
+          "selected": [
+            0,
+            1,
+            8,
+            11
+          ],
+          "missing": [],
+          "extra": [
+            6,
+            7,
+            8,
+            9
+          ],
+          "size": 634,
+          "exact": false
+        },
+        {
+          "turn": 13,
+          "selected": [
+            0,
+            1,
+            8,
+            11,
+            12
+          ],
+          "missing": [],
+          "extra": [
+            5,
+            6,
+            7,
+            8,
+            9
+          ],
+          "size": 730,
+          "exact": false
+        },
+        {
+          "turn": 14,
+          "selected": [
+            0,
+            4,
+            5,
+            6,
+            10,
+            11,
+            13
+          ],
+          "missing": [],
+          "extra": [
+            3,
+            4,
+            6,
+            7,
+            8,
+            9,
+            10,
+            12
+          ],
+          "size": 1610,
+          "exact": false
+        },
+        {
+          "turn": 15,
+          "selected": [
+            0,
+            1,
+            2,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14
+          ],
+          "missing": [],
+          "extra": [
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12
+          ],
+          "size": 2298,
+          "exact": false
+        }
+      ],
+      "totals": {
+        "clean": {
+          "tokens": 8247,
+          "last": 6093,
+          "best": 5280
+        },
+        "history": {
+          "tokens": 44435,
+          "last": 7750,
+          "best": 7750
+        }
+      },
+      "scope": {
+        "exact": 20,
+        "total": 28,
+        "missed": [
+          "match-0",
+          "reorder-0",
+          "match-1",
+          "reorder-1",
+          "match-2",
+          "reorder-2",
+          "match-3",
+          "reorder-3"
+        ],
+        "missing": 0,
+        "sha256": "d24b3798af92a6d226b839bea6341d7ff9ade1cbd81167d3c10a016d9a68db5f"
+      },
+      "cost_sha256": "23a9d580df574fda0aa0c13fde6d0c4c55810d77aff9f08a0a08fb3da74716e8",
+      "policy": {
+        "codex": [
+          {
+            "delta": 4771,
+            "complete": true,
+            "different_raw": [],
+            "changed_by_proxy": [],
+            "delta_on_different": 0
+          },
+          {
+            "delta": 1222,
+            "complete": true,
+            "different_raw": [],
+            "changed_by_proxy": [],
+            "delta_on_different": 0
+          }
+        ],
+        "kimi-code": [
+          {
+            "delta": 4520,
+            "complete": true,
+            "different_raw": [],
+            "changed_by_proxy": [],
+            "delta_on_different": 0
+          },
+          {
+            "delta": 3357,
+            "complete": true,
+            "different_raw": [],
+            "changed_by_proxy": [],
+            "delta_on_different": 0
+          }
+        ]
+      }
+    },
+    "29": {
+      "replay_sha256": "0074aa9f648b26e05338ce035f717514c34075ba6f14c90c51a628af309580a7",
+      "server": "9921731b12cb0ed0b93bf4b8ea0c81555cae00e3c30da0375731ecebba5e40f0",
+      "exact": 3,
+      "size": 8063,
+      "default_overflow": [],
+      "observations": [
+        {
+          "turn": 3,
+          "selected": [],
+          "missing": [],
+          "extra": [],
+          "size": 0,
+          "exact": true
+        },
+        {
+          "turn": 4,
+          "selected": [
+            0,
+            1,
+            2
+          ],
+          "missing": [],
+          "extra": [
+            7
+          ],
+          "size": 434,
+          "exact": false
+        },
+        {
+          "turn": 6,
+          "selected": [
+            0,
+            1,
+            2,
+            4,
+            5
+          ],
+          "missing": [],
+          "extra": [
+            4
+          ],
+          "size": 882,
+          "exact": false
+        },
+        {
+          "turn": 10,
+          "selected": [
+            0,
+            1,
+            2,
+            4,
+            5,
+            6,
+            7,
+            9
+          ],
+          "missing": [],
+          "extra": [
+            3,
+            4,
+            7,
+            8,
+            10
+          ],
+          "size": 1313,
+          "exact": false
+        },
+        {
+          "turn": 11,
+          "selected": [
+            0,
+            2,
+            7,
+            9
+          ],
+          "missing": [],
+          "extra": [],
+          "size": 488,
+          "exact": true
+        },
+        {
+          "turn": 12,
+          "selected": [
+            0,
+            1,
+            8
+          ],
+          "missing": [],
+          "extra": [],
+          "size": 471,
+          "exact": true
+        },
+        {
+          "turn": 13,
+          "selected": [
+            0,
+            1,
+            8,
+            12
+          ],
+          "missing": [],
+          "extra": [
+            5
+          ],
+          "size": 567,
+          "exact": false
+        },
+        {
+          "turn": 14,
+          "selected": [
+            0,
+            4,
+            5,
+            6,
+            10,
+            11,
+            13
+          ],
+          "missing": [],
+          "extra": [
+            3,
+            4,
+            6,
+            7,
+            8,
+            9,
+            10,
+            12
+          ],
+          "size": 1610,
+          "exact": false
+        },
+        {
+          "turn": 15,
+          "selected": [
+            0,
+            1,
+            2,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14
+          ],
+          "missing": [],
+          "extra": [
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12
+          ],
+          "size": 2298,
+          "exact": false
+        }
+      ],
+      "totals": {
+        "clean": {
+          "tokens": 7951,
+          "last": 6009,
+          "best": 5305
+        },
+        "history": {
+          "tokens": 44435,
+          "last": 7750,
+          "best": 7750
+        }
+      },
+      "scope": {
+        "exact": 28,
+        "total": 28,
+        "missed": [],
+        "missing": 0,
+        "sha256": "127cdf454ea4617552b11008c2728b6a5947f7bf518dff009ce4525beaa37e10"
+      },
+      "cost_sha256": "b3f31e1605673168eb9e0d764656b4e420f2ebfb0e9e18290a20a9f319cf569c",
+      "policy": {
+        "codex": [
+          {
+            "delta": 5580,
+            "complete": true,
+            "different_raw": [
+              1,
+              2,
+              3,
+              4,
+              5,
+              6
+            ],
+            "changed_by_proxy": [],
+            "delta_on_different": -426
+          },
+          {
+            "delta": 1155,
+            "complete": true,
+            "different_raw": [],
+            "changed_by_proxy": [],
+            "delta_on_different": 0
+          }
+        ],
+        "kimi-code": [
+          {
+            "delta": 3560,
+            "complete": true,
+            "different_raw": [],
+            "changed_by_proxy": [],
+            "delta_on_different": 0
+          },
+          {
+            "delta": 3088,
+            "complete": true,
+            "different_raw": [],
+            "changed_by_proxy": [],
+            "delta_on_different": 0
+          }
+        ]
+      }
+    }
+  },
+  "variants": {
+    "full": {
+      "source_sha256": "4457da6aa3c8fe2d0bccc5a21b7a1f424b3aacd70355727bccbc5c429d6269be",
+      "orders": [
+        {
+          "mode": "first",
+          "final": 913,
+          "receipts": 5,
+          "missed": [
+            3,
+            4
+          ],
+          "refused": [
+            2,
+            3
+          ],
+          "omitted": [
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "totals": {
+            "provider_calls": 7,
+            "turns": 5,
+            "helper_calls": 0,
+            "retries": 0,
+            "selected": 4,
+            "exact": 3,
+            "calls": 2,
+            "denied": 0,
+            "input": 2575,
+            "cached": 321,
+            "fresh": 2254,
+            "output": 71
+          }
+        },
+        {
+          "mode": "last",
+          "final": 913,
+          "receipts": 5,
+          "missed": [
+            3,
+            4
+          ],
+          "refused": [
+            2,
+            3
+          ],
+          "omitted": [
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "totals": {
+            "provider_calls": 7,
+            "turns": 5,
+            "helper_calls": 0,
+            "retries": 0,
+            "selected": 4,
+            "exact": 3,
+            "calls": 2,
+            "denied": 0,
+            "input": 2572,
+            "cached": 0,
+            "fresh": 2572,
+            "output": 71
+          }
+        },
+        {
+          "mode": "last",
+          "final": 913,
+          "receipts": 5,
+          "missed": [
+            3,
+            4
+          ],
+          "refused": [
+            2,
+            3
+          ],
+          "omitted": [
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "totals": {
+            "provider_calls": 7,
+            "turns": 5,
+            "helper_calls": 0,
+            "retries": 0,
+            "selected": 4,
+            "exact": 3,
+            "calls": 2,
+            "denied": 0,
+            "input": 2572,
+            "cached": 2523,
+            "fresh": 49,
+            "output": 71
+          }
+        },
+        {
+          "mode": "first",
+          "final": 913,
+          "receipts": 5,
+          "missed": [
+            3,
+            4
+          ],
+          "refused": [
+            2,
+            3
+          ],
+          "omitted": [
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "totals": {
+            "provider_calls": 7,
+            "turns": 5,
+            "helper_calls": 0,
+            "retries": 0,
+            "selected": 4,
+            "exact": 3,
+            "calls": 2,
+            "denied": 0,
+            "input": 2575,
+            "cached": 0,
+            "fresh": 2575,
+            "output": 71
+          }
+        }
+      ],
+      "comparable": true,
+      "totals": {
+        "provider_calls": 28,
+        "turns": 20,
+        "helper_calls": 0,
+        "retries": 0,
+        "selected": 16,
+        "exact": 12,
+        "calls": 8,
+        "denied": 0,
+        "input": 10294,
+        "cached": 2844,
+        "fresh": 7450,
+        "output": 284
+      }
+    },
+    "status": {
+      "source_sha256": "3f1873f2bc906d704b2b44e1ed94d997aed8e6acc1be42b7a053346a8f61970f",
+      "orders": [
+        {
+          "mode": "first",
+          "final": 912,
+          "receipts": 5,
+          "missed": [
+            3
+          ],
+          "refused": [
+            2,
+            3
+          ],
+          "omitted": [
+            0,
+            0,
+            1,
+            1,
+            1
+          ],
+          "totals": {
+            "provider_calls": 8,
+            "turns": 5,
+            "helper_calls": 0,
+            "retries": 0,
+            "selected": 5,
+            "exact": 4,
+            "calls": 3,
+            "denied": 0,
+            "input": 2769,
+            "cached": 918,
+            "fresh": 1851,
+            "output": 86
+          }
+        },
+        {
+          "mode": "last",
+          "final": 912,
+          "receipts": 5,
+          "missed": [
+            3
+          ],
+          "refused": [
+            2,
+            3
+          ],
+          "omitted": [
+            0,
+            0,
+            1,
+            1,
+            1
+          ],
+          "totals": {
+            "provider_calls": 8,
+            "turns": 5,
+            "helper_calls": 0,
+            "retries": 0,
+            "selected": 5,
+            "exact": 4,
+            "calls": 3,
+            "denied": 0,
+            "input": 2766,
+            "cached": 0,
+            "fresh": 2766,
+            "output": 86
+          }
+        },
+        {
+          "mode": "last",
+          "final": 912,
+          "receipts": 5,
+          "missed": [
+            3
+          ],
+          "refused": [
+            2,
+            3
+          ],
+          "omitted": [
+            0,
+            0,
+            1,
+            1,
+            1
+          ],
+          "totals": {
+            "provider_calls": 8,
+            "turns": 5,
+            "helper_calls": 0,
+            "retries": 0,
+            "selected": 5,
+            "exact": 4,
+            "calls": 3,
+            "denied": 0,
+            "input": 2766,
+            "cached": 2710,
+            "fresh": 56,
+            "output": 86
+          }
+        },
+        {
+          "mode": "first",
+          "final": 912,
+          "receipts": 5,
+          "missed": [
+            3
+          ],
+          "refused": [
+            2,
+            3
+          ],
+          "omitted": [
+            0,
+            0,
+            1,
+            1,
+            1
+          ],
+          "totals": {
+            "provider_calls": 8,
+            "turns": 5,
+            "helper_calls": 0,
+            "retries": 0,
+            "selected": 5,
+            "exact": 4,
+            "calls": 3,
+            "denied": 0,
+            "input": 2769,
+            "cached": 0,
+            "fresh": 2769,
+            "output": 86
+          }
+        }
+      ],
+      "comparable": true,
+      "totals": {
+        "provider_calls": 32,
+        "turns": 20,
+        "helper_calls": 0,
+        "retries": 0,
+        "selected": 20,
+        "exact": 16,
+        "calls": 12,
+        "denied": 0,
+        "input": 11070,
+        "cached": 3628,
+        "fresh": 7442,
+        "output": 344
+      }
+    },
+    "snapshot": {
+      "source_sha256": "fc0ca29065e486d197d57dd239ef62cd911370ced459593a65ac0a744e811c02",
+      "orders": [
+        {
+          "mode": "first",
+          "final": 912,
+          "receipts": 5,
+          "missed": [
+            3
+          ],
+          "refused": [
+            2,
+            3
+          ],
+          "omitted": [
+            0,
+            1,
+            2,
+            2,
+            3
+          ],
+          "totals": {
+            "provider_calls": 8,
+            "turns": 5,
+            "helper_calls": 0,
+            "retries": 0,
+            "selected": 5,
+            "exact": 4,
+            "calls": 3,
+            "denied": 0,
+            "input": 2524,
+            "cached": 627,
+            "fresh": 1897,
+            "output": 86
+          }
+        },
+        {
+          "mode": "last",
+          "final": 912,
+          "receipts": 5,
+          "missed": [
+            3
+          ],
+          "refused": [
+            2,
+            3
+          ],
+          "omitted": [
+            0,
+            1,
+            2,
+            2,
+            3
+          ],
+          "totals": {
+            "provider_calls": 8,
+            "turns": 5,
+            "helper_calls": 0,
+            "retries": 0,
+            "selected": 5,
+            "exact": 4,
+            "calls": 3,
+            "denied": 0,
+            "input": 2521,
+            "cached": 0,
+            "fresh": 2521,
+            "output": 86
+          }
+        },
+        {
+          "mode": "last",
+          "final": 912,
+          "receipts": 5,
+          "missed": [
+            3
+          ],
+          "refused": [
+            2,
+            3
+          ],
+          "omitted": [
+            0,
+            1,
+            2,
+            2,
+            3
+          ],
+          "totals": {
+            "provider_calls": 8,
+            "turns": 5,
+            "helper_calls": 0,
+            "retries": 0,
+            "selected": 5,
+            "exact": 4,
+            "calls": 3,
+            "denied": 0,
+            "input": 2521,
+            "cached": 2465,
+            "fresh": 56,
+            "output": 86
+          }
+        },
+        {
+          "mode": "first",
+          "final": 912,
+          "receipts": 5,
+          "missed": [
+            3
+          ],
+          "refused": [
+            2,
+            3
+          ],
+          "omitted": [
+            0,
+            1,
+            2,
+            2,
+            3
+          ],
+          "totals": {
+            "provider_calls": 8,
+            "turns": 5,
+            "helper_calls": 0,
+            "retries": 0,
+            "selected": 5,
+            "exact": 4,
+            "calls": 3,
+            "denied": 0,
+            "input": 2524,
+            "cached": 0,
+            "fresh": 2524,
+            "output": 86
+          }
+        }
+      ],
+      "comparable": true,
+      "totals": {
+        "provider_calls": 32,
+        "turns": 20,
+        "helper_calls": 0,
+        "retries": 0,
+        "selected": 20,
+        "exact": 16,
+        "calls": 12,
+        "denied": 0,
+        "input": 10090,
+        "cached": 3092,
+        "fresh": 6998,
+        "output": 344
+      }
+    },
+    "direct": {
+      "source_sha256": "ffb2fd296a613852f5fc064fba63d888581ca40def278bf5b13ecfd01e4f66be",
+      "orders": [
+        {
+          "mode": "first",
+          "final": 912,
+          "receipts": 5,
+          "missed": [],
+          "refused": [
+            2
+          ],
+          "omitted": [
+            0,
+            1,
+            2,
+            2,
+            3
+          ],
+          "totals": {
+            "provider_calls": 5,
+            "turns": 5,
+            "helper_calls": 0,
+            "retries": 0,
+            "selected": 5,
+            "exact": 5,
+            "calls": 3,
+            "denied": 0,
+            "input": 1606,
+            "cached": 321,
+            "fresh": 1285,
+            "output": 62
+          }
+        },
+        {
+          "mode": "last",
+          "final": 912,
+          "receipts": 5,
+          "missed": [],
+          "refused": [
+            2
+          ],
+          "omitted": [
+            0,
+            1,
+            2,
+            2,
+            3
+          ],
+          "totals": {
+            "provider_calls": 5,
+            "turns": 5,
+            "helper_calls": 0,
+            "retries": 0,
+            "selected": 5,
+            "exact": 5,
+            "calls": 3,
+            "denied": 0,
+            "input": 1603,
+            "cached": 0,
+            "fresh": 1603,
+            "output": 62
+          }
+        },
+        {
+          "mode": "last",
+          "final": 912,
+          "receipts": 5,
+          "missed": [],
+          "refused": [
+            2
+          ],
+          "omitted": [
+            0,
+            1,
+            2,
+            2,
+            3
+          ],
+          "totals": {
+            "provider_calls": 5,
+            "turns": 5,
+            "helper_calls": 0,
+            "retries": 0,
+            "selected": 5,
+            "exact": 5,
+            "calls": 3,
+            "denied": 0,
+            "input": 1603,
+            "cached": 1568,
+            "fresh": 35,
+            "output": 62
+          }
+        },
+        {
+          "mode": "first",
+          "final": 912,
+          "receipts": 5,
+          "missed": [],
+          "refused": [
+            2
+          ],
+          "omitted": [
+            0,
+            1,
+            2,
+            2,
+            3
+          ],
+          "totals": {
+            "provider_calls": 5,
+            "turns": 5,
+            "helper_calls": 0,
+            "retries": 0,
+            "selected": 5,
+            "exact": 5,
+            "calls": 3,
+            "denied": 0,
+            "input": 1606,
+            "cached": 0,
+            "fresh": 1606,
+            "output": 62
+          }
+        }
+      ],
+      "comparable": true,
+      "totals": {
+        "provider_calls": 20,
+        "turns": 20,
+        "helper_calls": 0,
+        "retries": 0,
+        "selected": 20,
+        "exact": 20,
+        "calls": 12,
+        "denied": 0,
+        "input": 6418,
+        "cached": 1889,
+        "fresh": 4529,
+        "output": 248
+      }
+    }
+  },
+  "tokenizer": "0997f410c57a1f4e53b09e4be8f4a172d90edd9564368fb0847030937229b9f3",
+  "history": {
+    "tokens": 44435,
+    "last": 7750,
+    "best": 7750
+  },
+  "model": "qwen3.8-flash-next-unsloth-ud-q4_k_xl",
+  "tool_driver": "3203155d988cd7213cde88abe764da2a3ea349f60b942c08ef7363f1a7d1d289"
+}

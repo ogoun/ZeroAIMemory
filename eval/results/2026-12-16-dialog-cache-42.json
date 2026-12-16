@@ -1,0 +1,756 @@
+{
+  "config": {
+    "synthetic": true,
+    "teacher_forced": true,
+    "model": "qwen3.8-flash-next-unsloth-ud-q4_k_xl",
+    "workflow": "0ea3040f977cda35e8f58524c947eaf0734843124f7be83a6cb434f8bb2615d0",
+    "consumer": "9c5c51c29951f11508f6a6b60c328e6b23ab4d6668f401bd5b2e5e87a3117379",
+    "adapter": "89081fa732a0e898a2f1a3b412ad595ad83fcad795fe196633c91fdb749aeedb",
+    "server": "4a89153788af141bee15f660fa64df9f1562d00ac8947ebee9e37ed49d8dc1d4",
+    "scenes": [
+      "migration",
+      "detour4",
+      "festival",
+      "transfer"
+    ]
+  },
+  "source_sha256": "5ab1986f4f23257f72617fe302b6fa1b1ae8361e1ad5c3998039c1cbf0d36ca2",
+  "audit_sha256": "b90d28ae892c368faf663d0858040b34d9a78a3e872b7721fa6bc8c55f993549",
+  "by_order": [
+    {
+      "scene": "migration",
+      "order": 0,
+      "totals": {
+        "full": {
+          "turns": 15,
+          "exact": 12,
+          "probes": 8,
+          "solved": 5,
+          "incomplete": 0,
+          "input": 44660,
+          "output": 70,
+          "cached": 0,
+          "fresh": 44660,
+          "ms": 70084,
+          "cache_n": 0,
+          "prompt_n": 44660
+        },
+        "clean": {
+          "turns": 15,
+          "exact": 15,
+          "probes": 8,
+          "solved": 8,
+          "incomplete": 0,
+          "input": 6596,
+          "output": 73,
+          "cached": 0,
+          "fresh": 6596,
+          "ms": 37919,
+          "cache_n": 0,
+          "prompt_n": 6596
+        },
+        "columns": {
+          "turns": 15,
+          "exact": 14,
+          "probes": 8,
+          "solved": 7,
+          "incomplete": 0,
+          "input": 6501,
+          "output": 70,
+          "cached": 0,
+          "fresh": 6501,
+          "ms": 37160,
+          "cache_n": 0,
+          "prompt_n": 6501
+        }
+      },
+      "cache_reads": {
+        "full": [],
+        "clean": [],
+        "columns": []
+      },
+      "missed": {
+        "full": [
+          4,
+          6,
+          10
+        ],
+        "clean": [],
+        "columns": [
+          12
+        ]
+      },
+      "clean_vs_full": {
+        "gained": [
+          4,
+          6,
+          10
+        ],
+        "lost": []
+      },
+      "columns_vs_clean": {
+        "gained": [],
+        "lost": [
+          12
+        ]
+      }
+    },
+    {
+      "scene": "detour4",
+      "order": 0,
+      "totals": {
+        "full": {
+          "turns": 6,
+          "exact": 6,
+          "probes": 1,
+          "solved": 1,
+          "incomplete": 0,
+          "input": 1368,
+          "output": 21,
+          "cached": 0,
+          "fresh": 1368,
+          "ms": 13408,
+          "cache_n": 0,
+          "prompt_n": 1368
+        },
+        "clean": {
+          "turns": 6,
+          "exact": 6,
+          "probes": 1,
+          "solved": 1,
+          "incomplete": 0,
+          "input": 580,
+          "output": 21,
+          "cached": 0,
+          "fresh": 580,
+          "ms": 10490,
+          "cache_n": 0,
+          "prompt_n": 580
+        },
+        "columns": {
+          "turns": 6,
+          "exact": 6,
+          "probes": 1,
+          "solved": 1,
+          "incomplete": 0,
+          "input": 635,
+          "output": 21,
+          "cached": 0,
+          "fresh": 635,
+          "ms": 10550,
+          "cache_n": 0,
+          "prompt_n": 635
+        }
+      },
+      "cache_reads": {
+        "full": [],
+        "clean": [],
+        "columns": []
+      },
+      "missed": {
+        "full": [],
+        "clean": [],
+        "columns": []
+      },
+      "clean_vs_full": {
+        "gained": [],
+        "lost": []
+      },
+      "columns_vs_clean": {
+        "gained": [],
+        "lost": []
+      }
+    },
+    {
+      "scene": "festival",
+      "order": 0,
+      "totals": {
+        "full": {
+          "turns": 16,
+          "exact": 14,
+          "probes": 8,
+          "solved": 6,
+          "incomplete": 0,
+          "input": 48413,
+          "output": 70,
+          "cached": 0,
+          "fresh": 48413,
+          "ms": 75352,
+          "cache_n": 0,
+          "prompt_n": 48413
+        },
+        "clean": {
+          "turns": 16,
+          "exact": 14,
+          "probes": 8,
+          "solved": 6,
+          "incomplete": 0,
+          "input": 11271,
+          "output": 70,
+          "cached": 3380,
+          "fresh": 7891,
+          "ms": 37483,
+          "cache_n": 3380,
+          "prompt_n": 7891
+        },
+        "columns": {
+          "turns": 16,
+          "exact": 13,
+          "probes": 8,
+          "solved": 5,
+          "incomplete": 0,
+          "input": 10550,
+          "output": 70,
+          "cached": 0,
+          "fresh": 10550,
+          "ms": 46392,
+          "cache_n": 0,
+          "prompt_n": 10550
+        }
+      },
+      "cache_reads": {
+        "full": [],
+        "clean": [
+          [
+            1,
+            1487
+          ],
+          [
+            2,
+            203
+          ],
+          [
+            3,
+            67
+          ],
+          [
+            4,
+            1623
+          ]
+        ],
+        "columns": []
+      },
+      "missed": {
+        "full": [
+          12,
+          16
+        ],
+        "clean": [
+          12,
+          16
+        ],
+        "columns": [
+          12,
+          14,
+          16
+        ]
+      },
+      "clean_vs_full": {
+        "gained": [],
+        "lost": []
+      },
+      "columns_vs_clean": {
+        "gained": [],
+        "lost": [
+          14
+        ]
+      }
+    },
+    {
+      "scene": "transfer",
+      "order": 0,
+      "totals": {
+        "full": {
+          "turns": 16,
+          "exact": 15,
+          "probes": 8,
+          "solved": 7,
+          "incomplete": 0,
+          "input": 47085,
+          "output": 62,
+          "cached": 0,
+          "fresh": 47085,
+          "ms": 74812,
+          "cache_n": 0,
+          "prompt_n": 47085
+        },
+        "clean": {
+          "turns": 16,
+          "exact": 16,
+          "probes": 8,
+          "solved": 8,
+          "incomplete": 0,
+          "input": 7047,
+          "output": 62,
+          "cached": 0,
+          "fresh": 7047,
+          "ms": 41543,
+          "cache_n": 0,
+          "prompt_n": 7047
+        },
+        "columns": {
+          "turns": 16,
+          "exact": 16,
+          "probes": 8,
+          "solved": 8,
+          "incomplete": 0,
+          "input": 6804,
+          "output": 62,
+          "cached": 0,
+          "fresh": 6804,
+          "ms": 40386,
+          "cache_n": 0,
+          "prompt_n": 6804
+        }
+      },
+      "cache_reads": {
+        "full": [],
+        "clean": [],
+        "columns": []
+      },
+      "missed": {
+        "full": [
+          8
+        ],
+        "clean": [],
+        "columns": []
+      },
+      "clean_vs_full": {
+        "gained": [
+          8
+        ],
+        "lost": []
+      },
+      "columns_vs_clean": {
+        "gained": [],
+        "lost": []
+      }
+    },
+    {
+      "scene": "migration",
+      "order": 1,
+      "totals": {
+        "full": {
+          "turns": 15,
+          "exact": 12,
+          "probes": 8,
+          "solved": 5,
+          "incomplete": 0,
+          "input": 44660,
+          "output": 70,
+          "cached": 0,
+          "fresh": 44660,
+          "ms": 70578,
+          "cache_n": 0,
+          "prompt_n": 44660
+        },
+        "clean": {
+          "turns": 15,
+          "exact": 15,
+          "probes": 8,
+          "solved": 8,
+          "incomplete": 0,
+          "input": 6596,
+          "output": 73,
+          "cached": 0,
+          "fresh": 6596,
+          "ms": 37461,
+          "cache_n": 0,
+          "prompt_n": 6596
+        },
+        "columns": {
+          "turns": 15,
+          "exact": 13,
+          "probes": 8,
+          "solved": 7,
+          "incomplete": 0,
+          "input": 6501,
+          "output": 120,
+          "cached": 0,
+          "fresh": 6501,
+          "ms": 38890,
+          "cache_n": 0,
+          "prompt_n": 6501
+        }
+      },
+      "cache_reads": {
+        "full": [],
+        "clean": [],
+        "columns": []
+      },
+      "missed": {
+        "full": [
+          4,
+          6,
+          10
+        ],
+        "clean": [],
+        "columns": [
+          12
+        ]
+      },
+      "clean_vs_full": {
+        "gained": [
+          4,
+          6,
+          10
+        ],
+        "lost": []
+      },
+      "columns_vs_clean": {
+        "gained": [],
+        "lost": [
+          12
+        ]
+      }
+    },
+    {
+      "scene": "detour4",
+      "order": 1,
+      "totals": {
+        "full": {
+          "turns": 6,
+          "exact": 6,
+          "probes": 1,
+          "solved": 1,
+          "incomplete": 0,
+          "input": 1368,
+          "output": 21,
+          "cached": 0,
+          "fresh": 1368,
+          "ms": 13292,
+          "cache_n": 0,
+          "prompt_n": 1368
+        },
+        "clean": {
+          "turns": 6,
+          "exact": 6,
+          "probes": 1,
+          "solved": 1,
+          "incomplete": 0,
+          "input": 580,
+          "output": 21,
+          "cached": 0,
+          "fresh": 580,
+          "ms": 9987,
+          "cache_n": 0,
+          "prompt_n": 580
+        },
+        "columns": {
+          "turns": 6,
+          "exact": 6,
+          "probes": 1,
+          "solved": 1,
+          "incomplete": 0,
+          "input": 635,
+          "output": 21,
+          "cached": 0,
+          "fresh": 635,
+          "ms": 10407,
+          "cache_n": 0,
+          "prompt_n": 635
+        }
+      },
+      "cache_reads": {
+        "full": [],
+        "clean": [],
+        "columns": []
+      },
+      "missed": {
+        "full": [],
+        "clean": [],
+        "columns": []
+      },
+      "clean_vs_full": {
+        "gained": [],
+        "lost": []
+      },
+      "columns_vs_clean": {
+        "gained": [],
+        "lost": []
+      }
+    },
+    {
+      "scene": "festival",
+      "order": 1,
+      "totals": {
+        "full": {
+          "turns": 16,
+          "exact": 14,
+          "probes": 8,
+          "solved": 6,
+          "incomplete": 0,
+          "input": 48413,
+          "output": 70,
+          "cached": 0,
+          "fresh": 48413,
+          "ms": 74764,
+          "cache_n": 0,
+          "prompt_n": 48413
+        },
+        "clean": {
+          "turns": 16,
+          "exact": 14,
+          "probes": 8,
+          "solved": 6,
+          "incomplete": 0,
+          "input": 11271,
+          "output": 70,
+          "cached": 0,
+          "fresh": 11271,
+          "ms": 48450,
+          "cache_n": 0,
+          "prompt_n": 11271
+        },
+        "columns": {
+          "turns": 16,
+          "exact": 13,
+          "probes": 8,
+          "solved": 5,
+          "incomplete": 0,
+          "input": 10550,
+          "output": 70,
+          "cached": 0,
+          "fresh": 10550,
+          "ms": 46169,
+          "cache_n": 0,
+          "prompt_n": 10550
+        }
+      },
+      "cache_reads": {
+        "full": [],
+        "clean": [],
+        "columns": []
+      },
+      "missed": {
+        "full": [
+          12,
+          16
+        ],
+        "clean": [
+          12,
+          16
+        ],
+        "columns": [
+          12,
+          14,
+          16
+        ]
+      },
+      "clean_vs_full": {
+        "gained": [],
+        "lost": []
+      },
+      "columns_vs_clean": {
+        "gained": [],
+        "lost": [
+          14
+        ]
+      }
+    },
+    {
+      "scene": "transfer",
+      "order": 1,
+      "totals": {
+        "full": {
+          "turns": 16,
+          "exact": 15,
+          "probes": 8,
+          "solved": 7,
+          "incomplete": 0,
+          "input": 47085,
+          "output": 62,
+          "cached": 0,
+          "fresh": 47085,
+          "ms": 74172,
+          "cache_n": 0,
+          "prompt_n": 47085
+        },
+        "clean": {
+          "turns": 16,
+          "exact": 16,
+          "probes": 8,
+          "solved": 8,
+          "incomplete": 0,
+          "input": 7047,
+          "output": 62,
+          "cached": 0,
+          "fresh": 7047,
+          "ms": 40419,
+          "cache_n": 0,
+          "prompt_n": 7047
+        },
+        "columns": {
+          "turns": 16,
+          "exact": 16,
+          "probes": 8,
+          "solved": 8,
+          "incomplete": 0,
+          "input": 6804,
+          "output": 62,
+          "cached": 0,
+          "fresh": 6804,
+          "ms": 40326,
+          "cache_n": 0,
+          "prompt_n": 6804
+        }
+      },
+      "cache_reads": {
+        "full": [],
+        "clean": [],
+        "columns": []
+      },
+      "missed": {
+        "full": [
+          8
+        ],
+        "clean": [],
+        "columns": []
+      },
+      "clean_vs_full": {
+        "gained": [
+          8
+        ],
+        "lost": []
+      },
+      "columns_vs_clean": {
+        "gained": [],
+        "lost": []
+      }
+    }
+  ],
+  "order_totals": [
+    {
+      "full": {
+        "turns": 53,
+        "exact": 47,
+        "probes": 25,
+        "solved": 19,
+        "incomplete": 0,
+        "input": 141526,
+        "output": 223,
+        "cached": 0,
+        "fresh": 141526,
+        "ms": 233656,
+        "cache_n": 0,
+        "prompt_n": 141526
+      },
+      "clean": {
+        "turns": 53,
+        "exact": 51,
+        "probes": 25,
+        "solved": 23,
+        "incomplete": 0,
+        "input": 25494,
+        "output": 226,
+        "cached": 3380,
+        "fresh": 22114,
+        "ms": 127435,
+        "cache_n": 3380,
+        "prompt_n": 22114
+      },
+      "columns": {
+        "turns": 53,
+        "exact": 49,
+        "probes": 25,
+        "solved": 21,
+        "incomplete": 0,
+        "input": 24490,
+        "output": 223,
+        "cached": 0,
+        "fresh": 24490,
+        "ms": 134488,
+        "cache_n": 0,
+        "prompt_n": 24490
+      }
+    },
+    {
+      "full": {
+        "turns": 53,
+        "exact": 47,
+        "probes": 25,
+        "solved": 19,
+        "incomplete": 0,
+        "input": 141526,
+        "output": 223,
+        "cached": 0,
+        "fresh": 141526,
+        "ms": 232806,
+        "cache_n": 0,
+        "prompt_n": 141526
+      },
+      "clean": {
+        "turns": 53,
+        "exact": 51,
+        "probes": 25,
+        "solved": 23,
+        "incomplete": 0,
+        "input": 25494,
+        "output": 226,
+        "cached": 0,
+        "fresh": 25494,
+        "ms": 136317,
+        "cache_n": 0,
+        "prompt_n": 25494
+      },
+      "columns": {
+        "turns": 53,
+        "exact": 48,
+        "probes": 25,
+        "solved": 21,
+        "incomplete": 0,
+        "input": 24490,
+        "output": 273,
+        "cached": 0,
+        "fresh": 24490,
+        "ms": 135792,
+        "cache_n": 0,
+        "prompt_n": 24490
+      }
+    }
+  ],
+  "totals": {
+    "full": {
+      "turns": 106,
+      "exact": 94,
+      "probes": 50,
+      "solved": 38,
+      "incomplete": 0,
+      "input": 283052,
+      "output": 446,
+      "cached": 0,
+      "fresh": 283052,
+      "ms": 466462,
+      "cache_n": 0,
+      "prompt_n": 283052
+    },
+    "clean": {
+      "turns": 106,
+      "exact": 102,
+      "probes": 50,
+      "solved": 46,
+      "incomplete": 0,
+      "input": 50988,
+      "output": 452,
+      "cached": 3380,
+      "fresh": 47608,
+      "ms": 263752,
+      "cache_n": 3380,
+      "prompt_n": 47608
+    },
+    "columns": {
+      "turns": 106,
+      "exact": 97,
+      "probes": 50,
+      "solved": 42,
+      "incomplete": 0,
+      "input": 48980,
+      "output": 496,
+      "cached": 0,
+      "fresh": 48980,
+      "ms": 270280,
+      "cache_n": 0,
+      "prompt_n": 48980
+    }
+  }
+}

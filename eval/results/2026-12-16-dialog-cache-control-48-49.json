@@ -1,0 +1,299 @@
+{
+  "synthetic": true,
+  "teacher_forced": true,
+  "setup_excluded": true,
+  "mode": "clean",
+  "no_cache": true,
+  "model": "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+  "servers": {
+    "before": "0789adc75637ce49e51a36e3ca240a30b47f4a0784ea212b3f453c1d37d97910",
+    "after": "8cfebf43efd64be4dbe8bf4c94f54627db2a962269ee60214026022cd0df4e10"
+  },
+  "parity": "96fd5528f64fee84942884755d9a1b8a99d9568d7e35fb84305077f42a9f7223",
+  "driver": "bbaf408afdad4785aa7f563deb7e35c73a8763052b4a255751a9995eee6e5e61",
+  "workflow": "796fdfa19d9c0e71d010911b30997a0ab1353b51e8c05e27a6f90e423672648a",
+  "pairs": [
+    {
+      "scene": "festival",
+      "order": 0,
+      "changed": [
+        4,
+        6,
+        9,
+        16
+      ],
+      "totals": {
+        "before": {
+          "turns": 16,
+          "exact": 12,
+          "probes": 8,
+          "solved": 4,
+          "incomplete": 0,
+          "input": 11425,
+          "output": 181,
+          "cached": 0,
+          "fresh": 11425,
+          "ms": 9134,
+          "cache_n": 0,
+          "prompt_n": 11425
+        },
+        "after": {
+          "turns": 16,
+          "exact": 12,
+          "probes": 8,
+          "solved": 4,
+          "incomplete": 0,
+          "input": 11289,
+          "output": 131,
+          "cached": 0,
+          "fresh": 11289,
+          "ms": 8473,
+          "cache_n": 0,
+          "prompt_n": 11289
+        }
+      },
+      "missed": {
+        "before": [
+          5,
+          9,
+          12,
+          14
+        ],
+        "after": [
+          5,
+          12,
+          14,
+          16
+        ]
+      },
+      "unfinished_probes": {
+        "before": [],
+        "after": []
+      },
+      "gained": [
+        9
+      ],
+      "lost": [
+        16
+      ]
+    },
+    {
+      "scene": "roster",
+      "order": 0,
+      "changed": [
+        4,
+        5,
+        10
+      ],
+      "totals": {
+        "before": {
+          "turns": 12,
+          "exact": 9,
+          "probes": 5,
+          "solved": 3,
+          "incomplete": 2,
+          "input": 8671,
+          "output": 235,
+          "cached": 0,
+          "fresh": 8671,
+          "ms": 7887,
+          "cache_n": 0,
+          "prompt_n": 8671
+        },
+        "after": {
+          "turns": 12,
+          "exact": 8,
+          "probes": 5,
+          "solved": 2,
+          "incomplete": 2,
+          "input": 8569,
+          "output": 235,
+          "cached": 0,
+          "fresh": 8569,
+          "ms": 7982,
+          "cache_n": 0,
+          "prompt_n": 8569
+        }
+      },
+      "missed": {
+        "before": [
+          8,
+          12
+        ],
+        "after": [
+          8,
+          10,
+          12
+        ]
+      },
+      "unfinished_probes": {
+        "before": [
+          8
+        ],
+        "after": [
+          8
+        ]
+      },
+      "gained": [],
+      "lost": [
+        10
+      ]
+    },
+    {
+      "scene": "festival",
+      "order": 1,
+      "changed": [
+        4,
+        6,
+        9,
+        16
+      ],
+      "totals": {
+        "before": {
+          "turns": 16,
+          "exact": 12,
+          "probes": 8,
+          "solved": 4,
+          "incomplete": 0,
+          "input": 11425,
+          "output": 181,
+          "cached": 0,
+          "fresh": 11425,
+          "ms": 9117,
+          "cache_n": 0,
+          "prompt_n": 11425
+        },
+        "after": {
+          "turns": 16,
+          "exact": 12,
+          "probes": 8,
+          "solved": 4,
+          "incomplete": 0,
+          "input": 11289,
+          "output": 131,
+          "cached": 0,
+          "fresh": 11289,
+          "ms": 8617,
+          "cache_n": 0,
+          "prompt_n": 11289
+        }
+      },
+      "missed": {
+        "before": [
+          5,
+          9,
+          12,
+          14
+        ],
+        "after": [
+          5,
+          12,
+          14,
+          16
+        ]
+      },
+      "unfinished_probes": {
+        "before": [],
+        "after": []
+      },
+      "gained": [
+        9
+      ],
+      "lost": [
+        16
+      ]
+    },
+    {
+      "scene": "roster",
+      "order": 1,
+      "changed": [
+        4,
+        5,
+        10
+      ],
+      "totals": {
+        "before": {
+          "turns": 12,
+          "exact": 9,
+          "probes": 5,
+          "solved": 3,
+          "incomplete": 2,
+          "input": 8671,
+          "output": 235,
+          "cached": 0,
+          "fresh": 8671,
+          "ms": 7934,
+          "cache_n": 0,
+          "prompt_n": 8671
+        },
+        "after": {
+          "turns": 12,
+          "exact": 8,
+          "probes": 5,
+          "solved": 2,
+          "incomplete": 2,
+          "input": 8569,
+          "output": 235,
+          "cached": 0,
+          "fresh": 8569,
+          "ms": 7919,
+          "cache_n": 0,
+          "prompt_n": 8569
+        }
+      },
+      "missed": {
+        "before": [
+          8,
+          12
+        ],
+        "after": [
+          8,
+          10,
+          12
+        ]
+      },
+      "unfinished_probes": {
+        "before": [
+          8
+        ],
+        "after": [
+          8
+        ]
+      },
+      "gained": [],
+      "lost": [
+        10
+      ]
+    }
+  ],
+  "totals": {
+    "before": {
+      "turns": 56,
+      "exact": 42,
+      "probes": 26,
+      "solved": 14,
+      "incomplete": 4,
+      "input": 40192,
+      "output": 832,
+      "cached": 0,
+      "fresh": 40192,
+      "ms": 34072,
+      "cache_n": 0,
+      "prompt_n": 40192
+    },
+    "after": {
+      "turns": 56,
+      "exact": 40,
+      "probes": 26,
+      "solved": 12,
+      "incomplete": 4,
+      "input": 39716,
+      "output": 732,
+      "cached": 0,
+      "fresh": 39716,
+      "ms": 32991,
+      "cache_n": 0,
+      "prompt_n": 39716
+    }
+  }
+}

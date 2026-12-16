@@ -242,7 +242,6 @@
       toolNotice = '';
     }
     sources = {};
-    bodiesFull = {};
     if (!id) {
       card = null;
       return;
@@ -318,31 +317,21 @@
   }
 
   // ---- основание кандидата в Rules и полные тексты записей уборки: по запросу ----
-  let sources = $state<Record<string, { text?: string; error?: string }>>({});
+  type Source = { text?: string; error?: string };
+  let sources = $state<Record<string, Source>>({});
   async function loadSource(ref: string) {
-    if (sources[ref]) return;
-    sources[ref] = {};
+    // Кэш принадлежит открытой карточке. Поздний ответ не затронет следующую.
+    const cache = sources;
+    if (cache[ref]) return;
+    cache[ref] = {};
     try {
-      const [letter, id] = ref.split(':');
-      const text = letter === 'n' ? ((await getNode(me.user_id, id)).content ?? '') : (await getEntry(me.user_id, id)).body;
-      sources[ref] = { text: text || '(текста нет)' };
+      const id = ref.replace(/^[a-z]:/, '');
+      const text = ref.startsWith('n:') ? (await getNode(me.user_id, id)).content : (await getEntry(me.user_id, id)).body;
+      cache[ref] = { text: text || '(текста нет)' };
     } catch (e) {
-      if (expired(e)) return;
-      sources[ref] = { error: errorText(e) };
+      if (!expired(e)) cache[ref] = { error: errorText(e) };
     }
   }
-  let bodiesFull = $state<Record<string, { text?: string; error?: string }>>({});
-  async function loadFull(ref: string) {
-    if (bodiesFull[ref]) return;
-    bodiesFull[ref] = {};
-    try {
-      bodiesFull[ref] = { text: (await getEntry(me.user_id, ref.replace(/^[a-z]:/, ''))).body || '(текста нет)' };
-    } catch (e) {
-      if (expired(e)) return;
-      bodiesFull[ref] = { error: errorText(e) };
-    }
-  }
-
   async function openRef(ref: string) {
     actionError = '';
     try {
@@ -654,6 +643,12 @@
   const overlapText = (o: RuleOverlap) => `${OVERLAP_REASON[o.reason] ?? o.reason}${o.score != null ? ` (${o.score.toFixed(2).replace('.', ',')})` : ''}`;
 </script>
 
+{#snippet sourceText(source: Source | undefined)}
+  {#if source?.text !== undefined}<pre class="source">{source.text}</pre>
+  {:else if source?.error}<p class="error small" role="alert">{source.error}</p>
+  {:else if source}<p class="muted small">Загрузка…</p>{/if}
+{/snippet}
+
 <section class="panel proposals-page" aria-labelledby="proposals-h">
   <h2 id="proposals-h">Предложения</h2>
   <StatusTabs label="Тип предложений" tabs={[...tabs]} selected={tab} onselect={(id) => selectTab(id as Tab)} noun={OPEN_FORMS}>
@@ -718,33 +713,21 @@
         <ul class="plist" aria-label={tab === 'rule' ? 'Кандидаты' : 'Предложения уборки'}>
           {#each visible as p (p.id)}
             {@const project = projectName(projectOf(p))}
+            {@const t = p.type === 'tidy' ? tidyOf(p) : null}
+            {@const preview = t ? opShort(t) : p.type === 'team' ? (p.reason ?? '') : firstLine(p.content)}
             <li class:selected={p.id === proposal} data-entry={p.id} data-proposal={p.id}>
-              {#if p.type === 'tidy'}
-                {@const t = tidyOf(p)}
-                <button type="button" class="title" onclick={() => select(p.id)}>{tidyTitle(t)}</button>
-                <div class="muted small preview" title={opShort(t)}>{opShort(t)}</div>
-                <div class="muted small">
-                  {#if project}<span class="project" data-testid="row-project">{project}</span> ·{/if}
-                  {statusText(p.status)} · {proposalAuthorText(p.author_kind, p.author, p.session)} · {localTime(p.created_at)}
-                  {#if t.stale && p.status === 'proposed'}<span class="chip changed">запись изменилась</span>{/if}
-                  {#if (t.records ?? []).some((r) => r.human_decision)}<span class="chip human">решение человека</span>{/if}
-                </div>
-              {:else if p.type === 'team'}
-                <button type="button" class="title" onclick={() => select(p.id)}>{p.targets[0]?.ref ?? 'Запись команде'}</button>
-                <div class="muted small preview" title={p.reason ?? ''}>{p.reason ?? ''}</div>
-                <div class="muted small">
-                  {statusText(p.status)} · {proposalAuthorText(p.author_kind, p.author, p.session)} · {localTime(p.created_at)}
-                </div>
-              {:else}
-                <button type="button" class="title" onclick={() => select(p.id)}>{addrOf(p)}</button>
-                <div class="muted small preview" title={firstLine(p.content)}>{firstLine(p.content)}</div>
-                <div class="muted small">
-                  {#if projectsOn}<span class="project" data-testid="row-target">{targetLabel(p)}</span> ·{/if}
-                  {#if project}<span class="project" data-testid="row-project">из {project}</span> ·{/if}
-                  {statusText(p.status)} · {proposalAuthorText(p.author_kind, p.author, p.session)} · {localTime(p.created_at)}
-                  {#if p.shell}<span class="chip shell">команды shell</span>{/if}
-                </div>
-              {/if}
+              <button type="button" class="title" onclick={() => select(p.id)}>
+                {t ? tidyTitle(t) : p.type === 'team' ? (p.targets[0]?.ref ?? 'Запись команде') : addrOf(p)}
+              </button>
+              <div class="muted small preview" title={preview}>{preview}</div>
+              <div class="muted small">
+                {#if p.type === 'rule' && projectsOn}<span class="project" data-testid="row-target">{targetLabel(p)}</span> ·{/if}
+                {#if p.type !== 'team' && project}<span class="project" data-testid="row-project">{t ? project : `из ${project}`}</span> ·{/if}
+                {statusText(p.status)} · {proposalAuthorText(p.author_kind, p.author, p.session)} · {localTime(p.created_at)}
+                {#if t?.stale && p.status === 'proposed'}<span class="chip changed">запись изменилась</span>{/if}
+                {#if t?.records?.some((r) => r.human_decision)}<span class="chip human">решение человека</span>{/if}
+                {#if p.type === 'rule' && p.shell}<span class="chip shell">команды shell</span>{/if}
+              </div>
             </li>
           {/each}
         </ul>
@@ -875,11 +858,9 @@
                     {/if}
                   {/if}
                   <p class="head" data-testid="record-head">{f?.head || r.l1}</p>
-                  <details ontoggle={(e) => (e.currentTarget as HTMLDetailsElement).open && loadFull(r.ref)}>
+                  <details ontoggle={(e) => (e.currentTarget as HTMLDetailsElement).open && loadSource(r.ref)}>
                     <summary>Полный текст</summary>
-                    {#if bodiesFull[r.ref]?.text !== undefined}<pre class="source">{bodiesFull[r.ref].text}</pre>
-                    {:else if bodiesFull[r.ref]?.error}<p class="error small" role="alert">{bodiesFull[r.ref].error}</p>
-                    {:else if bodiesFull[r.ref]}<p class="muted small">Загрузка…</p>{/if}
+                    {@render sourceText(sources[r.ref])}
                   </details>
                   {#if f?.live !== false}
                     <RecordTools
@@ -1017,9 +998,7 @@
                         <p class="muted small" data-testid="source-meta">
                           {[sp, s.kind === 'note' ? 'заметка' : kindNoun({ kind: s.kind, insight_kind: s.insight_kind }), s.certainty ?? '', s.created_at ? localTime(s.created_at) : ''].filter(Boolean).join(' · ')}
                         </p>
-                        {#if sources[s.ref]?.text !== undefined}<pre class="source">{sources[s.ref].text}</pre>
-                        {:else if sources[s.ref]?.error}<p class="error small" role="alert">{sources[s.ref].error}</p>
-                        {:else if sources[s.ref]}<p class="muted small">Загрузка…</p>{/if}
+                        {@render sourceText(sources[s.ref])}
                         <button type="button" class="link small" onclick={() => openRef(s.ref)}>Открыть {s.ref}</button>
                       </details>
                     {:else}

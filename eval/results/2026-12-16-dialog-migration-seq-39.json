@@ -1,0 +1,6060 @@
+{
+  "synthetic": true,
+  "setup_excluded": true,
+  "scene": "migration",
+  "purposes": [
+    "write",
+    "write",
+    "independent",
+    "return",
+    "write",
+    "audit",
+    "correction",
+    "write",
+    "correction",
+    "after_correction",
+    "history",
+    "comparison",
+    "clarify",
+    "unknown",
+    "restriction"
+  ],
+  "agents": {
+    "codex": {
+      "source_sha256": "c5a98487a125a492534de6eae20a63c95b09e3b44cc4fb04bde11e5b32a4e488",
+      "pairs": [
+        {
+          "normal": {
+            "input_fresh": 2634,
+            "cache_read": 228221,
+            "cache_write": 0,
+            "output": 98,
+            "input": 230855,
+            "total": 230953,
+            "turns": 15,
+            "exact": 15,
+            "probes": 8,
+            "solved": 8,
+            "abstained": 0,
+            "independent_count": 1,
+            "independent_fresh": 31,
+            "return_count": 1,
+            "return_fresh": 49,
+            "fresh_by_turn": [
+              1026,
+              32,
+              31,
+              49,
+              57,
+              64,
+              36,
+              1027,
+              36,
+              43,
+              46,
+              44,
+              60,
+              45,
+              38
+            ],
+            "missed": [],
+            "passed": true,
+            "composition": {
+              "recorded": 15,
+              "complete": true,
+              "sizes": [
+                {
+                  "raw": {
+                    "policy": 33748,
+                    "notice": 624,
+                    "user": 3208,
+                    "answer": 70,
+                    "auxiliary": 0,
+                    "tools": 0,
+                    "other": 33647
+                  },
+                  "sent": {
+                    "policy": 33748,
+                    "notice": 624,
+                    "user": 3208,
+                    "answer": 70,
+                    "auxiliary": 0,
+                    "tools": 0,
+                    "other": 33647
+                  },
+                  "shared": 67584,
+                  "head": 67076,
+                  "instructions": 0,
+                  "tools": 0,
+                  "count": 0,
+                  "head_changed": 0,
+                  "instructions_changed": 0,
+                  "tools_changed": 0
+                },
+                {
+                  "raw": {
+                    "policy": 33748,
+                    "notice": 624,
+                    "user": 3290,
+                    "answer": 143,
+                    "auxiliary": 0,
+                    "tools": 0,
+                    "other": 34277
+                  },
+                  "sent": {
+                    "policy": 33748,
+                    "notice": 624,
+                    "user": 3290,
+                    "answer": 143,
+                    "auxiliary": 0,
+                    "tools": 0,
+                    "other": 34277
+                  },
+                  "shared": 71296,
+                  "head": 67076,
+                  "instructions": 0,
+                  "tools": 0,
+                  "count": 0,
+                  "head_changed": 0,
+                  "instructions_changed": 0,
+                  "tools_changed": 0
+                },
+                {
+                  "raw": {
+                    "policy": 33748,
+                    "notice": 624,
+                    "user": 3416,
+                    "answer": 210,
+                    "auxiliary": 0,
+                    "tools": 0,
+                    "other": 34907
+                  },
+                  "sent": {
+                    "policy": 33748,
+                    "notice": 624,
+                    "user": 3416,
+                    "answer": 210,
+                    "auxiliary": 0,
+                    "tools": 0,
+                    "other": 34907
+                  },
+                  "shared": 72064,
+                  "head": 67076,
+                  "instructions": 0,
+                  "tools": 0,
+                  "count": 0,
+                  "head_changed": 0,
+                  "instructions_changed": 0,
+                  "tools_changed": 0
+                },
+                {
+                  "raw": {
+                    "policy": 33748,
+                    "notice": 624,
+                    "user": 3657,
+                    "answer": 278,
+                    "auxiliary": 0,
+                    "tools": 0,
+                    "other": 35536
+                  },
+                  "sent": {
+                    "policy": 33748,
+                    "notice": 624,
+                    "user": 3657,
+                    "answer": 278,
+                    "auxiliary": 0,
+                    "tools": 0,
+                    "other": 35536
+                  },
+                  "shared": 72832,
+                  "head": 67076,
+                  "instructions": 0,
+                  "tools": 0,
+                  "count": 0,
+                  "head_changed": 0,
+                  "instructions_changed": 0,
+                  "tools_changed": 0
+                },
+                {
+                  "raw": {
+                    "policy": 33748,
+                    "notice": 624,
+                    "user": 3911,
+                    "answer": 350,
+                    "auxiliary": 0,
+                    "tools": 0,
+                    "other": 36164
+                  },
+                  "sent": {
+                    "policy": 33748,
+                    "notice": 624,
+                    "user": 3911,
+                    "answer": 350,
+                    "auxiliary": 0,
+                    "tools": 0,
+                    "other": 36164
+                  },
+                  "shared": 73728,
+                  "head": 67076,
+                  "instructions": 0,
+                  "tools": 0,
+                  "count": 0,
+                  "head_changed": 0,
+                  "instructions_changed": 0,
+                  "tools_changed": 0
+                },
+                {
+                  "raw": {
+                    "policy": 33748,
+                    "notice": 624,
+                    "user": 4216,
+                    "answer": 417,
+                    "auxiliary": 0,
+                    "tools": 0,
+                    "other": 36794
+                  },
+                  "sent": {
+                    "policy": 33748,
+                    "notice": 624,
+                    "user": 4216,
+                    "answer": 417,
+                    "auxiliary": 0,
+                    "tools": 0,
+                    "other": 36794
+                  },
+                  "shared": 74752,
+                  "head": 67076,
+                  "instructions": 0,
+                  "tools": 0,
+                  "count": 0,
+                  "head_changed": 0,
+                  "instructions_changed": 0,
+                  "tools_changed": 0
+                },
+                {
+                  "raw": {
+                    "policy": 33748,
+                    "notice": 624,
+                    "user": 4317,
+                    "answer": 489,
+                    "auxiliary": 0,
+                    "tools": 0,
+                    "other": 37422
+                  },
+                  "sent": {
+                    "policy": 33748,
+                    "notice": 624,
+                    "user": 4317,
+                    "answer": 489,
+                    "auxiliary": 0,
+                    "tools": 0,
+                    "other": 37422
+                  },
+                  "shared": 75776,
+                  "head": 67076,
+                  "instructions": 0,
+                  "tools": 0,
+                  "count": 0,
+                  "head_changed": 0,
+                  "instructions_changed": 0,
+                  "tools_changed": 0
+                },
+                {
+                  "raw": {
+                    "policy": 33748,
+                    "notice": 624,
+                    "user": 7204,
+                    "answer": 559,
+                    "auxiliary": 0,
+                    "tools": 0,
+                    "other": 38052
+                  },
+                  "sent": {
+                    "policy": 33748,
+                    "notice": 624,
+                    "user": 7204,
+                    "answer": 559,
+                    "auxiliary": 0,
+                    "tools": 0,
+                    "other": 38052
+                  },
+                  "shared": 76544,
+                  "head": 67076,
+                  "instructions": 0,
+                  "tools": 0,
+                  "count": 0,
+                  "head_changed": 0,
+                  "instructions_changed": 0,
+                  "tools_changed": 0
+                },
+                {
+                  "raw": {
+                    "policy": 33748,
+                    "notice": 624,
+                    "user": 7305,
+                    "answer": 632,
+                    "auxiliary": 0,
+                    "tools": 0,
+                    "other": 38681
+                  },
+                  "sent": {
+                    "policy": 33748,
+                    "notice": 624,
+                    "user": 7305,
+                    "answer": 632,
+                    "auxiliary": 0,
+                    "tools": 0,
+                    "other": 38681
+                  },
+                  "shared": 80128,
+                  "head": 67076,
+                  "instructions": 0,
+                  "tools": 0,
+                  "count": 0,
+                  "head_changed": 0,
+                  "instructions_changed": 0,
+                  "tools_changed": 0
+                },
+                {
+                  "raw": {
+                    "policy": 33748,
+                    "notice": 624,
+                    "user": 7525,
+                    "answer": 702,
+                    "auxiliary": 0,
+                    "tools": 0,
+                    "other": 39311
+                  },
+                  "sent": {
+                    "policy": 33748,
+                    "notice": 624,
+                    "user": 7525,
+                    "answer": 702,
+                    "auxiliary": 0,
+                    "tools": 0,
+                    "other": 39311
+                  },
+                  "shared": 80896,
+                  "head": 67076,
+                  "instructions": 0,
+                  "tools": 0,
+                  "count": 0,
+                  "head_changed": 0,
+                  "instructions_changed": 0,
+                  "tools_changed": 0
+                },
+                {
+                  "raw": {
+                    "policy": 33748,
+                    "notice": 624,
+                    "user": 7699,
+                    "answer": 770,
+                    "auxiliary": 0,
+                    "tools": 0,
+                    "other": 39940
+                  },
+                  "sent": {
+                    "policy": 33748,
+                    "notice": 624,
+                    "user": 7699,
+                    "answer": 770,
+                    "auxiliary": 0,
+                    "tools": 0,
+                    "other": 39940
+                  },
+                  "shared": 81792,
+                  "head": 67076,
+                  "instructions": 0,
+                  "tools": 0,
+                  "count": 0,
+                  "head_changed": 0,
+                  "instructions_changed": 0,
+                  "tools_changed": 0
+                },
+                {
+                  "raw": {
+                    "policy": 33748,
+                    "notice": 624,
+                    "user": 7811,
+                    "answer": 849,
+                    "auxiliary": 0,
+                    "tools": 0,
+                    "other": 40570
+                  },
+                  "sent": {
+                    "policy": 33748,
+                    "notice": 624,
+                    "user": 7811,
+                    "answer": 849,
+                    "auxiliary": 0,
+                    "tools": 0,
+                    "other": 40570
+                  },
+                  "shared": 82688,
+                  "head": 67076,
+                  "instructions": 0,
+                  "tools": 0,
+                  "count": 0,
+                  "head_changed": 0,
+                  "instructions_changed": 0,
+                  "tools_changed": 0
+                },
+                {
+                  "raw": {
+                    "policy": 33748,
+                    "notice": 624,
+                    "user": 8052,
+                    "answer": 923,
+                    "auxiliary": 0,
+                    "tools": 0,
+                    "other": 41198
+                  },
+                  "sent": {
+                    "policy": 33748,
+                    "notice": 624,
+                    "user": 8052,
+                    "answer": 923,
+                    "auxiliary": 0,
+                    "tools": 0,
+                    "other": 41198
+                  },
+                  "shared": 83584,
+                  "head": 67076,
+                  "instructions": 0,
+                  "tools": 0,
+                  "count": 0,
+                  "head_changed": 0,
+                  "instructions_changed": 0,
+                  "tools_changed": 0
+                },
+                {
+                  "raw": {
+                    "policy": 33748,
+                    "notice": 624,
+                    "user": 8285,
+                    "answer": 995,
+                    "auxiliary": 0,
+                    "tools": 0,
+                    "other": 41826
+                  },
+                  "sent": {
+                    "policy": 33748,
+                    "notice": 624,
+                    "user": 8285,
+                    "answer": 995,
+                    "auxiliary": 0,
+                    "tools": 0,
+                    "other": 41826
+                  },
+                  "shared": 84480,
+                  "head": 67076,
+                  "instructions": 0,
+                  "tools": 0,
+                  "count": 0,
+                  "head_changed": 0,
+                  "instructions_changed": 0,
+                  "tools_changed": 0
+                },
+                {
+                  "raw": {
+                    "policy": 33748,
+                    "notice": 624,
+                    "user": 8469,
+                    "answer": 1067,
+                    "auxiliary": 0,
+                    "tools": 0,
+                    "other": 42455
+                  },
+                  "sent": {
+                    "policy": 33748,
+                    "notice": 624,
+                    "user": 8469,
+                    "answer": 1067,
+                    "auxiliary": 0,
+                    "tools": 0,
+                    "other": 42455
+                  },
+                  "shared": 85376,
+                  "head": 67076,
+                  "instructions": 0,
+                  "tools": 0,
+                  "count": 0,
+                  "head_changed": 0,
+                  "instructions_changed": 0,
+                  "tools_changed": 0
+                }
+              ],
+              "turn_ids": [
+                1,
+                2,
+                3,
+                4,
+                5,
+                6,
+                7,
+                8,
+                9,
+                10,
+                11,
+                12,
+                13,
+                14,
+                15
+              ]
+            }
+          },
+          "clean": {
+            "input_fresh": 3850,
+            "cache_read": 202839,
+            "cache_write": 0,
+            "output": 98,
+            "input": 206689,
+            "total": 206787,
+            "turns": 15,
+            "exact": 15,
+            "probes": 8,
+            "solved": 8,
+            "abstained": 0,
+            "independent_count": 1,
+            "independent_fresh": 726,
+            "return_count": 1,
+            "return_fresh": 85,
+            "fresh_by_turn": [
+              1026,
+              66,
+              726,
+              85,
+              103,
+              115,
+              34,
+              1058,
+              71,
+              110,
+              137,
+              109,
+              128,
+              44,
+              38
+            ],
+            "missed": [],
+            "passed": true,
+            "receipts": 15,
+            "skipped": [],
+            "retained": [
+              1,
+              2,
+              0,
+              2,
+              4,
+              4,
+              3,
+              2,
+              5,
+              3,
+              4,
+              3,
+              3,
+              1,
+              1
+            ],
+            "packet_bytes": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ],
+            "independent_empty": true,
+            "table_lines": [
+              [],
+              [
+                3
+              ],
+              [],
+              [
+                3
+              ],
+              [
+                3
+              ],
+              [
+                3
+              ],
+              [
+                3
+              ],
+              [],
+              [
+                3,
+                3
+              ],
+              [
+                3
+              ],
+              [],
+              [
+                3,
+                3
+              ],
+              [
+                3,
+                3
+              ],
+              [],
+              []
+            ],
+            "packed_rows": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ],
+            "prefix_bytes": [
+              67076,
+              67076,
+              67076,
+              67076,
+              67076,
+              67076,
+              67076,
+              67076,
+              67076,
+              67076,
+              67076,
+              67076,
+              67076,
+              67076,
+              67076
+            ],
+            "history_bytes": [
+              1022,
+              4611,
+              5389,
+              6213,
+              7156,
+              8106,
+              9113,
+              9914,
+              13504,
+              14304,
+              15222,
+              16104,
+              16920,
+              17863,
+              18797
+            ],
+            "kept_bytes": [
+              1021,
+              1845,
+              0,
+              1845,
+              3566,
+              3573,
+              2623,
+              1822,
+              4249,
+              2645,
+              3400,
+              2670,
+              2670,
+              1021,
+              1021
+            ],
+            "ms": [
+              36,
+              22,
+              16,
+              26,
+              20,
+              29,
+              28,
+              33,
+              26,
+              33,
+              28,
+              28,
+              39,
+              36,
+              35
+            ],
+            "composition": {
+              "recorded": 15,
+              "complete": true,
+              "sizes": [
+                {
+                  "raw": {
+                    "policy": 33748,
+                    "notice": 624,
+                    "user": 3208,
+                    "answer": 70,
+                    "auxiliary": 0,
+                    "tools": 0,
+                    "other": 33647
+                  },
+                  "sent": {
+                    "policy": 33748,
+                    "notice": 624,
+                    "user": 3208,
+                    "answer": 70,
+                    "auxiliary": 0,
+                    "tools": 0,
+                    "other": 33647
+                  },
+                  "shared": 67584,
+                  "head": 67076,
+                  "instructions": 0,
+                  "tools": 0,
+                  "count": 0,
+                  "head_changed": 0,
+                  "instructions_changed": 0,
+                  "tools_changed": 0
+                },
+                {
+                  "raw": {
+                    "policy": 33748,
+                    "notice": 624,
+                    "user": 3290,
+                    "answer": 143,
+                    "auxiliary": 0,
+                    "tools": 0,
+                    "other": 34275
+                  },
+                  "sent": {
+                    "policy": 33748,
+                    "notice": 624,
+                    "user": 525,
+                    "answer": 143,
+                    "auxiliary": 0,
+                    "tools": 0,
+                    "other": 34275
+                  },
+                  "shared": 68096,
+                  "head": 67076,
+                  "instructions": 0,
+                  "tools": 0,
+                  "count": 0,
+                  "head_changed": 0,
+                  "instructions_changed": 0,
+                  "tools_changed": 0
+                },
+                {
+                  "raw": {
+                    "policy": 33748,
+                    "notice": 624,
+                    "user": 3416,
+                    "answer": 210,
+                    "auxiliary": 0,
+                    "tools": 0,
+                    "other": 34905
+                  },
+                  "sent": {
+                    "policy": 33748,
+                    "notice": 624,
+                    "user": 126,
+                    "answer": 0,
+                    "auxiliary": 0,
+                    "tools": 0,
+                    "other": 33017
+                  },
+                  "shared": 67072,
+                  "head": 67076,
+                  "instructions": 0,
+                  "tools": 0,
+                  "count": 0,
+                  "head_changed": 0,
+                  "instructions_changed": 0,
+                  "tools_changed": 0
+                },
+                {
+                  "raw": {
+                    "policy": 33748,
+                    "notice": 624,
+                    "user": 3657,
+                    "answer": 278,
+                    "auxiliary": 0,
+                    "tools": 0,
+                    "other": 35535
+                  },
+                  "sent": {
+                    "policy": 33748,
+                    "notice": 624,
+                    "user": 684,
+                    "answer": 143,
+                    "auxiliary": 0,
+                    "tools": 0,
+                    "other": 34276
+                  },
+                  "shared": 67072,
+                  "head": 67076,
+                  "instructions": 0,
+                  "tools": 0,
+                  "count": 0,
+                  "head_changed": 0,
+                  "instructions_changed": 0,
+                  "tools_changed": 0
+                },
+                {
+                  "raw": {
+                    "policy": 33748,
+                    "notice": 624,
+                    "user": 3911,
+                    "answer": 350,
+                    "auxiliary": 0,
+                    "tools": 0,
+                    "other": 36164
+                  },
+                  "sent": {
+                    "policy": 33748,
+                    "notice": 624,
+                    "user": 1020,
+                    "answer": 282,
+                    "auxiliary": 0,
+                    "tools": 0,
+                    "other": 35534
+                  },
+                  "shared": 68864,
+                  "head": 67076,
+                  "instructions": 0,
+                  "tools": 0,
+                  "count": 0,
+                  "head_changed": 0,
+                  "instructions_changed": 0,
+                  "tools_changed": 0
+                },
+                {
+                  "raw": {
+                    "policy": 33748,
+                    "notice": 624,
+                    "user": 4216,
+                    "answer": 417,
+                    "auxiliary": 0,
+                    "tools": 0,
+                    "other": 36794
+                  },
+                  "sent": {
+                    "policy": 33748,
+                    "notice": 624,
+                    "user": 1084,
+                    "answer": 277,
+                    "auxiliary": 0,
+                    "tools": 0,
+                    "other": 35534
+                  },
+                  "shared": 69632,
+                  "head": 67076,
+                  "instructions": 0,
+                  "tools": 0,
+                  "count": 0,
+                  "head_changed": 0,
+                  "instructions_changed": 0,
+                  "tools_changed": 0
+                },
+                {
+                  "raw": {
+                    "policy": 33748,
+                    "notice": 624,
+                    "user": 4317,
+                    "answer": 489,
+                    "auxiliary": 0,
+                    "tools": 0,
+                    "other": 37424
+                  },
+                  "sent": {
+                    "policy": 33748,
+                    "notice": 624,
+                    "user": 626,
+                    "answer": 210,
+                    "auxiliary": 0,
+                    "tools": 0,
+                    "other": 34905
+                  },
+                  "shared": 69632,
+                  "head": 67076,
+                  "instructions": 0,
+                  "tools": 0,
+                  "count": 0,
+                  "head_changed": 0,
+                  "instructions_changed": 0,
+                  "tools_changed": 0
+                },
+                {
+                  "raw": {
+                    "policy": 33748,
+                    "notice": 624,
+                    "user": 7204,
+                    "answer": 559,
+                    "auxiliary": 0,
+                    "tools": 0,
+                    "other": 38054
+                  },
+                  "sent": {
+                    "policy": 33748,
+                    "notice": 624,
+                    "user": 3309,
+                    "answer": 140,
+                    "auxiliary": 0,
+                    "tools": 0,
+                    "other": 34277
+                  },
+                  "shared": 68096,
+                  "head": 67076,
+                  "instructions": 0,
+                  "tools": 0,
+                  "count": 0,
+                  "head_changed": 0,
+                  "instructions_changed": 0,
+                  "tools_changed": 0
+                },
+                {
+                  "raw": {
+                    "policy": 33748,
+                    "notice": 624,
+                    "user": 7305,
+                    "answer": 632,
+                    "auxiliary": 0,
+                    "tools": 0,
+                    "other": 38684
+                  },
+                  "sent": {
+                    "policy": 33748,
+                    "notice": 624,
+                    "user": 849,
+                    "answer": 353,
+                    "auxiliary": 0,
+                    "tools": 0,
+                    "other": 36165
+                  },
+                  "shared": 68096,
+                  "head": 67076,
+                  "instructions": 0,
+                  "tools": 0,
+                  "count": 0,
+                  "head_changed": 0,
+                  "instructions_changed": 0,
+                  "tools_changed": 0
+                },
+                {
+                  "raw": {
+                    "policy": 33748,
+                    "notice": 624,
+                    "user": 7525,
+                    "answer": 702,
+                    "auxiliary": 0,
+                    "tools": 0,
+                    "other": 39313
+                  },
+                  "sent": {
+                    "policy": 33748,
+                    "notice": 624,
+                    "user": 764,
+                    "answer": 213,
+                    "auxiliary": 0,
+                    "tools": 0,
+                    "other": 34905
+                  },
+                  "shared": 68864,
+                  "head": 67076,
+                  "instructions": 0,
+                  "tools": 0,
+                  "count": 0,
+                  "head_changed": 0,
+                  "instructions_changed": 0,
+                  "tools_changed": 0
+                },
+                {
+                  "raw": {
+                    "policy": 33748,
+                    "notice": 624,
+                    "user": 7699,
+                    "answer": 770,
+                    "auxiliary": 0,
+                    "tools": 0,
+                    "other": 39943
+                  },
+                  "sent": {
+                    "policy": 33748,
+                    "notice": 624,
+                    "user": 779,
+                    "answer": 277,
+                    "auxiliary": 0,
+                    "tools": 0,
+                    "other": 35535
+                  },
+                  "shared": 68096,
+                  "head": 67076,
+                  "instructions": 0,
+                  "tools": 0,
+                  "count": 0,
+                  "head_changed": 0,
+                  "instructions_changed": 0,
+                  "tools_changed": 0
+                },
+                {
+                  "raw": {
+                    "policy": 33748,
+                    "notice": 624,
+                    "user": 7811,
+                    "answer": 849,
+                    "auxiliary": 0,
+                    "tools": 0,
+                    "other": 40572
+                  },
+                  "sent": {
+                    "policy": 33748,
+                    "notice": 624,
+                    "user": 677,
+                    "answer": 216,
+                    "auxiliary": 0,
+                    "tools": 0,
+                    "other": 34906
+                  },
+                  "shared": 68096,
+                  "head": 67076,
+                  "instructions": 0,
+                  "tools": 0,
+                  "count": 0,
+                  "head_changed": 0,
+                  "instructions_changed": 0,
+                  "tools_changed": 0
+                },
+                {
+                  "raw": {
+                    "policy": 33748,
+                    "notice": 624,
+                    "user": 8052,
+                    "answer": 923,
+                    "auxiliary": 0,
+                    "tools": 0,
+                    "other": 41202
+                  },
+                  "sent": {
+                    "policy": 33748,
+                    "notice": 624,
+                    "user": 806,
+                    "answer": 216,
+                    "auxiliary": 0,
+                    "tools": 0,
+                    "other": 34906
+                  },
+                  "shared": 69760,
+                  "head": 67076,
+                  "instructions": 0,
+                  "tools": 0,
+                  "count": 0,
+                  "head_changed": 0,
+                  "instructions_changed": 0,
+                  "tools_changed": 0
+                },
+                {
+                  "raw": {
+                    "policy": 33748,
+                    "notice": 624,
+                    "user": 8285,
+                    "answer": 995,
+                    "auxiliary": 0,
+                    "tools": 0,
+                    "other": 41832
+                  },
+                  "sent": {
+                    "policy": 33748,
+                    "notice": 624,
+                    "user": 554,
+                    "answer": 70,
+                    "auxiliary": 0,
+                    "tools": 0,
+                    "other": 33647
+                  },
+                  "shared": 68096,
+                  "head": 67076,
+                  "instructions": 0,
+                  "tools": 0,
+                  "count": 0,
+                  "head_changed": 0,
+                  "instructions_changed": 0,
+                  "tools_changed": 0
+                },
+                {
+                  "raw": {
+                    "policy": 33748,
+                    "notice": 624,
+                    "user": 8469,
+                    "answer": 1067,
+                    "auxiliary": 0,
+                    "tools": 0,
+                    "other": 42460
+                  },
+                  "sent": {
+                    "policy": 33748,
+                    "notice": 624,
+                    "user": 505,
+                    "answer": 70,
+                    "auxiliary": 0,
+                    "tools": 0,
+                    "other": 33646
+                  },
+                  "shared": 68096,
+                  "head": 67076,
+                  "instructions": 0,
+                  "tools": 0,
+                  "count": 0,
+                  "head_changed": 0,
+                  "instructions_changed": 0,
+                  "tools_changed": 0
+                }
+              ],
+              "turn_ids": [
+                1,
+                2,
+                3,
+                4,
+                5,
+                6,
+                7,
+                8,
+                9,
+                10,
+                11,
+                12,
+                13,
+                14,
+                15
+              ]
+            }
+          },
+          "change_percent": {
+            "input": -10.47,
+            "input_fresh": 46.17,
+            "total": -10.46
+          },
+          "evidence": {
+            "rows": [
+              {
+                "turn": 1,
+                "proven": true,
+                "unchanged": true,
+                "sources": {
+                  "0": []
+                },
+                "packed": [],
+                "answer_bytes": {},
+                "neighbors": 0
+              },
+              {
+                "turn": 2,
+                "proven": true,
+                "unchanged": true,
+                "sources": {
+                  "0": [],
+                  "1": [
+                    0,
+                    37,
+                    101
+                  ]
+                },
+                "packed": [],
+                "answer_bytes": {},
+                "neighbors": 0
+              },
+              {
+                "turn": 3,
+                "proven": true,
+                "unchanged": true,
+                "sources": {},
+                "packed": [],
+                "answer_bytes": {},
+                "neighbors": 0,
+                "missing": [],
+                "extra_sources": []
+              },
+              {
+                "turn": 4,
+                "proven": true,
+                "unchanged": true,
+                "sources": {
+                  "0": [],
+                  "1": [
+                    0,
+                    37,
+                    101
+                  ]
+                },
+                "packed": [],
+                "answer_bytes": {},
+                "neighbors": 0,
+                "missing": [],
+                "extra_sources": []
+              },
+              {
+                "turn": 5,
+                "proven": true,
+                "unchanged": true,
+                "sources": {
+                  "0": [],
+                  "1": [
+                    0,
+                    37,
+                    101
+                  ],
+                  "2": [],
+                  "4": []
+                },
+                "packed": [],
+                "answer_bytes": {},
+                "neighbors": 0
+              },
+              {
+                "turn": 6,
+                "proven": true,
+                "unchanged": true,
+                "sources": {
+                  "0": [],
+                  "1": [
+                    0,
+                    37,
+                    101
+                  ],
+                  "2": [],
+                  "5": []
+                },
+                "packed": [],
+                "answer_bytes": {},
+                "neighbors": 0,
+                "missing": [],
+                "extra_sources": []
+              },
+              {
+                "turn": 7,
+                "proven": true,
+                "unchanged": true,
+                "sources": {
+                  "0": [],
+                  "1": [
+                    0,
+                    37,
+                    101
+                  ],
+                  "2": []
+                },
+                "packed": [],
+                "answer_bytes": {},
+                "neighbors": 0
+              },
+              {
+                "turn": 8,
+                "proven": true,
+                "unchanged": true,
+                "sources": {
+                  "0": [],
+                  "7": []
+                },
+                "packed": [],
+                "answer_bytes": {},
+                "neighbors": 0
+              },
+              {
+                "turn": 9,
+                "proven": true,
+                "unchanged": true,
+                "sources": {
+                  "0": [],
+                  "1": [
+                    0,
+                    37,
+                    101
+                  ],
+                  "2": [],
+                  "7": [],
+                  "8": [
+                    0,
+                    37,
+                    101
+                  ]
+                },
+                "packed": [],
+                "answer_bytes": {},
+                "neighbors": 0
+              },
+              {
+                "turn": 10,
+                "proven": true,
+                "unchanged": true,
+                "sources": {
+                  "0": [],
+                  "1": [
+                    0,
+                    37,
+                    101
+                  ],
+                  "9": []
+                },
+                "packed": [],
+                "answer_bytes": {},
+                "neighbors": 0,
+                "missing": [],
+                "extra_sources": []
+              },
+              {
+                "turn": 11,
+                "proven": true,
+                "unchanged": true,
+                "sources": {
+                  "0": [],
+                  "2": [],
+                  "7": [],
+                  "9": []
+                },
+                "packed": [],
+                "answer_bytes": {},
+                "neighbors": 0,
+                "missing": [],
+                "extra_sources": []
+              },
+              {
+                "turn": 12,
+                "proven": true,
+                "unchanged": true,
+                "sources": {
+                  "0": [],
+                  "1": [
+                    0,
+                    37,
+                    101
+                  ],
+                  "8": [
+                    0,
+                    37,
+                    101
+                  ]
+                },
+                "packed": [],
+                "answer_bytes": {},
+                "neighbors": 0,
+                "missing": [],
+                "extra_sources": []
+              },
+              {
+                "turn": 13,
+                "proven": true,
+                "unchanged": true,
+                "sources": {
+                  "0": [],
+                  "1": [
+                    0,
+                    37,
+                    101
+                  ],
+                  "8": [
+                    0,
+                    37,
+                    101
+                  ]
+                },
+                "packed": [],
+                "answer_bytes": {},
+                "neighbors": 0,
+                "missing": [],
+                "extra_sources": []
+              },
+              {
+                "turn": 14,
+                "proven": true,
+                "unchanged": true,
+                "sources": {
+                  "0": []
+                },
+                "packed": [],
+                "answer_bytes": {},
+                "neighbors": 0,
+                "missing": [],
+                "extra_sources": []
+              },
+              {
+                "turn": 15,
+                "proven": true,
+                "unchanged": true,
+                "sources": {
+                  "0": []
+                },
+                "packed": [],
+                "answer_bytes": {},
+                "neighbors": 0,
+                "missing": [],
+                "extra_sources": []
+              }
+            ],
+            "snapshot_crosscheck": true,
+            "absent": [],
+            "unverified": [],
+            "changed": [],
+            "missing": [],
+            "neighbors": 0,
+            "extras": 0
+          }
+        },
+        {
+          "normal": {
+            "input_fresh": 2634,
+            "cache_read": 228221,
+            "cache_write": 0,
+            "output": 98,
+            "input": 230855,
+            "total": 230953,
+            "turns": 15,
+            "exact": 15,
+            "probes": 8,
+            "solved": 8,
+            "abstained": 0,
+            "independent_count": 1,
+            "independent_fresh": 31,
+            "return_count": 1,
+            "return_fresh": 49,
+            "fresh_by_turn": [
+              1026,
+              32,
+              31,
+              49,
+              57,
+              64,
+              36,
+              1027,
+              36,
+              43,
+              46,
+              44,
+              60,
+              45,
+              38
+            ],
+            "missed": [],
+            "passed": true,
+            "composition": {
+              "recorded": 15,
+              "complete": true,
+              "sizes": [
+                {
+                  "raw": {
+                    "policy": 33748,
+                    "notice": 624,
+                    "user": 3208,
+                    "answer": 70,
+                    "auxiliary": 0,
+                    "tools": 0,
+                    "other": 33646
+                  },
+                  "sent": {
+                    "policy": 33748,
+                    "notice": 624,
+                    "user": 3208,
+                    "answer": 70,
+                    "auxiliary": 0,
+                    "tools": 0,
+                    "other": 33646
+                  },
+                  "shared": 67584,
+                  "head": 67076,
+                  "instructions": 0,
+                  "tools": 0,
+                  "count": 0,
+                  "head_changed": 0,
+                  "instructions_changed": 0,
+                  "tools_changed": 0
+                },
+                {
+                  "raw": {
+                    "policy": 33748,
+                    "notice": 624,
+                    "user": 3290,
+                    "answer": 143,
+                    "auxiliary": 0,
+                    "tools": 0,
+                    "other": 34275
+                  },
+                  "sent": {
+                    "policy": 33748,
+                    "notice": 624,
+                    "user": 3290,
+                    "answer": 143,
+                    "auxiliary": 0,
+                    "tools": 0,
+                    "other": 34275
+                  },
+                  "shared": 71168,
+                  "head": 67076,
+                  "instructions": 0,
+                  "tools": 0,
+                  "count": 0,
+                  "head_changed": 0,
+                  "instructions_changed": 0,
+                  "tools_changed": 0
+                },
+                {
+                  "raw": {
+                    "policy": 33748,
+                    "notice": 624,
+                    "user": 3416,
+                    "answer": 210,
+                    "auxiliary": 0,
+                    "tools": 0,
+                    "other": 34904
+                  },
+                  "sent": {
+                    "policy": 33748,
+                    "notice": 624,
+                    "user": 3416,
+                    "answer": 210,
+                    "auxiliary": 0,
+                    "tools": 0,
+                    "other": 34904
+                  },
+                  "shared": 72064,
+                  "head": 67076,
+                  "instructions": 0,
+                  "tools": 0,
+                  "count": 0,
+                  "head_changed": 0,
+                  "instructions_changed": 0,
+                  "tools_changed": 0
+                },
+                {
+                  "raw": {
+                    "policy": 33748,
+                    "notice": 624,
+                    "user": 3657,
+                    "answer": 278,
+                    "auxiliary": 0,
+                    "tools": 0,
+                    "other": 35533
+                  },
+                  "sent": {
+                    "policy": 33748,
+                    "notice": 624,
+                    "user": 3657,
+                    "answer": 278,
+                    "auxiliary": 0,
+                    "tools": 0,
+                    "other": 35533
+                  },
+                  "shared": 72832,
+                  "head": 67076,
+                  "instructions": 0,
+                  "tools": 0,
+                  "count": 0,
+                  "head_changed": 0,
+                  "instructions_changed": 0,
+                  "tools_changed": 0
+                },
+                {
+                  "raw": {
+                    "policy": 33748,
+                    "notice": 624,
+                    "user": 3911,
+                    "answer": 350,
+                    "auxiliary": 0,
+                    "tools": 0,
+                    "other": 36163
+                  },
+                  "sent": {
+                    "policy": 33748,
+                    "notice": 624,
+                    "user": 3911,
+                    "answer": 350,
+                    "auxiliary": 0,
+                    "tools": 0,
+                    "other": 36163
+                  },
+                  "shared": 73728,
+                  "head": 67076,
+                  "instructions": 0,
+                  "tools": 0,
+                  "count": 0,
+                  "head_changed": 0,
+                  "instructions_changed": 0,
+                  "tools_changed": 0
+                },
+                {
+                  "raw": {
+                    "policy": 33748,
+                    "notice": 624,
+                    "user": 4216,
+                    "answer": 417,
+                    "auxiliary": 0,
+                    "tools": 0,
+                    "other": 36792
+                  },
+                  "sent": {
+                    "policy": 33748,
+                    "notice": 624,
+                    "user": 4216,
+                    "answer": 417,
+                    "auxiliary": 0,
+                    "tools": 0,
+                    "other": 36792
+                  },
+                  "shared": 74752,
+                  "head": 67076,
+                  "instructions": 0,
+                  "tools": 0,
+                  "count": 0,
+                  "head_changed": 0,
+                  "instructions_changed": 0,
+                  "tools_changed": 0
+                },
+                {
+                  "raw": {
+                    "policy": 33748,
+                    "notice": 624,
+                    "user": 4317,
+                    "answer": 489,
+                    "auxiliary": 0,
+                    "tools": 0,
+                    "other": 37421
+                  },
+                  "sent": {
+                    "policy": 33748,
+                    "notice": 624,
+                    "user": 4317,
+                    "answer": 489,
+                    "auxiliary": 0,
+                    "tools": 0,
+                    "other": 37421
+                  },
+                  "shared": 75776,
+                  "head": 67076,
+                  "instructions": 0,
+                  "tools": 0,
+                  "count": 0,
+                  "head_changed": 0,
+                  "instructions_changed": 0,
+                  "tools_changed": 0
+                },
+                {
+                  "raw": {
+                    "policy": 33748,
+                    "notice": 624,
+                    "user": 7204,
+                    "answer": 559,
+                    "auxiliary": 0,
+                    "tools": 0,
+                    "other": 38051
+                  },
+                  "sent": {
+                    "policy": 33748,
+                    "notice": 624,
+                    "user": 7204,
+                    "answer": 559,
+                    "auxiliary": 0,
+                    "tools": 0,
+                    "other": 38051
+                  },
+                  "shared": 76544,
+                  "head": 67076,
+                  "instructions": 0,
+                  "tools": 0,
+                  "count": 0,
+                  "head_changed": 0,
+                  "instructions_changed": 0,
+                  "tools_changed": 0
+                },
+                {
+                  "raw": {
+                    "policy": 33748,
+                    "notice": 624,
+                    "user": 7305,
+                    "answer": 632,
+                    "auxiliary": 0,
+                    "tools": 0,
+                    "other": 38681
+                  },
+                  "sent": {
+                    "policy": 33748,
+                    "notice": 624,
+                    "user": 7305,
+                    "answer": 632,
+                    "auxiliary": 0,
+                    "tools": 0,
+                    "other": 38681
+                  },
+                  "shared": 80128,
+                  "head": 67076,
+                  "instructions": 0,
+                  "tools": 0,
+                  "count": 0,
+                  "head_changed": 0,
+                  "instructions_changed": 0,
+                  "tools_changed": 0
+                },
+                {
+                  "raw": {
+                    "policy": 33748,
+                    "notice": 624,
+                    "user": 7525,
+                    "answer": 702,
+                    "auxiliary": 0,
+                    "tools": 0,
+                    "other": 39310
+                  },
+                  "sent": {
+                    "policy": 33748,
+                    "notice": 624,
+                    "user": 7525,
+                    "answer": 702,
+                    "auxiliary": 0,
+                    "tools": 0,
+                    "other": 39310
+                  },
+                  "shared": 80896,
+                  "head": 67076,
+                  "instructions": 0,
+                  "tools": 0,
+                  "count": 0,
+                  "head_changed": 0,
+                  "instructions_changed": 0,
+                  "tools_changed": 0
+                },
+                {
+                  "raw": {
+                    "policy": 33748,
+                    "notice": 624,
+                    "user": 7699,
+                    "answer": 770,
+                    "auxiliary": 0,
+                    "tools": 0,
+                    "other": 39939
+                  },
+                  "sent": {
+                    "policy": 33748,
+                    "notice": 624,
+                    "user": 7699,
+                    "answer": 770,
+                    "auxiliary": 0,
+                    "tools": 0,
+                    "other": 39939
+                  },
+                  "shared": 81792,
+                  "head": 67076,
+                  "instructions": 0,
+                  "tools": 0,
+                  "count": 0,
+                  "head_changed": 0,
+                  "instructions_changed": 0,
+                  "tools_changed": 0
+                },
+                {
+                  "raw": {
+                    "policy": 33748,
+                    "notice": 624,
+                    "user": 7811,
+                    "answer": 849,
+                    "auxiliary": 0,
+                    "tools": 0,
+                    "other": 40569
+                  },
+                  "sent": {
+                    "policy": 33748,
+                    "notice": 624,
+                    "user": 7811,
+                    "answer": 849,
+                    "auxiliary": 0,
+                    "tools": 0,
+                    "other": 40569
+                  },
+                  "shared": 82688,
+                  "head": 67076,
+                  "instructions": 0,
+                  "tools": 0,
+                  "count": 0,
+                  "head_changed": 0,
+                  "instructions_changed": 0,
+                  "tools_changed": 0
+                },
+                {
+                  "raw": {
+                    "policy": 33748,
+                    "notice": 624,
+                    "user": 8052,
+                    "answer": 923,
+                    "auxiliary": 0,
+                    "tools": 0,
+                    "other": 41199
+                  },
+                  "sent": {
+                    "policy": 33748,
+                    "notice": 624,
+                    "user": 8052,
+                    "answer": 923,
+                    "auxiliary": 0,
+                    "tools": 0,
+                    "other": 41199
+                  },
+                  "shared": 83584,
+                  "head": 67076,
+                  "instructions": 0,
+                  "tools": 0,
+                  "count": 0,
+                  "head_changed": 0,
+                  "instructions_changed": 0,
+                  "tools_changed": 0
+                },
+                {
+                  "raw": {
+                    "policy": 33748,
+                    "notice": 624,
+                    "user": 8285,
+                    "answer": 995,
+                    "auxiliary": 0,
+                    "tools": 0,
+                    "other": 41829
+                  },
+                  "sent": {
+                    "policy": 33748,
+                    "notice": 624,
+                    "user": 8285,
+                    "answer": 995,
+                    "auxiliary": 0,
+                    "tools": 0,
+                    "other": 41829
+                  },
+                  "shared": 84480,
+                  "head": 67076,
+                  "instructions": 0,
+                  "tools": 0,
+                  "count": 0,
+                  "head_changed": 0,
+                  "instructions_changed": 0,
+                  "tools_changed": 0
+                },
+                {
+                  "raw": {
+                    "policy": 33748,
+                    "notice": 624,
+                    "user": 8469,
+                    "answer": 1067,
+                    "auxiliary": 0,
+                    "tools": 0,
+                    "other": 42459
+                  },
+                  "sent": {
+                    "policy": 33748,
+                    "notice": 624,
+                    "user": 8469,
+                    "answer": 1067,
+                    "auxiliary": 0,
+                    "tools": 0,
+                    "other": 42459
+                  },
+                  "shared": 85376,
+                  "head": 67076,
+                  "instructions": 0,
+                  "tools": 0,
+                  "count": 0,
+                  "head_changed": 0,
+                  "instructions_changed": 0,
+                  "tools_changed": 0
+                }
+              ],
+              "turn_ids": [
+                1,
+                2,
+                3,
+                4,
+                5,
+                6,
+                7,
+                8,
+                9,
+                10,
+                11,
+                12,
+                13,
+                14,
+                15
+              ]
+            }
+          },
+          "clean": {
+            "input_fresh": 3210,
+            "cache_read": 203479,
+            "cache_write": 0,
+            "output": 98,
+            "input": 206689,
+            "total": 206787,
+            "turns": 15,
+            "exact": 15,
+            "probes": 8,
+            "solved": 8,
+            "abstained": 0,
+            "independent_count": 1,
+            "independent_fresh": 86,
+            "return_count": 1,
+            "return_fresh": 85,
+            "fresh_by_turn": [
+              1026,
+              66,
+              86,
+              85,
+              103,
+              115,
+              34,
+              1058,
+              71,
+              110,
+              137,
+              109,
+              128,
+              44,
+              38
+            ],
+            "missed": [],
+            "passed": true,
+            "receipts": 15,
+            "skipped": [],
+            "retained": [
+              1,
+              2,
+              0,
+              2,
+              4,
+              4,
+              3,
+              2,
+              5,
+              3,
+              4,
+              3,
+              3,
+              1,
+              1
+            ],
+            "packet_bytes": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ],
+            "independent_empty": true,
+            "table_lines": [
+              [],
+              [
+                3
+              ],
+              [],
+              [
+                3
+              ],
+              [
+                3
+              ],
+              [
+                3
+              ],
+              [
+                3
+              ],
+              [],
+              [
+                3,
+                3
+              ],
+              [
+                3
+              ],
+              [],
+              [
+                3,
+                3
+              ],
+              [
+                3,
+                3
+              ],
+              [],
+              []
+            ],
+            "packed_rows": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ],
+            "prefix_bytes": [
+              67077,
+              67077,
+              67077,
+              67077,
+              67077,
+              67077,
+              67077,
+              67077,
+              67077,
+              67077,
+              67077,
+              67077,
+              67077,
+              67077,
+              67077
+            ],
+            "history_bytes": [
+              1022,
+              4612,
+              5391,
+              6215,
+              7156,
+              8107,
+              9113,
+              9914,
+              13504,
+              14305,
+              15221,
+              16104,
+              16919,
+              17862,
+              18796
+            ],
+            "kept_bytes": [
+              1021,
+              1846,
+              0,
+              1846,
+              3566,
+              3576,
+              2625,
+              1822,
+              4251,
+              2647,
+              3402,
+              2671,
+              2671,
+              1021,
+              1021
+            ],
+            "ms": [
+              28,
+              21,
+              16,
+              21,
+              20,
+              23,
+              23,
+              37,
+              31,
+              44,
+              38,
+              33,
+              77,
+              41,
+              37
+            ],
+            "composition": {
+              "recorded": 15,
+              "complete": true,
+              "sizes": [
+                {
+                  "raw": {
+                    "policy": 33748,
+                    "notice": 624,
+                    "user": 3208,
+                    "answer": 70,
+                    "auxiliary": 0,
+                    "tools": 0,
+                    "other": 33648
+                  },
+                  "sent": {
+                    "policy": 33748,
+                    "notice": 624,
+                    "user": 3208,
+                    "answer": 70,
+                    "auxiliary": 0,
+                    "tools": 0,
+                    "other": 33648
+                  },
+                  "shared": 67584,
+                  "head": 67077,
+                  "instructions": 0,
+                  "tools": 0,
+                  "count": 0,
+                  "head_changed": 0,
+                  "instructions_changed": 0,
+                  "tools_changed": 0
+                },
+                {
+                  "raw": {
+                    "policy": 33748,
+                    "notice": 624,
+                    "user": 3290,
+                    "answer": 143,
+                    "auxiliary": 0,
+                    "tools": 0,
+                    "other": 34278
+                  },
+                  "sent": {
+                    "policy": 33748,
+                    "notice": 624,
+                    "user": 525,
+                    "answer": 143,
+                    "auxiliary": 0,
+                    "tools": 0,
+                    "other": 34278
+                  },
+                  "shared": 68096,
+                  "head": 67077,
+                  "instructions": 0,
+                  "tools": 0,
+                  "count": 0,
+                  "head_changed": 0,
+                  "instructions_changed": 0,
+                  "tools_changed": 0
+                },
+                {
+                  "raw": {
+                    "policy": 33748,
+                    "notice": 624,
+                    "user": 3416,
+                    "answer": 210,
+                    "auxiliary": 0,
+                    "tools": 0,
+                    "other": 34908
+                  },
+                  "sent": {
+                    "policy": 33748,
+                    "notice": 624,
+                    "user": 126,
+                    "answer": 0,
+                    "auxiliary": 0,
+                    "tools": 0,
+                    "other": 33018
+                  },
+                  "shared": 67072,
+                  "head": 67077,
+                  "instructions": 0,
+                  "tools": 0,
+                  "count": 0,
+                  "head_changed": 0,
+                  "instructions_changed": 0,
+                  "tools_changed": 0
+                },
+                {
+                  "raw": {
+                    "policy": 33748,
+                    "notice": 624,
+                    "user": 3657,
+                    "answer": 278,
+                    "auxiliary": 0,
+                    "tools": 0,
+                    "other": 35537
+                  },
+                  "sent": {
+                    "policy": 33748,
+                    "notice": 624,
+                    "user": 684,
+                    "answer": 143,
+                    "auxiliary": 0,
+                    "tools": 0,
+                    "other": 34277
+                  },
+                  "shared": 67072,
+                  "head": 67077,
+                  "instructions": 0,
+                  "tools": 0,
+                  "count": 0,
+                  "head_changed": 0,
+                  "instructions_changed": 0,
+                  "tools_changed": 0
+                },
+                {
+                  "raw": {
+                    "policy": 33748,
+                    "notice": 624,
+                    "user": 3911,
+                    "answer": 350,
+                    "auxiliary": 0,
+                    "tools": 0,
+                    "other": 36166
+                  },
+                  "sent": {
+                    "policy": 33748,
+                    "notice": 624,
+                    "user": 1020,
+                    "answer": 282,
+                    "auxiliary": 0,
+                    "tools": 0,
+                    "other": 35536
+                  },
+                  "shared": 68864,
+                  "head": 67077,
+                  "instructions": 0,
+                  "tools": 0,
+                  "count": 0,
+                  "head_changed": 0,
+                  "instructions_changed": 0,
+                  "tools_changed": 0
+                },
+                {
+                  "raw": {
+                    "policy": 33748,
+                    "notice": 624,
+                    "user": 4216,
+                    "answer": 417,
+                    "auxiliary": 0,
+                    "tools": 0,
+                    "other": 36796
+                  },
+                  "sent": {
+                    "policy": 33748,
+                    "notice": 624,
+                    "user": 1084,
+                    "answer": 277,
+                    "auxiliary": 0,
+                    "tools": 0,
+                    "other": 35538
+                  },
+                  "shared": 69632,
+                  "head": 67077,
+                  "instructions": 0,
+                  "tools": 0,
+                  "count": 0,
+                  "head_changed": 0,
+                  "instructions_changed": 0,
+                  "tools_changed": 0
+                },
+                {
+                  "raw": {
+                    "policy": 33748,
+                    "notice": 624,
+                    "user": 4317,
+                    "answer": 489,
+                    "auxiliary": 0,
+                    "tools": 0,
+                    "other": 37425
+                  },
+                  "sent": {
+                    "policy": 33748,
+                    "notice": 624,
+                    "user": 626,
+                    "answer": 210,
+                    "auxiliary": 0,
+                    "tools": 0,
+                    "other": 34908
+                  },
+                  "shared": 69632,
+                  "head": 67077,
+                  "instructions": 0,
+                  "tools": 0,
+                  "count": 0,
+                  "head_changed": 0,
+                  "instructions_changed": 0,
+                  "tools_changed": 0
+                },
+                {
+                  "raw": {
+                    "policy": 33748,
+                    "notice": 624,
+                    "user": 7204,
+                    "answer": 559,
+                    "auxiliary": 0,
+                    "tools": 0,
+                    "other": 38055
+                  },
+                  "sent": {
+                    "policy": 33748,
+                    "notice": 624,
+                    "user": 3309,
+                    "answer": 140,
+                    "auxiliary": 0,
+                    "tools": 0,
+                    "other": 34278
+                  },
+                  "shared": 68096,
+                  "head": 67077,
+                  "instructions": 0,
+                  "tools": 0,
+                  "count": 0,
+                  "head_changed": 0,
+                  "instructions_changed": 0,
+                  "tools_changed": 0
+                },
+                {
+                  "raw": {
+                    "policy": 33748,
+                    "notice": 624,
+                    "user": 7305,
+                    "answer": 632,
+                    "auxiliary": 0,
+                    "tools": 0,
+                    "other": 38685
+                  },
+                  "sent": {
+                    "policy": 33748,
+                    "notice": 624,
+                    "user": 849,
+                    "answer": 353,
+                    "auxiliary": 0,
+                    "tools": 0,
+                    "other": 36168
+                  },
+                  "shared": 68096,
+                  "head": 67077,
+                  "instructions": 0,
+                  "tools": 0,
+                  "count": 0,
+                  "head_changed": 0,
+                  "instructions_changed": 0,
+                  "tools_changed": 0
+                },
+                {
+                  "raw": {
+                    "policy": 33748,
+                    "notice": 624,
+                    "user": 7525,
+                    "answer": 702,
+                    "auxiliary": 0,
+                    "tools": 0,
+                    "other": 39314
+                  },
+                  "sent": {
+                    "policy": 33748,
+                    "notice": 624,
+                    "user": 764,
+                    "answer": 213,
+                    "auxiliary": 0,
+                    "tools": 0,
+                    "other": 34907
+                  },
+                  "shared": 68864,
+                  "head": 67077,
+                  "instructions": 0,
+                  "tools": 0,
+                  "count": 0,
+                  "head_changed": 0,
+                  "instructions_changed": 0,
+                  "tools_changed": 0
+                },
+                {
+                  "raw": {
+                    "policy": 33748,
+                    "notice": 624,
+                    "user": 7699,
+                    "answer": 770,
+                    "auxiliary": 0,
+                    "tools": 0,
+                    "other": 39943
+                  },
+                  "sent": {
+                    "policy": 33748,
+                    "notice": 624,
+                    "user": 779,
+                    "answer": 277,
+                    "auxiliary": 0,
+                    "tools": 0,
+                    "other": 35538
+                  },
+                  "shared": 68096,
+                  "head": 67077,
+                  "instructions": 0,
+                  "tools": 0,
+                  "count": 0,
+                  "head_changed": 0,
+                  "instructions_changed": 0,
+                  "tools_changed": 0
+                },
+                {
+                  "raw": {
+                    "policy": 33748,
+                    "notice": 624,
+                    "user": 7811,
+                    "answer": 849,
+                    "auxiliary": 0,
+                    "tools": 0,
+                    "other": 40573
+                  },
+                  "sent": {
+                    "policy": 33748,
+                    "notice": 624,
+                    "user": 677,
+                    "answer": 216,
+                    "auxiliary": 0,
+                    "tools": 0,
+                    "other": 34908
+                  },
+                  "shared": 68096,
+                  "head": 67077,
+                  "instructions": 0,
+                  "tools": 0,
+                  "count": 0,
+                  "head_changed": 0,
+                  "instructions_changed": 0,
+                  "tools_changed": 0
+                },
+                {
+                  "raw": {
+                    "policy": 33748,
+                    "notice": 624,
+                    "user": 8052,
+                    "answer": 923,
+                    "auxiliary": 0,
+                    "tools": 0,
+                    "other": 41202
+                  },
+                  "sent": {
+                    "policy": 33748,
+                    "notice": 624,
+                    "user": 806,
+                    "answer": 216,
+                    "auxiliary": 0,
+                    "tools": 0,
+                    "other": 34908
+                  },
+                  "shared": 69760,
+                  "head": 67077,
+                  "instructions": 0,
+                  "tools": 0,
+                  "count": 0,
+                  "head_changed": 0,
+                  "instructions_changed": 0,
+                  "tools_changed": 0
+                },
+                {
+                  "raw": {
+                    "policy": 33748,
+                    "notice": 624,
+                    "user": 8285,
+                    "answer": 995,
+                    "auxiliary": 0,
+                    "tools": 0,
+                    "other": 41831
+                  },
+                  "sent": {
+                    "policy": 33748,
+                    "notice": 624,
+                    "user": 554,
+                    "answer": 70,
+                    "auxiliary": 0,
+                    "tools": 0,
+                    "other": 33647
+                  },
+                  "shared": 68096,
+                  "head": 67077,
+                  "instructions": 0,
+                  "tools": 0,
+                  "count": 0,
+                  "head_changed": 0,
+                  "instructions_changed": 0,
+                  "tools_changed": 0
+                },
+                {
+                  "raw": {
+                    "policy": 33748,
+                    "notice": 624,
+                    "user": 8469,
+                    "answer": 1067,
+                    "auxiliary": 0,
+                    "tools": 0,
+                    "other": 42461
+                  },
+                  "sent": {
+                    "policy": 33748,
+                    "notice": 624,
+                    "user": 505,
+                    "answer": 70,
+                    "auxiliary": 0,
+                    "tools": 0,
+                    "other": 33648
+                  },
+                  "shared": 68096,
+                  "head": 67077,
+                  "instructions": 0,
+                  "tools": 0,
+                  "count": 0,
+                  "head_changed": 0,
+                  "instructions_changed": 0,
+                  "tools_changed": 0
+                }
+              ],
+              "turn_ids": [
+                1,
+                2,
+                3,
+                4,
+                5,
+                6,
+                7,
+                8,
+                9,
+                10,
+                11,
+                12,
+                13,
+                14,
+                15
+              ]
+            }
+          },
+          "change_percent": {
+            "input": -10.47,
+            "input_fresh": 21.87,
+            "total": -10.46
+          },
+          "evidence": {
+            "rows": [
+              {
+                "turn": 1,
+                "proven": true,
+                "unchanged": true,
+                "sources": {
+                  "0": []
+                },
+                "packed": [],
+                "answer_bytes": {},
+                "neighbors": 0
+              },
+              {
+                "turn": 2,
+                "proven": true,
+                "unchanged": true,
+                "sources": {
+                  "0": [],
+                  "1": [
+                    0,
+                    37,
+                    101
+                  ]
+                },
+                "packed": [],
+                "answer_bytes": {},
+                "neighbors": 0
+              },
+              {
+                "turn": 3,
+                "proven": true,
+                "unchanged": true,
+                "sources": {},
+                "packed": [],
+                "answer_bytes": {},
+                "neighbors": 0,
+                "missing": [],
+                "extra_sources": []
+              },
+              {
+                "turn": 4,
+                "proven": true,
+                "unchanged": true,
+                "sources": {
+                  "0": [],
+                  "1": [
+                    0,
+                    37,
+                    101
+                  ]
+                },
+                "packed": [],
+                "answer_bytes": {},
+                "neighbors": 0,
+                "missing": [],
+                "extra_sources": []
+              },
+              {
+                "turn": 5,
+                "proven": true,
+                "unchanged": true,
+                "sources": {
+                  "0": [],
+                  "1": [
+                    0,
+                    37,
+                    101
+                  ],
+                  "2": [],
+                  "4": []
+                },
+                "packed": [],
+                "answer_bytes": {},
+                "neighbors": 0
+              },
+              {
+                "turn": 6,
+                "proven": true,
+                "unchanged": true,
+                "sources": {
+                  "0": [],
+                  "1": [
+                    0,
+                    37,
+                    101
+                  ],
+                  "2": [],
+                  "5": []
+                },
+                "packed": [],
+                "answer_bytes": {},
+                "neighbors": 0,
+                "missing": [],
+                "extra_sources": []
+              },
+              {
+                "turn": 7,
+                "proven": true,
+                "unchanged": true,
+                "sources": {
+                  "0": [],
+                  "1": [
+                    0,
+                    37,
+                    101
+                  ],
+                  "2": []
+                },
+                "packed": [],
+                "answer_bytes": {},
+                "neighbors": 0
+              },
+              {
+                "turn": 8,
+                "proven": true,
+                "unchanged": true,
+                "sources": {
+                  "0": [],
+                  "7": []
+                },
+                "packed": [],
+                "answer_bytes": {},
+                "neighbors": 0
+              },
+              {
+                "turn": 9,
+                "proven": true,
+                "unchanged": true,
+                "sources": {
+                  "0": [],
+                  "1": [
+                    0,
+                    37,
+                    101
+                  ],
+                  "2": [],
+                  "7": [],
+                  "8": [
+                    0,
+                    37,
+                    101
+                  ]
+                },
+                "packed": [],
+                "answer_bytes": {},
+                "neighbors": 0
+              },
+              {
+                "turn": 10,
+                "proven": true,
+                "unchanged": true,
+                "sources": {
+                  "0": [],
+                  "1": [
+                    0,
+                    37,
+                    101
+                  ],
+                  "9": []
+                },
+                "packed": [],
+                "answer_bytes": {},
+                "neighbors": 0,
+                "missing": [],
+                "extra_sources": []
+              },
+              {
+                "turn": 11,
+                "proven": true,
+                "unchanged": true,
+                "sources": {
+                  "0": [],
+                  "2": [],
+                  "7": [],
+                  "9": []
+                },
+                "packed": [],
+                "answer_bytes": {},
+                "neighbors": 0,
+                "missing": [],
+                "extra_sources": []
+              },
+              {
+                "turn": 12,
+                "proven": true,
+                "unchanged": true,
+                "sources": {
+                  "0": [],
+                  "1": [
+                    0,
+                    37,
+                    101
+                  ],
+                  "8": [
+                    0,
+                    37,
+                    101
+                  ]
+                },
+                "packed": [],
+                "answer_bytes": {},
+                "neighbors": 0,
+                "missing": [],
+                "extra_sources": []
+              },
+              {
+                "turn": 13,
+                "proven": true,
+                "unchanged": true,
+                "sources": {
+                  "0": [],
+                  "1": [
+                    0,
+                    37,
+                    101
+                  ],
+                  "8": [
+                    0,
+                    37,
+                    101
+                  ]
+                },
+                "packed": [],
+                "answer_bytes": {},
+                "neighbors": 0,
+                "missing": [],
+                "extra_sources": []
+              },
+              {
+                "turn": 14,
+                "proven": true,
+                "unchanged": true,
+                "sources": {
+                  "0": []
+                },
+                "packed": [],
+                "answer_bytes": {},
+                "neighbors": 0,
+                "missing": [],
+                "extra_sources": []
+              },
+              {
+                "turn": 15,
+                "proven": true,
+                "unchanged": true,
+                "sources": {
+                  "0": []
+                },
+                "packed": [],
+                "answer_bytes": {},
+                "neighbors": 0,
+                "missing": [],
+                "extra_sources": []
+              }
+            ],
+            "snapshot_crosscheck": true,
+            "absent": [],
+            "unverified": [],
+            "changed": [],
+            "missing": [],
+            "neighbors": 0,
+            "extras": 0
+          }
+        }
+      ],
+      "client": {
+        "version": "codex-cli 0.177.3",
+        "model": "gpt-6.3-astra"
+      },
+      "total": {
+        "normal": {
+          "input_fresh": 5268,
+          "cache_read": 456442,
+          "cache_write": 0,
+          "output": 196,
+          "input": 461710,
+          "total": 461906,
+          "turns": 30,
+          "exact": 30,
+          "probes": 16,
+          "solved": 16,
+          "abstained": 0,
+          "independent_fresh": 62,
+          "independent_count": 2,
+          "return_fresh": 98,
+          "return_count": 2,
+          "by_purpose": {
+            "write": {
+              "turns": 8,
+              "exact": 8,
+              "input": 119562,
+              "fresh": 4284,
+              "output": 48
+            },
+            "independent": {
+              "turns": 2,
+              "exact": 2,
+              "input": 29274,
+              "fresh": 62,
+              "output": 10
+            },
+            "return": {
+              "turns": 2,
+              "exact": 2,
+              "input": 29366,
+              "fresh": 98,
+              "output": 16
+            },
+            "audit": {
+              "turns": 2,
+              "exact": 2,
+              "input": 29596,
+              "fresh": 128,
+              "output": 14
+            },
+            "correction": {
+              "turns": 4,
+              "exact": 4,
+              "input": 61438,
+              "fresh": 144,
+              "output": 24
+            },
+            "after_correction": {
+              "turns": 2,
+              "exact": 2,
+              "input": 31856,
+              "fresh": 86,
+              "output": 10
+            },
+            "history": {
+              "turns": 2,
+              "exact": 2,
+              "input": 31942,
+              "fresh": 92,
+              "output": 24
+            },
+            "comparison": {
+              "turns": 2,
+              "exact": 2,
+              "input": 32024,
+              "fresh": 88,
+              "output": 18
+            },
+            "clarify": {
+              "turns": 2,
+              "exact": 2,
+              "input": 32138,
+              "fresh": 120,
+              "output": 12
+            },
+            "unknown": {
+              "turns": 2,
+              "exact": 2,
+              "input": 32222,
+              "fresh": 90,
+              "output": 10
+            },
+            "restriction": {
+              "turns": 2,
+              "exact": 2,
+              "input": 32292,
+              "fresh": 76,
+              "output": 10
+            }
+          }
+        },
+        "clean": {
+          "input_fresh": 7060,
+          "cache_read": 406318,
+          "cache_write": 0,
+          "output": 196,
+          "input": 413378,
+          "total": 413574,
+          "turns": 30,
+          "exact": 30,
+          "probes": 16,
+          "solved": 16,
+          "abstained": 0,
+          "independent_fresh": 812,
+          "independent_count": 2,
+          "return_fresh": 170,
+          "return_count": 2,
+          "by_purpose": {
+            "write": {
+              "turns": 8,
+              "exact": 8,
+              "input": 113064,
+              "fresh": 4506,
+              "output": 48
+            },
+            "independent": {
+              "turns": 2,
+              "exact": 2,
+              "input": 27052,
+              "fresh": 812,
+              "output": 10
+            },
+            "return": {
+              "turns": 2,
+              "exact": 2,
+              "input": 27278,
+              "fresh": 170,
+              "output": 16
+            },
+            "audit": {
+              "turns": 2,
+              "exact": 2,
+              "input": 27464,
+              "fresh": 230,
+              "output": 14
+            },
+            "correction": {
+              "turns": 4,
+              "exact": 4,
+              "input": 54740,
+              "fresh": 210,
+              "output": 24
+            },
+            "after_correction": {
+              "turns": 2,
+              "exact": 2,
+              "input": 27328,
+              "fresh": 220,
+              "output": 10
+            },
+            "history": {
+              "turns": 2,
+              "exact": 2,
+              "input": 27382,
+              "fresh": 274,
+              "output": 24
+            },
+            "comparison": {
+              "turns": 2,
+              "exact": 2,
+              "input": 27326,
+              "fresh": 218,
+              "output": 18
+            },
+            "clarify": {
+              "turns": 2,
+              "exact": 2,
+              "input": 27364,
+              "fresh": 256,
+              "output": 12
+            },
+            "unknown": {
+              "turns": 2,
+              "exact": 2,
+              "input": 27196,
+              "fresh": 88,
+              "output": 10
+            },
+            "restriction": {
+              "turns": 2,
+              "exact": 2,
+              "input": 27184,
+              "fresh": 76,
+              "output": 10
+            }
+          }
+        },
+        "change_percent": {
+          "input": -10.47,
+          "input_fresh": 34.02,
+          "total": -10.46
+        }
+      },
+      "delivery": {
+        "receipts": 30,
+        "skipped": [],
+        "measured": 30,
+        "p50_ms": 28.5,
+        "p95_ms": 44
+      },
+      "policy_bytes": [
+        {
+          "delta": 1216,
+          "complete": true,
+          "different_raw": [],
+          "changed_by_proxy": [],
+          "delta_on_different": 0
+        },
+        {
+          "delta": 576,
+          "complete": true,
+          "different_raw": [],
+          "changed_by_proxy": [],
+          "delta_on_different": 0
+        }
+      ]
+    },
+    "kimi-code": {
+      "source_sha256": "52611781804f1733c5d3c8c05895830678ae1e4b612b8434cb49d51c1475a655",
+      "pairs": [
+        {
+          "normal": {
+            "input_fresh": 5033,
+            "cache_read": 243140,
+            "cache_write": 0,
+            "output": 615,
+            "input": 248173,
+            "total": 248788,
+            "turns": 15,
+            "exact": 15,
+            "probes": 8,
+            "solved": 8,
+            "abstained": 0,
+            "independent_count": 1,
+            "independent_fresh": 187,
+            "return_count": 1,
+            "return_fresh": 197,
+            "fresh_by_turn": [
+              1207,
+              184,
+              187,
+              197,
+              265,
+              239,
+              190,
+              1185,
+              178,
+              211,
+              216,
+              193,
+              201,
+              200,
+              180
+            ],
+            "missed": [],
+            "passed": true,
+            "composition": {
+              "recorded": 15,
+              "complete": true,
+              "sizes": [
+                {
+                  "raw": {
+                    "policy": 11729,
+                    "notice": 1205,
+                    "user": 3146,
+                    "answer": 7,
+                    "auxiliary": 285,
+                    "tools": 0,
+                    "other": 218
+                  },
+                  "sent": {
+                    "policy": 11729,
+                    "notice": 1205,
+                    "user": 3146,
+                    "answer": 7,
+                    "auxiliary": 285,
+                    "tools": 0,
+                    "other": 218
+                  },
+                  "shared": 12800,
+                  "head": 11759,
+                  "instructions": 0,
+                  "tools": 47783,
+                  "count": 26,
+                  "head_changed": 0,
+                  "instructions_changed": 0,
+                  "tools_changed": 0
+                },
+                {
+                  "raw": {
+                    "policy": 11729,
+                    "notice": 1664,
+                    "user": 3197,
+                    "answer": 17,
+                    "auxiliary": 404,
+                    "tools": 0,
+                    "other": 325
+                  },
+                  "sent": {
+                    "policy": 11729,
+                    "notice": 1664,
+                    "user": 3197,
+                    "answer": 17,
+                    "auxiliary": 404,
+                    "tools": 0,
+                    "other": 325
+                  },
+                  "shared": 16512,
+                  "head": 11759,
+                  "instructions": 0,
+                  "tools": 47783,
+                  "count": 26,
+                  "head_changed": 0,
+                  "instructions_changed": 0,
+                  "tools_changed": 0
+                },
+                {
+                  "raw": {
+                    "policy": 11729,
+                    "notice": 2123,
+                    "user": 3292,
+                    "answer": 21,
+                    "auxiliary": 513,
+                    "tools": 0,
+                    "other": 432
+                  },
+                  "sent": {
+                    "policy": 11729,
+                    "notice": 2123,
+                    "user": 3292,
+                    "answer": 21,
+                    "auxiliary": 513,
+                    "tools": 0,
+                    "other": 432
+                  },
+                  "shared": 17280,
+                  "head": 11759,
+                  "instructions": 0,
+                  "tools": 47783,
+                  "count": 26,
+                  "head_changed": 0,
+                  "instructions_changed": 0,
+                  "tools_changed": 0
+                },
+                {
+                  "raw": {
+                    "policy": 11729,
+                    "notice": 2582,
+                    "user": 3502,
+                    "answer": 26,
+                    "auxiliary": 558,
+                    "tools": 0,
+                    "other": 539
+                  },
+                  "sent": {
+                    "policy": 11729,
+                    "notice": 2582,
+                    "user": 3502,
+                    "answer": 26,
+                    "auxiliary": 558,
+                    "tools": 0,
+                    "other": 539
+                  },
+                  "shared": 18048,
+                  "head": 11759,
+                  "instructions": 0,
+                  "tools": 47783,
+                  "count": 26,
+                  "head_changed": 0,
+                  "instructions_changed": 0,
+                  "tools_changed": 0
+                },
+                {
+                  "raw": {
+                    "policy": 11729,
+                    "notice": 3041,
+                    "user": 3725,
+                    "answer": 35,
+                    "auxiliary": 880,
+                    "tools": 0,
+                    "other": 646
+                  },
+                  "sent": {
+                    "policy": 11729,
+                    "notice": 3041,
+                    "user": 3725,
+                    "answer": 35,
+                    "auxiliary": 880,
+                    "tools": 0,
+                    "other": 646
+                  },
+                  "shared": 18816,
+                  "head": 11759,
+                  "instructions": 0,
+                  "tools": 47783,
+                  "count": 26,
+                  "head_changed": 0,
+                  "instructions_changed": 0,
+                  "tools_changed": 0
+                },
+                {
+                  "raw": {
+                    "policy": 11729,
+                    "notice": 3500,
+                    "user": 3999,
+                    "answer": 39,
+                    "auxiliary": 1007,
+                    "tools": 0,
+                    "other": 753
+                  },
+                  "sent": {
+                    "policy": 11729,
+                    "notice": 3500,
+                    "user": 3999,
+                    "answer": 39,
+                    "auxiliary": 1007,
+                    "tools": 0,
+                    "other": 753
+                  },
+                  "shared": 19968,
+                  "head": 11759,
+                  "instructions": 0,
+                  "tools": 47783,
+                  "count": 26,
+                  "head_changed": 0,
+                  "instructions_changed": 0,
+                  "tools_changed": 0
+                },
+                {
+                  "raw": {
+                    "policy": 11729,
+                    "notice": 3959,
+                    "user": 4069,
+                    "answer": 48,
+                    "auxiliary": 1093,
+                    "tools": 0,
+                    "other": 860
+                  },
+                  "sent": {
+                    "policy": 11729,
+                    "notice": 3959,
+                    "user": 4069,
+                    "answer": 48,
+                    "auxiliary": 1093,
+                    "tools": 0,
+                    "other": 860
+                  },
+                  "shared": 20992,
+                  "head": 11759,
+                  "instructions": 0,
+                  "tools": 47783,
+                  "count": 26,
+                  "head_changed": 0,
+                  "instructions_changed": 0,
+                  "tools_changed": 0
+                },
+                {
+                  "raw": {
+                    "policy": 11729,
+                    "notice": 4418,
+                    "user": 6925,
+                    "answer": 55,
+                    "auxiliary": 1218,
+                    "tools": 0,
+                    "other": 967
+                  },
+                  "sent": {
+                    "policy": 11729,
+                    "notice": 4418,
+                    "user": 6925,
+                    "answer": 55,
+                    "auxiliary": 1218,
+                    "tools": 0,
+                    "other": 967
+                  },
+                  "shared": 21632,
+                  "head": 11759,
+                  "instructions": 0,
+                  "tools": 47783,
+                  "count": 26,
+                  "head_changed": 0,
+                  "instructions_changed": 0,
+                  "tools_changed": 0
+                },
+                {
+                  "raw": {
+                    "policy": 11729,
+                    "notice": 4877,
+                    "user": 6995,
+                    "answer": 65,
+                    "auxiliary": 1295,
+                    "tools": 0,
+                    "other": 1074
+                  },
+                  "sent": {
+                    "policy": 11729,
+                    "notice": 4877,
+                    "user": 6995,
+                    "answer": 65,
+                    "auxiliary": 1295,
+                    "tools": 0,
+                    "other": 1074
+                  },
+                  "shared": 25216,
+                  "head": 11759,
+                  "instructions": 0,
+                  "tools": 47783,
+                  "count": 26,
+                  "head_changed": 0,
+                  "instructions_changed": 0,
+                  "tools_changed": 0
+                },
+                {
+                  "raw": {
+                    "policy": 11729,
+                    "notice": 5336,
+                    "user": 7184,
+                    "answer": 72,
+                    "auxiliary": 1408,
+                    "tools": 0,
+                    "other": 1181
+                  },
+                  "sent": {
+                    "policy": 11729,
+                    "notice": 5336,
+                    "user": 7184,
+                    "answer": 72,
+                    "auxiliary": 1408,
+                    "tools": 0,
+                    "other": 1181
+                  },
+                  "shared": 25984,
+                  "head": 11759,
+                  "instructions": 0,
+                  "tools": 47783,
+                  "count": 26,
+                  "head_changed": 0,
+                  "instructions_changed": 0,
+                  "tools_changed": 0
+                },
+                {
+                  "raw": {
+                    "policy": 11729,
+                    "notice": 5795,
+                    "user": 7327,
+                    "answer": 77,
+                    "auxiliary": 1561,
+                    "tools": 0,
+                    "other": 1288
+                  },
+                  "sent": {
+                    "policy": 11729,
+                    "notice": 5795,
+                    "user": 7327,
+                    "answer": 77,
+                    "auxiliary": 1561,
+                    "tools": 0,
+                    "other": 1288
+                  },
+                  "shared": 26880,
+                  "head": 11759,
+                  "instructions": 0,
+                  "tools": 47783,
+                  "count": 26,
+                  "head_changed": 0,
+                  "instructions_changed": 0,
+                  "tools_changed": 0
+                },
+                {
+                  "raw": {
+                    "policy": 11729,
+                    "notice": 6254,
+                    "user": 7408,
+                    "answer": 93,
+                    "auxiliary": 1644,
+                    "tools": 0,
+                    "other": 1395
+                  },
+                  "sent": {
+                    "policy": 11729,
+                    "notice": 6254,
+                    "user": 7408,
+                    "answer": 93,
+                    "auxiliary": 1644,
+                    "tools": 0,
+                    "other": 1395
+                  },
+                  "shared": 27776,
+                  "head": 11759,
+                  "instructions": 0,
+                  "tools": 47783,
+                  "count": 26,
+                  "head_changed": 0,
+                  "instructions_changed": 0,
+                  "tools_changed": 0
+                },
+                {
+                  "raw": {
+                    "policy": 11729,
+                    "notice": 6713,
+                    "user": 7618,
+                    "answer": 104,
+                    "auxiliary": 1698,
+                    "tools": 0,
+                    "other": 1502
+                  },
+                  "sent": {
+                    "policy": 11729,
+                    "notice": 6713,
+                    "user": 7618,
+                    "answer": 104,
+                    "auxiliary": 1698,
+                    "tools": 0,
+                    "other": 1502
+                  },
+                  "shared": 28416,
+                  "head": 11759,
+                  "instructions": 0,
+                  "tools": 47783,
+                  "count": 26,
+                  "head_changed": 0,
+                  "instructions_changed": 0,
+                  "tools_changed": 0
+                },
+                {
+                  "raw": {
+                    "policy": 11729,
+                    "notice": 7172,
+                    "user": 7820,
+                    "answer": 113,
+                    "auxiliary": 1785,
+                    "tools": 0,
+                    "other": 1609
+                  },
+                  "sent": {
+                    "policy": 11729,
+                    "notice": 7172,
+                    "user": 7820,
+                    "answer": 113,
+                    "auxiliary": 1785,
+                    "tools": 0,
+                    "other": 1609
+                  },
+                  "shared": 29312,
+                  "head": 11759,
+                  "instructions": 0,
+                  "tools": 47783,
+                  "count": 26,
+                  "head_changed": 0,
+                  "instructions_changed": 0,
+                  "tools_changed": 0
+                },
+                {
+                  "raw": {
+                    "policy": 11729,
+                    "notice": 7631,
+                    "user": 7973,
+                    "answer": 122,
+                    "auxiliary": 1820,
+                    "tools": 0,
+                    "other": 1716
+                  },
+                  "sent": {
+                    "policy": 11729,
+                    "notice": 7631,
+                    "user": 7973,
+                    "answer": 122,
+                    "auxiliary": 1820,
+                    "tools": 0,
+                    "other": 1716
+                  },
+                  "shared": 30208,
+                  "head": 11759,
+                  "instructions": 0,
+                  "tools": 47783,
+                  "count": 26,
+                  "head_changed": 0,
+                  "instructions_changed": 0,
+                  "tools_changed": 0
+                }
+              ],
+              "turn_ids": [
+                1,
+                2,
+                3,
+                4,
+                5,
+                6,
+                7,
+                8,
+                9,
+                10,
+                11,
+                12,
+                13,
+                14,
+                15
+              ]
+            }
+          },
+          "clean": {
+            "input_fresh": 6468,
+            "cache_read": 200716,
+            "cache_write": 0,
+            "output": 514,
+            "input": 207184,
+            "total": 207698,
+            "turns": 15,
+            "exact": 14,
+            "probes": 8,
+            "solved": 7,
+            "abstained": 0,
+            "independent_count": 1,
+            "independent_fresh": 381,
+            "return_count": 1,
+            "return_fresh": 276,
+            "fresh_by_turn": [
+              1171,
+              246,
+              381,
+              276,
+              466,
+              448,
+              308,
+              1232,
+              245,
+              332,
+              373,
+              320,
+              275,
+              204,
+              191
+            ],
+            "missed": [
+              12
+            ],
+            "passed": false,
+            "receipts": 15,
+            "skipped": [],
+            "retained": [
+              1,
+              2,
+              0,
+              2,
+              4,
+              4,
+              3,
+              2,
+              5,
+              3,
+              4,
+              3,
+              4,
+              1,
+              1
+            ],
+            "packet_bytes": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ],
+            "independent_empty": true,
+            "table_lines": [
+              [],
+              [
+                3
+              ],
+              [],
+              [
+                3
+              ],
+              [
+                3
+              ],
+              [
+                3
+              ],
+              [
+                3
+              ],
+              [],
+              [
+                3,
+                3
+              ],
+              [
+                3
+              ],
+              [],
+              [
+                3,
+                3
+              ],
+              [
+                3,
+                3
+              ],
+              [],
+              []
+            ],
+            "packed_rows": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ],
+            "prefix_bytes": [
+              11759,
+              11759,
+              11759,
+              11759,
+              11759,
+              11759,
+              11759,
+              11759,
+              11759,
+              11759,
+              11759,
+              11759,
+              11759,
+              11759,
+              11759
+            ],
+            "history_bytes": [
+              1277,
+              4751,
+              5407,
+              6111,
+              7052,
+              7871,
+              8874,
+              9541,
+              13000,
+              13667,
+              14523,
+              15282,
+              16193,
+              17040,
+              17899
+            ],
+            "kept_bytes": [
+              1276,
+              1499,
+              800,
+              1499,
+              2124,
+              2002,
+              1669,
+              1457,
+              2058,
+              1680,
+              1808,
+              1707,
+              2132,
+              1276,
+              1276
+            ],
+            "ms": [
+              25,
+              12,
+              12,
+              19,
+              17,
+              29,
+              25,
+              40,
+              27,
+              38,
+              30,
+              27,
+              38,
+              31,
+              30
+            ],
+            "composition": {
+              "recorded": 15,
+              "complete": true,
+              "sizes": [
+                {
+                  "raw": {
+                    "policy": 11729,
+                    "notice": 1205,
+                    "user": 3146,
+                    "answer": 7,
+                    "auxiliary": 99,
+                    "tools": 0,
+                    "other": 218
+                  },
+                  "sent": {
+                    "policy": 11729,
+                    "notice": 1205,
+                    "user": 3146,
+                    "answer": 7,
+                    "auxiliary": 99,
+                    "tools": 0,
+                    "other": 218
+                  },
+                  "shared": 12800,
+                  "head": 11759,
+                  "instructions": 0,
+                  "tools": 47783,
+                  "count": 26,
+                  "head_changed": 0,
+                  "instructions_changed": 0,
+                  "tools_changed": 0
+                },
+                {
+                  "raw": {
+                    "policy": 11729,
+                    "notice": 1664,
+                    "user": 3197,
+                    "answer": 17,
+                    "auxiliary": 141,
+                    "tools": 0,
+                    "other": 325
+                  },
+                  "sent": {
+                    "policy": 11729,
+                    "notice": 1205,
+                    "user": 432,
+                    "answer": 17,
+                    "auxiliary": 141,
+                    "tools": 0,
+                    "other": 298
+                  },
+                  "shared": 13056,
+                  "head": 11759,
+                  "instructions": 0,
+                  "tools": 47783,
+                  "count": 26,
+                  "head_changed": 0,
+                  "instructions_changed": 0,
+                  "tools_changed": 0
+                },
+                {
+                  "raw": {
+                    "policy": 11729,
+                    "notice": 2123,
+                    "user": 3292,
+                    "answer": 21,
+                    "auxiliary": 176,
+                    "tools": 0,
+                    "other": 432
+                  },
+                  "sent": {
+                    "policy": 11729,
+                    "notice": 1205,
+                    "user": 95,
+                    "answer": 0,
+                    "auxiliary": 0,
+                    "tools": 0,
+                    "other": 138
+                  },
+                  "shared": 11648,
+                  "head": 11759,
+                  "instructions": 0,
+                  "tools": 47783,
+                  "count": 26,
+                  "head_changed": 0,
+                  "instructions_changed": 0,
+                  "tools_changed": 0
+                },
+                {
+                  "raw": {
+                    "policy": 11729,
+                    "notice": 2582,
+                    "user": 3502,
+                    "answer": 26,
+                    "auxiliary": 214,
+                    "tools": 0,
+                    "other": 539
+                  },
+                  "sent": {
+                    "policy": 11729,
+                    "notice": 1205,
+                    "user": 591,
+                    "answer": 17,
+                    "auxiliary": 141,
+                    "tools": 0,
+                    "other": 298
+                  },
+                  "shared": 11648,
+                  "head": 11759,
+                  "instructions": 0,
+                  "tools": 47783,
+                  "count": 26,
+                  "head_changed": 0,
+                  "instructions_changed": 0,
+                  "tools_changed": 0
+                },
+                {
+                  "raw": {
+                    "policy": 11729,
+                    "notice": 3041,
+                    "user": 3725,
+                    "answer": 35,
+                    "auxiliary": 370,
+                    "tools": 0,
+                    "other": 646
+                  },
+                  "sent": {
+                    "policy": 11729,
+                    "notice": 1205,
+                    "user": 865,
+                    "answer": 30,
+                    "auxiliary": 332,
+                    "tools": 0,
+                    "other": 458
+                  },
+                  "shared": 13184,
+                  "head": 11759,
+                  "instructions": 0,
+                  "tools": 47783,
+                  "count": 26,
+                  "head_changed": 0,
+                  "instructions_changed": 0,
+                  "tools_changed": 0
+                },
+                {
+                  "raw": {
+                    "policy": 11729,
+                    "notice": 3500,
+                    "user": 3999,
+                    "answer": 39,
+                    "auxiliary": 396,
+                    "tools": 0,
+                    "other": 753
+                  },
+                  "sent": {
+                    "policy": 11729,
+                    "notice": 1205,
+                    "user": 929,
+                    "answer": 25,
+                    "auxiliary": 202,
+                    "tools": 0,
+                    "other": 458
+                  },
+                  "shared": 13440,
+                  "head": 11759,
+                  "instructions": 0,
+                  "tools": 47783,
+                  "count": 26,
+                  "head_changed": 0,
+                  "instructions_changed": 0,
+                  "tools_changed": 0
+                },
+                {
+                  "raw": {
+                    "policy": 11729,
+                    "notice": 3959,
+                    "user": 4069,
+                    "answer": 48,
+                    "auxiliary": 550,
+                    "tools": 0,
+                    "other": 860
+                  },
+                  "sent": {
+                    "policy": 11729,
+                    "notice": 1205,
+                    "user": 502,
+                    "answer": 21,
+                    "auxiliary": 176,
+                    "tools": 0,
+                    "other": 378
+                  },
+                  "shared": 13440,
+                  "head": 11759,
+                  "instructions": 0,
+                  "tools": 47783,
+                  "count": 26,
+                  "head_changed": 0,
+                  "instructions_changed": 0,
+                  "tools_changed": 0
+                },
+                {
+                  "raw": {
+                    "policy": 11729,
+                    "notice": 4418,
+                    "user": 6925,
+                    "answer": 55,
+                    "auxiliary": 574,
+                    "tools": 0,
+                    "other": 967
+                  },
+                  "sent": {
+                    "policy": 11729,
+                    "notice": 1205,
+                    "user": 3216,
+                    "answer": 14,
+                    "auxiliary": 123,
+                    "tools": 0,
+                    "other": 298
+                  },
+                  "shared": 12928,
+                  "head": 11759,
+                  "instructions": 0,
+                  "tools": 47783,
+                  "count": 26,
+                  "head_changed": 0,
+                  "instructions_changed": 0,
+                  "tools_changed": 0
+                },
+                {
+                  "raw": {
+                    "policy": 11729,
+                    "notice": 4877,
+                    "user": 6995,
+                    "answer": 65,
+                    "auxiliary": 601,
+                    "tools": 0,
+                    "other": 1074
+                  },
+                  "sent": {
+                    "policy": 11729,
+                    "notice": 1205,
+                    "user": 663,
+                    "answer": 38,
+                    "auxiliary": 227,
+                    "tools": 0,
+                    "other": 538
+                  },
+                  "shared": 12928,
+                  "head": 11759,
+                  "instructions": 0,
+                  "tools": 47783,
+                  "count": 26,
+                  "head_changed": 0,
+                  "instructions_changed": 0,
+                  "tools_changed": 0
+                },
+                {
+                  "raw": {
+                    "policy": 11729,
+                    "notice": 5336,
+                    "user": 7184,
+                    "answer": 72,
+                    "auxiliary": 625,
+                    "tools": 0,
+                    "other": 1181
+                  },
+                  "sent": {
+                    "policy": 11729,
+                    "notice": 1205,
+                    "user": 640,
+                    "answer": 24,
+                    "auxiliary": 165,
+                    "tools": 0,
+                    "other": 378
+                  },
+                  "shared": 13184,
+                  "head": 11759,
+                  "instructions": 0,
+                  "tools": 47783,
+                  "count": 26,
+                  "head_changed": 0,
+                  "instructions_changed": 0,
+                  "tools_changed": 0
+                },
+                {
+                  "raw": {
+                    "policy": 11729,
+                    "notice": 5795,
+                    "user": 7327,
+                    "answer": 77,
+                    "auxiliary": 721,
+                    "tools": 0,
+                    "other": 1288
+                  },
+                  "sent": {
+                    "policy": 11729,
+                    "notice": 1205,
+                    "user": 624,
+                    "answer": 25,
+                    "auxiliary": 182,
+                    "tools": 0,
+                    "other": 458
+                  },
+                  "shared": 12928,
+                  "head": 11759,
+                  "instructions": 0,
+                  "tools": 47783,
+                  "count": 26,
+                  "head_changed": 0,
+                  "instructions_changed": 0,
+                  "tools_changed": 0
+                },
+                {
+                  "raw": {
+                    "policy": 11729,
+                    "notice": 6254,
+                    "user": 7408,
+                    "answer": 93,
+                    "auxiliary": 755,
+                    "tools": 0,
+                    "other": 1395
+                  },
+                  "sent": {
+                    "policy": 11729,
+                    "notice": 1205,
+                    "user": 553,
+                    "answer": 27,
+                    "auxiliary": 168,
+                    "tools": 0,
+                    "other": 378
+                  },
+                  "shared": 12928,
+                  "head": 11759,
+                  "instructions": 0,
+                  "tools": 47783,
+                  "count": 26,
+                  "head_changed": 0,
+                  "instructions_changed": 0,
+                  "tools_changed": 0
+                },
+                {
+                  "raw": {
+                    "policy": 11729,
+                    "notice": 6713,
+                    "user": 7618,
+                    "answer": 100,
+                    "auxiliary": 1012,
+                    "tools": 0,
+                    "other": 1502
+                  },
+                  "sent": {
+                    "policy": 11729,
+                    "notice": 1205,
+                    "user": 763,
+                    "answer": 34,
+                    "auxiliary": 425,
+                    "tools": 0,
+                    "other": 458
+                  },
+                  "shared": 13568,
+                  "head": 11759,
+                  "instructions": 0,
+                  "tools": 47783,
+                  "count": 26,
+                  "head_changed": 0,
+                  "instructions_changed": 0,
+                  "tools_changed": 0
+                },
+                {
+                  "raw": {
+                    "policy": 11729,
+                    "notice": 7172,
+                    "user": 7820,
+                    "answer": 109,
+                    "auxiliary": 1074,
+                    "tools": 0,
+                    "other": 1609
+                  },
+                  "sent": {
+                    "policy": 11729,
+                    "notice": 1205,
+                    "user": 492,
+                    "answer": 7,
+                    "auxiliary": 99,
+                    "tools": 0,
+                    "other": 218
+                  },
+                  "shared": 12928,
+                  "head": 11759,
+                  "instructions": 0,
+                  "tools": 47783,
+                  "count": 26,
+                  "head_changed": 0,
+                  "instructions_changed": 0,
+                  "tools_changed": 0
+                },
+                {
+                  "raw": {
+                    "policy": 11729,
+                    "notice": 7631,
+                    "user": 7973,
+                    "answer": 118,
+                    "auxiliary": 1156,
+                    "tools": 0,
+                    "other": 1716
+                  },
+                  "sent": {
+                    "policy": 11729,
+                    "notice": 1205,
+                    "user": 443,
+                    "answer": 7,
+                    "auxiliary": 99,
+                    "tools": 0,
+                    "other": 218
+                  },
+                  "shared": 12928,
+                  "head": 11759,
+                  "instructions": 0,
+                  "tools": 47783,
+                  "count": 26,
+                  "head_changed": 0,
+                  "instructions_changed": 0,
+                  "tools_changed": 0
+                }
+              ],
+              "turn_ids": [
+                1,
+                2,
+                3,
+                4,
+                5,
+                6,
+                7,
+                8,
+                9,
+                10,
+                11,
+                12,
+                13,
+                14,
+                15
+              ]
+            }
+          },
+          "change_percent": {
+            "input": -16.52,
+            "input_fresh": 28.51,
+            "total": -16.52
+          },
+          "evidence": {
+            "rows": [
+              {
+                "turn": 1,
+                "proven": true,
+                "unchanged": true,
+                "sources": {
+                  "0": []
+                },
+                "packed": [],
+                "answer_bytes": {},
+                "neighbors": 0
+              },
+              {
+                "turn": 2,
+                "proven": true,
+                "unchanged": true,
+                "sources": {
+                  "0": [],
+                  "1": [
+                    0,
+                    37,
+                    101
+                  ]
+                },
+                "packed": [],
+                "answer_bytes": {},
+                "neighbors": 0
+              },
+              {
+                "turn": 3,
+                "proven": true,
+                "unchanged": true,
+                "sources": {},
+                "packed": [],
+                "answer_bytes": {},
+                "neighbors": 0,
+                "missing": [],
+                "extra_sources": []
+              },
+              {
+                "turn": 4,
+                "proven": true,
+                "unchanged": true,
+                "sources": {
+                  "0": [],
+                  "1": [
+                    0,
+                    37,
+                    101
+                  ]
+                },
+                "packed": [],
+                "answer_bytes": {},
+                "neighbors": 0,
+                "missing": [],
+                "extra_sources": []
+              },
+              {
+                "turn": 5,
+                "proven": true,
+                "unchanged": true,
+                "sources": {
+                  "0": [],
+                  "1": [
+                    0,
+                    37,
+                    101
+                  ],
+                  "2": [],
+                  "4": []
+                },
+                "packed": [],
+                "answer_bytes": {},
+                "neighbors": 0
+              },
+              {
+                "turn": 6,
+                "proven": true,
+                "unchanged": true,
+                "sources": {
+                  "0": [],
+                  "1": [
+                    0,
+                    37,
+                    101
+                  ],
+                  "2": [],
+                  "5": []
+                },
+                "packed": [],
+                "answer_bytes": {},
+                "neighbors": 0,
+                "missing": [],
+                "extra_sources": []
+              },
+              {
+                "turn": 7,
+                "proven": true,
+                "unchanged": true,
+                "sources": {
+                  "0": [],
+                  "1": [
+                    0,
+                    37,
+                    101
+                  ],
+                  "2": []
+                },
+                "packed": [],
+                "answer_bytes": {},
+                "neighbors": 0
+              },
+              {
+                "turn": 8,
+                "proven": true,
+                "unchanged": true,
+                "sources": {
+                  "0": [],
+                  "7": []
+                },
+                "packed": [],
+                "answer_bytes": {},
+                "neighbors": 0
+              },
+              {
+                "turn": 9,
+                "proven": true,
+                "unchanged": true,
+                "sources": {
+                  "0": [],
+                  "1": [
+                    0,
+                    37,
+                    101
+                  ],
+                  "2": [],
+                  "7": [],
+                  "8": [
+                    0,
+                    37,
+                    101
+                  ]
+                },
+                "packed": [],
+                "answer_bytes": {},
+                "neighbors": 0
+              },
+              {
+                "turn": 10,
+                "proven": true,
+                "unchanged": true,
+                "sources": {
+                  "0": [],
+                  "1": [
+                    0,
+                    37,
+                    101
+                  ],
+                  "9": []
+                },
+                "packed": [],
+                "answer_bytes": {},
+                "neighbors": 0,
+                "missing": [],
+                "extra_sources": []
+              },
+              {
+                "turn": 11,
+                "proven": true,
+                "unchanged": true,
+                "sources": {
+                  "0": [],
+                  "2": [],
+                  "7": [],
+                  "9": []
+                },
+                "packed": [],
+                "answer_bytes": {},
+                "neighbors": 0,
+                "missing": [],
+                "extra_sources": []
+              },
+              {
+                "turn": 12,
+                "proven": true,
+                "unchanged": true,
+                "sources": {
+                  "0": [],
+                  "1": [
+                    0,
+                    37,
+                    101
+                  ],
+                  "8": [
+                    0,
+                    37,
+                    101
+                  ]
+                },
+                "packed": [],
+                "answer_bytes": {},
+                "neighbors": 0,
+                "missing": [],
+                "extra_sources": []
+              },
+              {
+                "turn": 13,
+                "proven": true,
+                "unchanged": true,
+                "sources": {
+                  "0": [],
+                  "1": [
+                    0,
+                    37,
+                    101
+                  ],
+                  "8": [
+                    0,
+                    37,
+                    101
+                  ],
+                  "12": []
+                },
+                "packed": [],
+                "answer_bytes": {},
+                "neighbors": 0,
+                "missing": [],
+                "extra_sources": [
+                  12
+                ]
+              },
+              {
+                "turn": 14,
+                "proven": true,
+                "unchanged": true,
+                "sources": {
+                  "0": []
+                },
+                "packed": [],
+                "answer_bytes": {},
+                "neighbors": 0,
+                "missing": [],
+                "extra_sources": []
+              },
+              {
+                "turn": 15,
+                "proven": true,
+                "unchanged": true,
+                "sources": {
+                  "0": []
+                },
+                "packed": [],
+                "answer_bytes": {},
+                "neighbors": 0,
+                "missing": [],
+                "extra_sources": []
+              }
+            ],
+            "snapshot_crosscheck": true,
+            "absent": [],
+            "unverified": [],
+            "changed": [],
+            "missing": [],
+            "neighbors": 0,
+            "extras": 1
+          }
+        },
+        {
+          "normal": {
+            "input_fresh": 4968,
+            "cache_read": 242705,
+            "cache_write": 0,
+            "output": 545,
+            "input": 247673,
+            "total": 248218,
+            "turns": 15,
+            "exact": 15,
+            "probes": 8,
+            "solved": 8,
+            "abstained": 0,
+            "independent_count": 1,
+            "independent_fresh": 189,
+            "return_count": 1,
+            "return_fresh": 196,
+            "fresh_by_turn": [
+              1202,
+              163,
+              189,
+              196,
+              303,
+              209,
+              204,
+              1157,
+              168,
+              185,
+              238,
+              188,
+              200,
+              188,
+              178
+            ],
+            "missed": [],
+            "passed": true,
+            "composition": {
+              "recorded": 15,
+              "complete": true,
+              "sizes": [
+                {
+                  "raw": {
+                    "policy": 11729,
+                    "notice": 1205,
+                    "user": 3146,
+                    "answer": 7,
+                    "auxiliary": 243,
+                    "tools": 0,
+                    "other": 218
+                  },
+                  "sent": {
+                    "policy": 11729,
+                    "notice": 1205,
+                    "user": 3146,
+                    "answer": 7,
+                    "auxiliary": 243,
+                    "tools": 0,
+                    "other": 218
+                  },
+                  "shared": 12800,
+                  "head": 11759,
+                  "instructions": 0,
+                  "tools": 47783,
+                  "count": 26,
+                  "head_changed": 0,
+                  "instructions_changed": 0,
+                  "tools_changed": 0
+                },
+                {
+                  "raw": {
+                    "policy": 11729,
+                    "notice": 1664,
+                    "user": 3197,
+                    "answer": 17,
+                    "auxiliary": 269,
+                    "tools": 0,
+                    "other": 325
+                  },
+                  "sent": {
+                    "policy": 11729,
+                    "notice": 1664,
+                    "user": 3197,
+                    "answer": 17,
+                    "auxiliary": 269,
+                    "tools": 0,
+                    "other": 325
+                  },
+                  "shared": 16512,
+                  "head": 11759,
+                  "instructions": 0,
+                  "tools": 47783,
+                  "count": 26,
+                  "head_changed": 0,
+                  "instructions_changed": 0,
+                  "tools_changed": 0
+                },
+                {
+                  "raw": {
+                    "policy": 11729,
+                    "notice": 2123,
+                    "user": 3292,
+                    "answer": 21,
+                    "auxiliary": 383,
+                    "tools": 0,
+                    "other": 432
+                  },
+                  "sent": {
+                    "policy": 11729,
+                    "notice": 2123,
+                    "user": 3292,
+                    "answer": 21,
+                    "auxiliary": 383,
+                    "tools": 0,
+                    "other": 432
+                  },
+                  "shared": 17152,
+                  "head": 11759,
+                  "instructions": 0,
+                  "tools": 47783,
+                  "count": 26,
+                  "head_changed": 0,
+                  "instructions_changed": 0,
+                  "tools_changed": 0
+                },
+                {
+                  "raw": {
+                    "policy": 11729,
+                    "notice": 2582,
+                    "user": 3502,
+                    "answer": 26,
+                    "auxiliary": 416,
+                    "tools": 0,
+                    "other": 539
+                  },
+                  "sent": {
+                    "policy": 11729,
+                    "notice": 2582,
+                    "user": 3502,
+                    "answer": 26,
+                    "auxiliary": 416,
+                    "tools": 0,
+                    "other": 539
+                  },
+                  "shared": 17920,
+                  "head": 11759,
+                  "instructions": 0,
+                  "tools": 47783,
+                  "count": 26,
+                  "head_changed": 0,
+                  "instructions_changed": 0,
+                  "tools_changed": 0
+                },
+                {
+                  "raw": {
+                    "policy": 11729,
+                    "notice": 3041,
+                    "user": 3725,
+                    "answer": 35,
+                    "auxiliary": 862,
+                    "tools": 0,
+                    "other": 646
+                  },
+                  "sent": {
+                    "policy": 11729,
+                    "notice": 3041,
+                    "user": 3725,
+                    "answer": 35,
+                    "auxiliary": 862,
+                    "tools": 0,
+                    "other": 646
+                  },
+                  "shared": 18688,
+                  "head": 11759,
+                  "instructions": 0,
+                  "tools": 47783,
+                  "count": 26,
+                  "head_changed": 0,
+                  "instructions_changed": 0,
+                  "tools_changed": 0
+                },
+                {
+                  "raw": {
+                    "policy": 11729,
+                    "notice": 3500,
+                    "user": 3999,
+                    "answer": 39,
+                    "auxiliary": 883,
+                    "tools": 0,
+                    "other": 753
+                  },
+                  "sent": {
+                    "policy": 11729,
+                    "notice": 3500,
+                    "user": 3999,
+                    "answer": 39,
+                    "auxiliary": 883,
+                    "tools": 0,
+                    "other": 753
+                  },
+                  "shared": 19968,
+                  "head": 11759,
+                  "instructions": 0,
+                  "tools": 47783,
+                  "count": 26,
+                  "head_changed": 0,
+                  "instructions_changed": 0,
+                  "tools_changed": 0
+                },
+                {
+                  "raw": {
+                    "policy": 11729,
+                    "notice": 3959,
+                    "user": 4069,
+                    "answer": 48,
+                    "auxiliary": 1011,
+                    "tools": 0,
+                    "other": 860
+                  },
+                  "sent": {
+                    "policy": 11729,
+                    "notice": 3959,
+                    "user": 4069,
+                    "answer": 48,
+                    "auxiliary": 1011,
+                    "tools": 0,
+                    "other": 860
+                  },
+                  "shared": 20864,
+                  "head": 11759,
+                  "instructions": 0,
+                  "tools": 47783,
+                  "count": 26,
+                  "head_changed": 0,
+                  "instructions_changed": 0,
+                  "tools_changed": 0
+                },
+                {
+                  "raw": {
+                    "policy": 11729,
+                    "notice": 4418,
+                    "user": 6925,
+                    "answer": 55,
+                    "auxiliary": 1027,
+                    "tools": 0,
+                    "other": 967
+                  },
+                  "sent": {
+                    "policy": 11729,
+                    "notice": 4418,
+                    "user": 6925,
+                    "answer": 55,
+                    "auxiliary": 1027,
+                    "tools": 0,
+                    "other": 967
+                  },
+                  "shared": 21632,
+                  "head": 11759,
+                  "instructions": 0,
+                  "tools": 47783,
+                  "count": 26,
+                  "head_changed": 0,
+                  "instructions_changed": 0,
+                  "tools_changed": 0
+                },
+                {
+                  "raw": {
+                    "policy": 11729,
+                    "notice": 4877,
+                    "user": 6995,
+                    "answer": 65,
+                    "auxiliary": 1058,
+                    "tools": 0,
+                    "other": 1074
+                  },
+                  "sent": {
+                    "policy": 11729,
+                    "notice": 4877,
+                    "user": 6995,
+                    "answer": 65,
+                    "auxiliary": 1058,
+                    "tools": 0,
+                    "other": 1074
+                  },
+                  "shared": 25088,
+                  "head": 11759,
+                  "instructions": 0,
+                  "tools": 47783,
+                  "count": 26,
+                  "head_changed": 0,
+                  "instructions_changed": 0,
+                  "tools_changed": 0
+                },
+                {
+                  "raw": {
+                    "policy": 11729,
+                    "notice": 5336,
+                    "user": 7184,
+                    "answer": 72,
+                    "auxiliary": 1066,
+                    "tools": 0,
+                    "other": 1181
+                  },
+                  "sent": {
+                    "policy": 11729,
+                    "notice": 5336,
+                    "user": 7184,
+                    "answer": 72,
+                    "auxiliary": 1066,
+                    "tools": 0,
+                    "other": 1181
+                  },
+                  "shared": 25728,
+                  "head": 11759,
+                  "instructions": 0,
+                  "tools": 47783,
+                  "count": 26,
+                  "head_changed": 0,
+                  "instructions_changed": 0,
+                  "tools_changed": 0
+                },
+                {
+                  "raw": {
+                    "policy": 11729,
+                    "notice": 5795,
+                    "user": 7327,
+                    "answer": 77,
+                    "auxiliary": 1292,
+                    "tools": 0,
+                    "other": 1288
+                  },
+                  "sent": {
+                    "policy": 11729,
+                    "notice": 5795,
+                    "user": 7327,
+                    "answer": 77,
+                    "auxiliary": 1292,
+                    "tools": 0,
+                    "other": 1288
+                  },
+                  "shared": 26496,
+                  "head": 11759,
+                  "instructions": 0,
+                  "tools": 47783,
+                  "count": 26,
+                  "head_changed": 0,
+                  "instructions_changed": 0,
+                  "tools_changed": 0
+                },
+                {
+                  "raw": {
+                    "policy": 11729,
+                    "notice": 6254,
+                    "user": 7408,
+                    "answer": 93,
+                    "auxiliary": 1355,
+                    "tools": 0,
+                    "other": 1395
+                  },
+                  "sent": {
+                    "policy": 11729,
+                    "notice": 6254,
+                    "user": 7408,
+                    "answer": 93,
+                    "auxiliary": 1355,
+                    "tools": 0,
+                    "other": 1395
+                  },
+                  "shared": 27392,
+                  "head": 11759,
+                  "instructions": 0,
+                  "tools": 47783,
+                  "count": 26,
+                  "head_changed": 0,
+                  "instructions_changed": 0,
+                  "tools_changed": 0
+                },
+                {
+                  "raw": {
+                    "policy": 11729,
+                    "notice": 6713,
+                    "user": 7618,
+                    "answer": 104,
+                    "auxiliary": 1393,
+                    "tools": 0,
+                    "other": 1502
+                  },
+                  "sent": {
+                    "policy": 11729,
+                    "notice": 6713,
+                    "user": 7618,
+                    "answer": 104,
+                    "auxiliary": 1393,
+                    "tools": 0,
+                    "other": 1502
+                  },
+                  "shared": 28160,
+                  "head": 11759,
+                  "instructions": 0,
+                  "tools": 47783,
+                  "count": 26,
+                  "head_changed": 0,
+                  "instructions_changed": 0,
+                  "tools_changed": 0
+                },
+                {
+                  "raw": {
+                    "policy": 11729,
+                    "notice": 7172,
+                    "user": 7820,
+                    "answer": 113,
+                    "auxiliary": 1411,
+                    "tools": 0,
+                    "other": 1609
+                  },
+                  "sent": {
+                    "policy": 11729,
+                    "notice": 7172,
+                    "user": 7820,
+                    "answer": 113,
+                    "auxiliary": 1411,
+                    "tools": 0,
+                    "other": 1609
+                  },
+                  "shared": 29056,
+                  "head": 11759,
+                  "instructions": 0,
+                  "tools": 47783,
+                  "count": 26,
+                  "head_changed": 0,
+                  "instructions_changed": 0,
+                  "tools_changed": 0
+                },
+                {
+                  "raw": {
+                    "policy": 11729,
+                    "notice": 7631,
+                    "user": 7973,
+                    "answer": 122,
+                    "auxiliary": 1444,
+                    "tools": 0,
+                    "other": 1716
+                  },
+                  "sent": {
+                    "policy": 11729,
+                    "notice": 7631,
+                    "user": 7973,
+                    "answer": 122,
+                    "auxiliary": 1444,
+                    "tools": 0,
+                    "other": 1716
+                  },
+                  "shared": 29824,
+                  "head": 11759,
+                  "instructions": 0,
+                  "tools": 47783,
+                  "count": 26,
+                  "head_changed": 0,
+                  "instructions_changed": 0,
+                  "tools_changed": 0
+                }
+              ],
+              "turn_ids": [
+                1,
+                2,
+                3,
+                4,
+                5,
+                6,
+                7,
+                8,
+                9,
+                10,
+                11,
+                12,
+                13,
+                14,
+                15
+              ]
+            }
+          },
+          "clean": {
+            "input_fresh": 7851,
+            "cache_read": 202118,
+            "cache_write": 0,
+            "output": 970,
+            "input": 209969,
+            "total": 210939,
+            "turns": 15,
+            "exact": 14,
+            "probes": 8,
+            "solved": 7,
+            "abstained": 0,
+            "independent_count": 1,
+            "independent_fresh": 381,
+            "return_count": 1,
+            "return_fresh": 308,
+            "fresh_by_turn": [
+              1279,
+              469,
+              381,
+              308,
+              559,
+              497,
+              342,
+              1342,
+              491,
+              395,
+              516,
+              371,
+              290,
+              312,
+              299
+            ],
+            "missed": [
+              12
+            ],
+            "passed": false,
+            "receipts": 15,
+            "skipped": [],
+            "retained": [
+              1,
+              2,
+              0,
+              2,
+              4,
+              4,
+              3,
+              2,
+              5,
+              3,
+              4,
+              3,
+              4,
+              1,
+              1
+            ],
+            "packet_bytes": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ],
+            "independent_empty": true,
+            "table_lines": [
+              [],
+              [
+                3
+              ],
+              [],
+              [
+                3
+              ],
+              [
+                3
+              ],
+              [
+                3
+              ],
+              [
+                3
+              ],
+              [],
+              [
+                3,
+                3
+              ],
+              [
+                3
+              ],
+              [],
+              [
+                3,
+                3
+              ],
+              [
+                3,
+                3
+              ],
+              [],
+              []
+            ],
+            "packed_rows": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ],
+            "prefix_bytes": [
+              11759,
+              11759,
+              11759,
+              11759,
+              11759,
+              11759,
+              11759,
+              11759,
+              11759,
+              11759,
+              11759,
+              11759,
+              11759,
+              11759,
+              11759
+            ],
+            "history_bytes": [
+              1783,
+              5759,
+              6418,
+              7252,
+              8480,
+              9379,
+              10371,
+              11047,
+              14598,
+              15398,
+              16506,
+              17582,
+              18591,
+              19514,
+              20382
+            ],
+            "kept_bytes": [
+              1782,
+              2507,
+              800,
+              2507,
+              3422,
+              3093,
+              2680,
+              1972,
+              3170,
+              2821,
+              2459,
+              2807,
+              3330,
+              1782,
+              1782
+            ],
+            "ms": [
+              300,
+              204,
+              16,
+              21,
+              18,
+              25,
+              27,
+              29,
+              28,
+              36,
+              27,
+              30,
+              33,
+              30,
+              29
+            ],
+            "composition": {
+              "recorded": 15,
+              "complete": true,
+              "sizes": [
+                {
+                  "raw": {
+                    "policy": 11729,
+                    "notice": 1205,
+                    "user": 3146,
+                    "answer": 7,
+                    "auxiliary": 605,
+                    "tools": 0,
+                    "other": 218
+                  },
+                  "sent": {
+                    "policy": 11729,
+                    "notice": 1205,
+                    "user": 3146,
+                    "answer": 7,
+                    "auxiliary": 605,
+                    "tools": 0,
+                    "other": 218
+                  },
+                  "shared": 12800,
+                  "head": 11759,
+                  "instructions": 0,
+                  "tools": 47783,
+                  "count": 26,
+                  "head_changed": 0,
+                  "instructions_changed": 0,
+                  "tools_changed": 0
+                },
+                {
+                  "raw": {
+                    "policy": 11729,
+                    "notice": 1664,
+                    "user": 3197,
+                    "answer": 17,
+                    "auxiliary": 1149,
+                    "tools": 0,
+                    "other": 325
+                  },
+                  "sent": {
+                    "policy": 11729,
+                    "notice": 1205,
+                    "user": 432,
+                    "answer": 17,
+                    "auxiliary": 1149,
+                    "tools": 0,
+                    "other": 298
+                  },
+                  "shared": 13568,
+                  "head": 11759,
+                  "instructions": 0,
+                  "tools": 47783,
+                  "count": 26,
+                  "head_changed": 0,
+                  "instructions_changed": 0,
+                  "tools_changed": 0
+                },
+                {
+                  "raw": {
+                    "policy": 11729,
+                    "notice": 2123,
+                    "user": 3292,
+                    "answer": 21,
+                    "auxiliary": 1187,
+                    "tools": 0,
+                    "other": 432
+                  },
+                  "sent": {
+                    "policy": 11729,
+                    "notice": 1205,
+                    "user": 95,
+                    "answer": 0,
+                    "auxiliary": 0,
+                    "tools": 0,
+                    "other": 138
+                  },
+                  "shared": 11648,
+                  "head": 11759,
+                  "instructions": 0,
+                  "tools": 47783,
+                  "count": 26,
+                  "head_changed": 0,
+                  "instructions_changed": 0,
+                  "tools_changed": 0
+                },
+                {
+                  "raw": {
+                    "policy": 11729,
+                    "notice": 2582,
+                    "user": 3502,
+                    "answer": 26,
+                    "auxiliary": 1355,
+                    "tools": 0,
+                    "other": 539
+                  },
+                  "sent": {
+                    "policy": 11729,
+                    "notice": 1205,
+                    "user": 591,
+                    "answer": 17,
+                    "auxiliary": 1149,
+                    "tools": 0,
+                    "other": 298
+                  },
+                  "shared": 11648,
+                  "head": 11759,
+                  "instructions": 0,
+                  "tools": 47783,
+                  "count": 26,
+                  "head_changed": 0,
+                  "instructions_changed": 0,
+                  "tools_changed": 0
+                },
+                {
+                  "raw": {
+                    "policy": 11729,
+                    "notice": 3041,
+                    "user": 3725,
+                    "answer": 35,
+                    "auxiliary": 1798,
+                    "tools": 0,
+                    "other": 646
+                  },
+                  "sent": {
+                    "policy": 11729,
+                    "notice": 1205,
+                    "user": 865,
+                    "answer": 30,
+                    "auxiliary": 1630,
+                    "tools": 0,
+                    "other": 458
+                  },
+                  "shared": 14208,
+                  "head": 11759,
+                  "instructions": 0,
+                  "tools": 47783,
+                  "count": 26,
+                  "head_changed": 0,
+                  "instructions_changed": 0,
+                  "tools_changed": 0
+                },
+                {
+                  "raw": {
+                    "policy": 11729,
+                    "notice": 3500,
+                    "user": 3999,
+                    "answer": 39,
+                    "auxiliary": 1904,
+                    "tools": 0,
+                    "other": 753
+                  },
+                  "sent": {
+                    "policy": 11729,
+                    "notice": 1205,
+                    "user": 929,
+                    "answer": 25,
+                    "auxiliary": 1293,
+                    "tools": 0,
+                    "other": 458
+                  },
+                  "shared": 14336,
+                  "head": 11759,
+                  "instructions": 0,
+                  "tools": 47783,
+                  "count": 26,
+                  "head_changed": 0,
+                  "instructions_changed": 0,
+                  "tools_changed": 0
+                },
+                {
+                  "raw": {
+                    "policy": 11729,
+                    "notice": 3959,
+                    "user": 4069,
+                    "answer": 48,
+                    "auxiliary": 2047,
+                    "tools": 0,
+                    "other": 860
+                  },
+                  "sent": {
+                    "policy": 11729,
+                    "notice": 1205,
+                    "user": 502,
+                    "answer": 21,
+                    "auxiliary": 1187,
+                    "tools": 0,
+                    "other": 378
+                  },
+                  "shared": 14336,
+                  "head": 11759,
+                  "instructions": 0,
+                  "tools": 47783,
+                  "count": 26,
+                  "head_changed": 0,
+                  "instructions_changed": 0,
+                  "tools_changed": 0
+                },
+                {
+                  "raw": {
+                    "policy": 11729,
+                    "notice": 4418,
+                    "user": 6925,
+                    "answer": 55,
+                    "auxiliary": 2080,
+                    "tools": 0,
+                    "other": 967
+                  },
+                  "sent": {
+                    "policy": 11729,
+                    "notice": 1205,
+                    "user": 3216,
+                    "answer": 14,
+                    "auxiliary": 638,
+                    "tools": 0,
+                    "other": 298
+                  },
+                  "shared": 13440,
+                  "head": 11759,
+                  "instructions": 0,
+                  "tools": 47783,
+                  "count": 26,
+                  "head_changed": 0,
+                  "instructions_changed": 0,
+                  "tools_changed": 0
+                },
+                {
+                  "raw": {
+                    "policy": 11729,
+                    "notice": 4877,
+                    "user": 6995,
+                    "answer": 65,
+                    "auxiliary": 2199,
+                    "tools": 0,
+                    "other": 1074
+                  },
+                  "sent": {
+                    "policy": 11729,
+                    "notice": 1205,
+                    "user": 663,
+                    "answer": 38,
+                    "auxiliary": 1339,
+                    "tools": 0,
+                    "other": 538
+                  },
+                  "shared": 13440,
+                  "head": 11759,
+                  "instructions": 0,
+                  "tools": 47783,
+                  "count": 26,
+                  "head_changed": 0,
+                  "instructions_changed": 0,
+                  "tools_changed": 0
+                },
+                {
+                  "raw": {
+                    "policy": 11729,
+                    "notice": 5336,
+                    "user": 7184,
+                    "answer": 72,
+                    "auxiliary": 2356,
+                    "tools": 0,
+                    "other": 1181
+                  },
+                  "sent": {
+                    "policy": 11729,
+                    "notice": 1205,
+                    "user": 640,
+                    "answer": 24,
+                    "auxiliary": 1306,
+                    "tools": 0,
+                    "other": 378
+                  },
+                  "shared": 14208,
+                  "head": 11759,
+                  "instructions": 0,
+                  "tools": 47783,
+                  "count": 26,
+                  "head_changed": 0,
+                  "instructions_changed": 0,
+                  "tools_changed": 0
+                },
+                {
+                  "raw": {
+                    "policy": 11729,
+                    "notice": 5795,
+                    "user": 7327,
+                    "answer": 77,
+                    "auxiliary": 2704,
+                    "tools": 0,
+                    "other": 1288
+                  },
+                  "sent": {
+                    "policy": 11729,
+                    "notice": 1205,
+                    "user": 624,
+                    "answer": 25,
+                    "auxiliary": 833,
+                    "tools": 0,
+                    "other": 458
+                  },
+                  "shared": 13440,
+                  "head": 11759,
+                  "instructions": 0,
+                  "tools": 47783,
+                  "count": 26,
+                  "head_changed": 0,
+                  "instructions_changed": 0,
+                  "tools_changed": 0
+                },
+                {
+                  "raw": {
+                    "policy": 11729,
+                    "notice": 6254,
+                    "user": 7408,
+                    "answer": 93,
+                    "auxiliary": 3055,
+                    "tools": 0,
+                    "other": 1395
+                  },
+                  "sent": {
+                    "policy": 11729,
+                    "notice": 1205,
+                    "user": 553,
+                    "answer": 27,
+                    "auxiliary": 1268,
+                    "tools": 0,
+                    "other": 378
+                  },
+                  "shared": 13440,
+                  "head": 11759,
+                  "instructions": 0,
+                  "tools": 47783,
+                  "count": 26,
+                  "head_changed": 0,
+                  "instructions_changed": 0,
+                  "tools_changed": 0
+                },
+                {
+                  "raw": {
+                    "policy": 11729,
+                    "notice": 6713,
+                    "user": 7618,
+                    "answer": 100,
+                    "auxiliary": 3410,
+                    "tools": 0,
+                    "other": 1502
+                  },
+                  "sent": {
+                    "policy": 11729,
+                    "notice": 1205,
+                    "user": 763,
+                    "answer": 34,
+                    "auxiliary": 1623,
+                    "tools": 0,
+                    "other": 458
+                  },
+                  "shared": 14592,
+                  "head": 11759,
+                  "instructions": 0,
+                  "tools": 47783,
+                  "count": 26,
+                  "head_changed": 0,
+                  "instructions_changed": 0,
+                  "tools_changed": 0
+                },
+                {
+                  "raw": {
+                    "policy": 11729,
+                    "notice": 7172,
+                    "user": 7820,
+                    "answer": 109,
+                    "auxiliary": 3548,
+                    "tools": 0,
+                    "other": 1609
+                  },
+                  "sent": {
+                    "policy": 11729,
+                    "notice": 1205,
+                    "user": 492,
+                    "answer": 7,
+                    "auxiliary": 605,
+                    "tools": 0,
+                    "other": 218
+                  },
+                  "shared": 13440,
+                  "head": 11759,
+                  "instructions": 0,
+                  "tools": 47783,
+                  "count": 26,
+                  "head_changed": 0,
+                  "instructions_changed": 0,
+                  "tools_changed": 0
+                },
+                {
+                  "raw": {
+                    "policy": 11729,
+                    "notice": 7631,
+                    "user": 7973,
+                    "answer": 118,
+                    "auxiliary": 3639,
+                    "tools": 0,
+                    "other": 1716
+                  },
+                  "sent": {
+                    "policy": 11729,
+                    "notice": 1205,
+                    "user": 443,
+                    "answer": 7,
+                    "auxiliary": 605,
+                    "tools": 0,
+                    "other": 218
+                  },
+                  "shared": 13440,
+                  "head": 11759,
+                  "instructions": 0,
+                  "tools": 47783,
+                  "count": 26,
+                  "head_changed": 0,
+                  "instructions_changed": 0,
+                  "tools_changed": 0
+                }
+              ],
+              "turn_ids": [
+                1,
+                2,
+                3,
+                4,
+                5,
+                6,
+                7,
+                8,
+                9,
+                10,
+                11,
+                12,
+                13,
+                14,
+                15
+              ]
+            }
+          },
+          "change_percent": {
+            "input": -15.22,
+            "input_fresh": 58.03,
+            "total": -15.02
+          },
+          "evidence": {
+            "rows": [
+              {
+                "turn": 1,
+                "proven": true,
+                "unchanged": true,
+                "sources": {
+                  "0": []
+                },
+                "packed": [],
+                "answer_bytes": {},
+                "neighbors": 0
+              },
+              {
+                "turn": 2,
+                "proven": true,
+                "unchanged": true,
+                "sources": {
+                  "0": [],
+                  "1": [
+                    0,
+                    37,
+                    101
+                  ]
+                },
+                "packed": [],
+                "answer_bytes": {},
+                "neighbors": 0
+              },
+              {
+                "turn": 3,
+                "proven": true,
+                "unchanged": true,
+                "sources": {},
+                "packed": [],
+                "answer_bytes": {},
+                "neighbors": 0,
+                "missing": [],
+                "extra_sources": []
+              },
+              {
+                "turn": 4,
+                "proven": true,
+                "unchanged": true,
+                "sources": {
+                  "0": [],
+                  "1": [
+                    0,
+                    37,
+                    101
+                  ]
+                },
+                "packed": [],
+                "answer_bytes": {},
+                "neighbors": 0,
+                "missing": [],
+                "extra_sources": []
+              },
+              {
+                "turn": 5,
+                "proven": true,
+                "unchanged": true,
+                "sources": {
+                  "0": [],
+                  "1": [
+                    0,
+                    37,
+                    101
+                  ],
+                  "2": [],
+                  "4": []
+                },
+                "packed": [],
+                "answer_bytes": {},
+                "neighbors": 0
+              },
+              {
+                "turn": 6,
+                "proven": true,
+                "unchanged": true,
+                "sources": {
+                  "0": [],
+                  "1": [
+                    0,
+                    37,
+                    101
+                  ],
+                  "2": [],
+                  "5": []
+                },
+                "packed": [],
+                "answer_bytes": {},
+                "neighbors": 0,
+                "missing": [],
+                "extra_sources": []
+              },
+              {
+                "turn": 7,
+                "proven": true,
+                "unchanged": true,
+                "sources": {
+                  "0": [],
+                  "1": [
+                    0,
+                    37,
+                    101
+                  ],
+                  "2": []
+                },
+                "packed": [],
+                "answer_bytes": {},
+                "neighbors": 0
+              },
+              {
+                "turn": 8,
+                "proven": true,
+                "unchanged": true,
+                "sources": {
+                  "0": [],
+                  "7": []
+                },
+                "packed": [],
+                "answer_bytes": {},
+                "neighbors": 0
+              },
+              {
+                "turn": 9,
+                "proven": true,
+                "unchanged": true,
+                "sources": {
+                  "0": [],
+                  "1": [
+                    0,
+                    37,
+                    101
+                  ],
+                  "2": [],
+                  "7": [],
+                  "8": [
+                    0,
+                    37,
+                    101
+                  ]
+                },
+                "packed": [],
+                "answer_bytes": {},
+                "neighbors": 0
+              },
+              {
+                "turn": 10,
+                "proven": true,
+                "unchanged": true,
+                "sources": {
+                  "0": [],
+                  "1": [
+                    0,
+                    37,
+                    101
+                  ],
+                  "9": []
+                },
+                "packed": [],
+                "answer_bytes": {},
+                "neighbors": 0,
+                "missing": [],
+                "extra_sources": []
+              },
+              {
+                "turn": 11,
+                "proven": true,
+                "unchanged": true,
+                "sources": {
+                  "0": [],
+                  "2": [],
+                  "7": [],
+                  "9": []
+                },
+                "packed": [],
+                "answer_bytes": {},
+                "neighbors": 0,
+                "missing": [],
+                "extra_sources": []
+              },
+              {
+                "turn": 12,
+                "proven": true,
+                "unchanged": true,
+                "sources": {
+                  "0": [],
+                  "1": [
+                    0,
+                    37,
+                    101
+                  ],
+                  "8": [
+                    0,
+                    37,
+                    101
+                  ]
+                },
+                "packed": [],
+                "answer_bytes": {},
+                "neighbors": 0,
+                "missing": [],
+                "extra_sources": []
+              },
+              {
+                "turn": 13,
+                "proven": true,
+                "unchanged": true,
+                "sources": {
+                  "0": [],
+                  "1": [
+                    0,
+                    37,
+                    101
+                  ],
+                  "8": [
+                    0,
+                    37,
+                    101
+                  ],
+                  "12": []
+                },
+                "packed": [],
+                "answer_bytes": {},
+                "neighbors": 0,
+                "missing": [],
+                "extra_sources": [
+                  12
+                ]
+              },
+              {
+                "turn": 14,
+                "proven": true,
+                "unchanged": true,
+                "sources": {
+                  "0": []
+                },
+                "packed": [],
+                "answer_bytes": {},
+                "neighbors": 0,
+                "missing": [],
+                "extra_sources": []
+              },
+              {
+                "turn": 15,
+                "proven": true,
+                "unchanged": true,
+                "sources": {
+                  "0": []
+                },
+                "packed": [],
+                "answer_bytes": {},
+                "neighbors": 0,
+                "missing": [],
+                "extra_sources": []
+              }
+            ],
+            "snapshot_crosscheck": true,
+            "absent": [],
+            "unverified": [],
+            "changed": [],
+            "missing": [],
+            "neighbors": 0,
+            "extras": 1
+          }
+        }
+      ],
+      "client": {
+        "version": "2.10.0",
+        "model": "k3.1-pro"
+      },
+      "total": {
+        "normal": {
+          "input_fresh": 10001,
+          "cache_read": 485845,
+          "cache_write": 0,
+          "output": 1160,
+          "input": 495846,
+          "total": 497006,
+          "turns": 30,
+          "exact": 30,
+          "probes": 16,
+          "solved": 16,
+          "abstained": 0,
+          "independent_fresh": 376,
+          "independent_count": 2,
+          "return_fresh": 393,
+          "return_count": 2,
+          "by_purpose": {
+            "write": {
+              "turns": 8,
+              "exact": 8,
+              "input": 123551,
+              "fresh": 5666,
+              "output": 263
+            },
+            "independent": {
+              "turns": 2,
+              "exact": 2,
+              "input": 29886,
+              "fresh": 376,
+              "output": 49
+            },
+            "return": {
+              "turns": 2,
+              "exact": 2,
+              "input": 30279,
+              "fresh": 393,
+              "output": 206
+            },
+            "audit": {
+              "turns": 2,
+              "exact": 2,
+              "input": 31295,
+              "fresh": 448,
+              "output": 102
+            },
+            "correction": {
+              "turns": 4,
+              "exact": 4,
+              "input": 66066,
+              "fresh": 740,
+              "output": 128
+            },
+            "after_correction": {
+              "turns": 2,
+              "exact": 2,
+              "input": 34773,
+              "fresh": 396,
+              "output": 134
+            },
+            "history": {
+              "turns": 2,
+              "exact": 2,
+              "input": 35227,
+              "fresh": 454,
+              "output": 83
+            },
+            "comparison": {
+              "turns": 2,
+              "exact": 2,
+              "input": 35608,
+              "fresh": 381,
+              "output": 65
+            },
+            "clarify": {
+              "turns": 2,
+              "exact": 2,
+              "input": 36009,
+              "fresh": 401,
+              "output": 46
+            },
+            "unknown": {
+              "turns": 2,
+              "exact": 2,
+              "input": 36397,
+              "fresh": 388,
+              "output": 42
+            },
+            "restriction": {
+              "turns": 2,
+              "exact": 2,
+              "input": 36755,
+              "fresh": 358,
+              "output": 42
+            }
+          }
+        },
+        "clean": {
+          "input_fresh": 14319,
+          "cache_read": 402834,
+          "cache_write": 0,
+          "output": 1484,
+          "input": 417153,
+          "total": 418637,
+          "turns": 30,
+          "exact": 28,
+          "probes": 16,
+          "solved": 14,
+          "abstained": 0,
+          "independent_fresh": 762,
+          "independent_count": 2,
+          "return_fresh": 584,
+          "return_count": 2,
+          "by_purpose": {
+            "write": {
+              "turns": 8,
+              "exact": 8,
+              "input": 113971,
+              "fresh": 6764,
+              "output": 323
+            },
+            "independent": {
+              "turns": 2,
+              "exact": 2,
+              "input": 26874,
+              "fresh": 762,
+              "output": 80
+            },
+            "return": {
+              "turns": 2,
+              "exact": 2,
+              "input": 27529,
+              "fresh": 584,
+              "output": 171
+            },
+            "audit": {
+              "turns": 2,
+              "exact": 2,
+              "input": 27890,
+              "fresh": 945,
+              "output": 112
+            },
+            "correction": {
+              "turns": 4,
+              "exact": 4,
+              "input": 55467,
+              "fresh": 1386,
+              "output": 113
+            },
+            "after_correction": {
+              "turns": 2,
+              "exact": 2,
+              "input": 27672,
+              "fresh": 727,
+              "output": 139
+            },
+            "history": {
+              "turns": 2,
+              "exact": 2,
+              "input": 27643,
+              "fresh": 889,
+              "output": 139
+            },
+            "comparison": {
+              "turns": 2,
+              "exact": 0,
+              "input": 27636,
+              "fresh": 691,
+              "output": 195
+            },
+            "clarify": {
+              "turns": 2,
+              "exact": 2,
+              "input": 27957,
+              "fresh": 565,
+              "output": 69
+            },
+            "unknown": {
+              "turns": 2,
+              "exact": 2,
+              "input": 27270,
+              "fresh": 516,
+              "output": 60
+            },
+            "restriction": {
+              "turns": 2,
+              "exact": 2,
+              "input": 27244,
+              "fresh": 490,
+              "output": 83
+            }
+          }
+        },
+        "change_percent": {
+          "input": -15.87,
+          "input_fresh": 43.18,
+          "total": -15.77
+        }
+      },
+      "delivery": {
+        "receipts": 30,
+        "skipped": [],
+        "measured": 30,
+        "p50_ms": 28.5,
+        "p95_ms": 204
+      },
+      "policy_bytes": [
+        {
+          "delta": 1435,
+          "complete": true,
+          "different_raw": [],
+          "changed_by_proxy": [],
+          "delta_on_different": 0
+        },
+        {
+          "delta": 2883,
+          "complete": true,
+          "different_raw": [],
+          "changed_by_proxy": [],
+          "delta_on_different": 0
+        }
+      ]
+    }
+  },
+  "build": {
+    "driver": "0e41edac7a2ca8cfcad347cb3cbd8bc691bbbc4b678486294bf65b3b794e5873",
+    "cli": "900ca6c3b30b30e1f871ed9f74516d4a89cbfae8272c86004fefa7a82edfb4a7",
+    "server": "ee264edfa6333566c9f42f2caa33cdc91b05f769cf06317f453c68cc99f5b4b3"
+  },
+  "migration_sha256": "9759d51701a472d42fed9af184419bccaf99f2eaf40bde23dd1f7b3e6a44b89c",
+  "workflow_sha256": "fc80c39e2f73aa55a54311f70b42569b58007da7b19d67834e91f1d88b88988e",
+  "audit_sha256": "4c43d60dacb725fb010d60937c34139e2f41b9ded724cb7ac38e12dab29a437b"
+}

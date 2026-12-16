@@ -1,0 +1,809 @@
+{
+  "synthetic": true,
+  "repeats": 1,
+  "setup_excluded": true,
+  "agents": {
+    "codex": {
+      "client": {
+        "version": "codex-cli 0.177.3",
+        "model": "gpt-6.3-astra"
+      },
+      "cases": {
+        "short": {
+          "normal": {
+            "input_fresh": 127,
+            "cache_read": 40479,
+            "cache_write": 0,
+            "output": 22,
+            "input": 40606,
+            "total": 40628,
+            "independent_fresh": 42,
+            "exact": 3,
+            "turns": 3,
+            "passed": true
+          },
+          "clean": {
+            "input_fresh": 864,
+            "cache_read": 39618,
+            "cache_write": 0,
+            "output": 22,
+            "input": 40482,
+            "total": 40504,
+            "independent_fresh": 779,
+            "exact": 3,
+            "turns": 3,
+            "passed": true,
+            "receipts": 3,
+            "packet_bytes": [
+              0,
+              0,
+              0
+            ],
+            "retained": [
+              1,
+              2,
+              0
+            ],
+            "injected_rows": 0,
+            "max_corrections": 0,
+            "independent_empty": true
+          },
+          "change_percent": {
+            "input": -0.31,
+            "input_fresh": 580.31,
+            "total": -0.31
+          },
+          "source_sha256": "4a1bdaef77fa1ad67f9eb1eb28216197478320413895db5e5710c6956bac00e6",
+          "order": [
+            "normal",
+            "memory"
+          ]
+        },
+        "long": {
+          "normal": {
+            "input_fresh": 11442,
+            "cache_read": 163629,
+            "cache_write": 0,
+            "output": 57,
+            "input": 175071,
+            "total": 175128,
+            "independent_fresh": 42,
+            "exact": 8,
+            "turns": 8,
+            "passed": true
+          },
+          "clean": {
+            "input_fresh": 11454,
+            "cache_read": 106836,
+            "cache_write": 0,
+            "output": 68,
+            "input": 118290,
+            "total": 118358,
+            "independent_fresh": 777,
+            "exact": 8,
+            "turns": 8,
+            "passed": true,
+            "receipts": 8,
+            "packet_bytes": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              303,
+              0
+            ],
+            "retained": [
+              1,
+              1,
+              1,
+              1,
+              1,
+              1,
+              1,
+              0
+            ],
+            "injected_rows": 0,
+            "max_corrections": 1,
+            "independent_empty": true
+          },
+          "change_percent": {
+            "input": -32.43,
+            "input_fresh": 0.1,
+            "total": -32.42
+          },
+          "source_sha256": "db09998532769605985f4c9527c72b2b9399c15256d3160ab3fcba29d3dddf5d",
+          "order": [
+            "normal",
+            "memory"
+          ]
+        },
+        "switch": {
+          "normal": {
+            "input_fresh": 275,
+            "cache_read": 94919,
+            "cache_write": 0,
+            "output": 52,
+            "input": 95194,
+            "total": 95246,
+            "independent_fresh": 36,
+            "exact": 7,
+            "turns": 7,
+            "passed": true
+          },
+          "clean": {
+            "input_fresh": 1085,
+            "cache_read": 93887,
+            "cache_write": 0,
+            "output": 52,
+            "input": 94972,
+            "total": 95024,
+            "independent_fresh": 772,
+            "exact": 7,
+            "turns": 7,
+            "passed": true,
+            "receipts": 7,
+            "packet_bytes": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              307
+            ],
+            "retained": [
+              1,
+              2,
+              3,
+              4,
+              0,
+              5,
+              5
+            ],
+            "injected_rows": 0,
+            "max_corrections": 0,
+            "independent_empty": true
+          },
+          "change_percent": {
+            "input": -0.23,
+            "input_fresh": 294.55,
+            "total": -0.23
+          },
+          "source_sha256": "b71ca9fdf0967fd09206a6f0f9be73298c3ad78cfe7dbcc2ed43797dd71fec18",
+          "order": [
+            "normal",
+            "memory"
+          ]
+        },
+        "protected": {
+          "normal": {
+            "input_fresh": 10863,
+            "cache_read": 160464,
+            "cache_write": 0,
+            "output": 57,
+            "input": 171327,
+            "total": 171384,
+            "independent_fresh": 218,
+            "exact": 8,
+            "turns": 8,
+            "passed": true
+          },
+          "clean": {
+            "input_fresh": 12227,
+            "cache_read": 167746,
+            "cache_write": 0,
+            "output": 57,
+            "input": 179973,
+            "total": 180030,
+            "independent_fresh": 42,
+            "exact": 8,
+            "turns": 8,
+            "passed": false,
+            "receipts": 1,
+            "skipped": [
+              "unsupported_history",
+              "unsupported_history",
+              "unsupported_history",
+              "unsupported_history",
+              "unsupported_history",
+              "unsupported_history",
+              "unsupported_history"
+            ]
+          },
+          "change_percent": {
+            "input": 5.05,
+            "input_fresh": 12.56,
+            "total": 5.04
+          },
+          "source_sha256": "42b03fc2e20a3a1d074d5a8f7927fc10e8b06d1558dc79130f9b0d617c22cc56",
+          "order": [
+            "normal",
+            "memory"
+          ]
+        }
+      },
+      "aggregate": {
+        "normal": {
+          "input_fresh": 22707,
+          "cache_read": 459491,
+          "cache_write": 0,
+          "output": 188,
+          "input": 482198,
+          "total": 482386,
+          "exact": 26,
+          "turns": 26
+        },
+        "clean": {
+          "input_fresh": 25630,
+          "cache_read": 408087,
+          "cache_write": 0,
+          "output": 199,
+          "input": 433717,
+          "total": 433916,
+          "exact": 26,
+          "turns": 26
+        },
+        "change_percent": {
+          "input": -10.05,
+          "input_fresh": 12.87,
+          "total": -10.05
+        }
+      }
+    },
+    "kimi-code": {
+      "client": {
+        "version": "2.10.0",
+        "model": "k3.1-pro"
+      },
+      "cases": {
+        "short": {
+          "normal": {
+            "input_fresh": 595,
+            "cache_read": 40622,
+            "cache_write": 0,
+            "output": 117,
+            "input": 41217,
+            "total": 41334,
+            "independent_fresh": 184,
+            "exact": 3,
+            "turns": 3,
+            "passed": true
+          },
+          "clean": {
+            "input_fresh": 788,
+            "cache_read": 39937,
+            "cache_write": 0,
+            "output": 155,
+            "input": 40725,
+            "total": 40880,
+            "independent_fresh": 379,
+            "exact": 3,
+            "turns": 3,
+            "passed": true,
+            "receipts": 3,
+            "packet_bytes": [
+              0,
+              0,
+              0
+            ],
+            "retained": [
+              1,
+              2,
+              0
+            ],
+            "injected_rows": 0,
+            "max_corrections": 0,
+            "independent_empty": true
+          },
+          "change_percent": {
+            "input": -1.19,
+            "input_fresh": 32.44,
+            "total": -1.1
+          },
+          "source_sha256": "8adbd45eea9874229ed155911d812132f433ecddd873dae8588b3583c4bb4d90",
+          "order": [
+            "normal",
+            "memory"
+          ]
+        },
+        "long": {
+          "normal": {
+            "input_fresh": 11786,
+            "cache_read": 163401,
+            "cache_write": 0,
+            "output": 215,
+            "input": 175187,
+            "total": 175402,
+            "independent_fresh": 190,
+            "exact": 8,
+            "turns": 8,
+            "passed": true
+          },
+          "clean": {
+            "input_fresh": 12224,
+            "cache_read": 106429,
+            "cache_write": 0,
+            "output": 366,
+            "input": 118653,
+            "total": 119019,
+            "independent_fresh": 382,
+            "exact": 8,
+            "turns": 8,
+            "passed": true,
+            "receipts": 8,
+            "packet_bytes": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              303,
+              0
+            ],
+            "retained": [
+              1,
+              1,
+              1,
+              1,
+              1,
+              1,
+              1,
+              0
+            ],
+            "injected_rows": 0,
+            "max_corrections": 1,
+            "independent_empty": true
+          },
+          "change_percent": {
+            "input": -32.27,
+            "input_fresh": 3.72,
+            "total": -32.15
+          },
+          "source_sha256": "03d33c67701468feedc135b21b68b76bbd7a923488704022e48c484891a26b6d",
+          "order": [
+            "normal",
+            "memory"
+          ]
+        },
+        "switch": {
+          "normal": {
+            "input_fresh": 1348,
+            "cache_read": 97542,
+            "cache_write": 0,
+            "output": 254,
+            "input": 98890,
+            "total": 99144,
+            "independent_fresh": 179,
+            "exact": 7,
+            "turns": 7,
+            "passed": true
+          },
+          "clean": {
+            "input_fresh": 1591,
+            "cache_read": 95786,
+            "cache_write": 0,
+            "output": 251,
+            "input": 97377,
+            "total": 97628,
+            "independent_fresh": 381,
+            "exact": 7,
+            "turns": 7,
+            "passed": true,
+            "receipts": 7,
+            "packet_bytes": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              307
+            ],
+            "retained": [
+              1,
+              2,
+              3,
+              4,
+              0,
+              5,
+              5
+            ],
+            "injected_rows": 0,
+            "max_corrections": 0,
+            "independent_empty": true
+          },
+          "change_percent": {
+            "input": -1.53,
+            "input_fresh": 18.03,
+            "total": -1.53
+          },
+          "source_sha256": "620e86caa9da989408bdfd63bc5d5493ef98288900e7184cf5c6c17b4313206b",
+          "order": [
+            "normal",
+            "memory"
+          ]
+        },
+        "protected": {
+          "normal": {
+            "input_fresh": 11819,
+            "cache_read": 163545,
+            "cache_write": 0,
+            "output": 228,
+            "input": 175364,
+            "total": 175592,
+            "independent_fresh": 201,
+            "exact": 8,
+            "turns": 8,
+            "passed": true
+          },
+          "clean": {
+            "input_fresh": 12862,
+            "cache_read": 106436,
+            "cache_write": 0,
+            "output": 286,
+            "input": 119298,
+            "total": 119584,
+            "independent_fresh": 383,
+            "exact": 8,
+            "turns": 8,
+            "passed": true,
+            "receipts": 8,
+            "packet_bytes": [
+              0,
+              267,
+              350,
+              433,
+              516,
+              599,
+              718,
+              0
+            ],
+            "retained": [
+              1,
+              1,
+              1,
+              1,
+              1,
+              1,
+              1,
+              0
+            ],
+            "injected_rows": 0,
+            "max_corrections": 1,
+            "independent_empty": true
+          },
+          "change_percent": {
+            "input": -31.97,
+            "input_fresh": 8.82,
+            "total": -31.9
+          },
+          "source_sha256": "080e79a9edbbcf9f2b36ea000001a913074773fadab6cef05b3f31ad1144448b",
+          "order": [
+            "normal",
+            "memory"
+          ]
+        }
+      },
+      "aggregate": {
+        "normal": {
+          "input_fresh": 25548,
+          "cache_read": 465110,
+          "cache_write": 0,
+          "output": 814,
+          "input": 490658,
+          "total": 491472,
+          "exact": 26,
+          "turns": 26
+        },
+        "clean": {
+          "input_fresh": 27465,
+          "cache_read": 348588,
+          "cache_write": 0,
+          "output": 1058,
+          "input": 376053,
+          "total": 377111,
+          "exact": 26,
+          "turns": 26
+        },
+        "change_percent": {
+          "input": -23.36,
+          "input_fresh": 7.5,
+          "total": -23.27
+        }
+      }
+    }
+  },
+  "task_update": {
+    "codex": {
+      "normal": {
+        "input_fresh": 4349,
+        "cache_read": 82055,
+        "cache_write": 0,
+        "output": 29,
+        "input": 86404,
+        "total": 86433,
+        "independent_fresh": 31,
+        "exact": 3,
+        "turns": 5,
+        "passed": true,
+        "recovered": [
+          false,
+          false
+        ],
+        "abstained": [
+          true,
+          true
+        ]
+      },
+      "clean": {
+        "input_fresh": 11250,
+        "cache_read": 78458,
+        "cache_write": 0,
+        "output": 29,
+        "input": 89708,
+        "total": 89737,
+        "independent_fresh": 67,
+        "exact": 3,
+        "turns": 5,
+        "passed": false,
+        "recovered": [
+          false,
+          false
+        ],
+        "abstained": [
+          true,
+          true
+        ],
+        "receipts": 1,
+        "skipped": [
+          "unsupported_history",
+          "unsupported_history",
+          "unsupported_history",
+          "unsupported_history"
+        ]
+      },
+      "change_percent": {
+        "input": 3.82,
+        "input_fresh": 158.68,
+        "total": 3.82
+      },
+      "source_sha256": "345c4a01f2ddabb96eda0735c6be9fc28c7a37bcb4a0b2187524d811b446c6a2",
+      "order": [
+        "normal",
+        "memory"
+      ],
+      "script_sha256": "9bd2d4e3ad3193ab1a00d6cc7561f8c9570be76f05627247fa5a1fdc91f1cbb4"
+    },
+    "kimi-code": {
+      "normal": {
+        "input_fresh": 5067,
+        "cache_read": 82927,
+        "cache_write": 0,
+        "output": 140,
+        "input": 87994,
+        "total": 88134,
+        "independent_fresh": 204,
+        "exact": 3,
+        "turns": 5,
+        "passed": true,
+        "recovered": [
+          false,
+          false
+        ],
+        "abstained": [
+          true,
+          true
+        ]
+      },
+      "clean": {
+        "input_fresh": 6010,
+        "cache_read": 65536,
+        "cache_write": 0,
+        "output": 283,
+        "input": 71546,
+        "total": 71829,
+        "independent_fresh": 383,
+        "exact": 5,
+        "turns": 5,
+        "passed": true,
+        "recovered": [
+          true,
+          true
+        ],
+        "abstained": [
+          false,
+          false
+        ],
+        "receipts": 5,
+        "packet_bytes": [
+          0,
+          0,
+          295,
+          0,
+          295
+        ],
+        "retained": [
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "injected_rows": 0,
+        "max_corrections": 0,
+        "independent_empty": true
+      },
+      "change_percent": {
+        "input": -18.69,
+        "input_fresh": 18.61,
+        "total": -18.5
+      },
+      "source_sha256": "9f1d42b8d15c386e08cc58ba691de512e78a8fdc9ecb4770e781bd1352b68201",
+      "order": [
+        "normal",
+        "memory"
+      ],
+      "script_sha256": "9bd2d4e3ad3193ab1a00d6cc7561f8c9570be76f05627247fa5a1fdc91f1cbb4"
+    }
+  },
+  "retries": {
+    "codex-update": {
+      "normal": {
+        "input_fresh": 4349,
+        "cache_read": 82055,
+        "cache_write": 0,
+        "output": 29,
+        "input": 86404,
+        "total": 86433,
+        "independent_fresh": 31,
+        "exact": 3,
+        "turns": 5,
+        "passed": true,
+        "recovered": [
+          false,
+          false
+        ],
+        "abstained": [
+          true,
+          true
+        ]
+      },
+      "clean": {
+        "input_fresh": 11119,
+        "cache_read": 61312,
+        "cache_write": 0,
+        "output": 34,
+        "input": 72431,
+        "total": 72465,
+        "independent_fresh": 694,
+        "exact": 5,
+        "turns": 5,
+        "passed": true,
+        "recovered": [
+          true,
+          true
+        ],
+        "abstained": [
+          false,
+          false
+        ],
+        "receipts": 5,
+        "packet_bytes": [
+          0,
+          0,
+          295,
+          0,
+          295
+        ],
+        "retained": [
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "injected_rows": 0,
+        "max_corrections": 0,
+        "independent_empty": true
+      },
+      "change_percent": {
+        "input": -16.17,
+        "input_fresh": 155.67,
+        "total": -16.16
+      },
+      "source_sha256": "42f671d0f95a29755bb8d29b8a446d9749af3f3a083fc26b80dd4fed06ea2c81",
+      "order": [
+        "normal",
+        "memory"
+      ],
+      "script_sha256": "9bd2d4e3ad3193ab1a00d6cc7561f8c9570be76f05627247fa5a1fdc91f1cbb4"
+    },
+    "codex-protected": {
+      "normal": {
+        "input_fresh": 10687,
+        "cache_read": 160480,
+        "cache_write": 0,
+        "output": 57,
+        "input": 171167,
+        "total": 171224,
+        "independent_fresh": 42,
+        "exact": 8,
+        "turns": 8,
+        "passed": true
+      },
+      "clean": {
+        "input_fresh": 12018,
+        "cache_read": 106864,
+        "cache_write": 0,
+        "output": 57,
+        "input": 118882,
+        "total": 118939,
+        "independent_fresh": 781,
+        "exact": 8,
+        "turns": 8,
+        "passed": true,
+        "receipts": 8,
+        "packet_bytes": [
+          0,
+          267,
+          350,
+          433,
+          516,
+          599,
+          718,
+          0
+        ],
+        "retained": [
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          0
+        ],
+        "injected_rows": 0,
+        "max_corrections": 1,
+        "independent_empty": true
+      },
+      "change_percent": {
+        "input": -30.55,
+        "input_fresh": 12.45,
+        "total": -30.54
+      },
+      "source_sha256": "0e2282b8e312f8b7e07e61863464eacbe0f3a1ee554dafd85783c18e5ef6bfe5",
+      "order": [
+        "normal",
+        "memory"
+      ],
+      "script_sha256": "290890d7ac9f8c7538e67d7a28fb031500b8501abf842a09e8284394e207aafa"
+    }
+  },
+  "script_sha256": "d07ffc6dd341962bd693146bfdb74955e6183333f0f512fd93a06ecbacce4728",
+  "selector": {
+    "plain": {
+      "model": "qwen3.8-flash-next-unsloth-ud-q4_k_xl",
+      "valid": 5,
+      "exact": 3,
+      "trials": 8,
+      "median_ms": 2234.0,
+      "within_1500ms": 0,
+      "input": 2049,
+      "output": 41
+    },
+    "structured": {
+      "model": "qwen3.8-flash-next-unsloth-ud-q4_k_xl",
+      "valid": 8,
+      "exact": 5,
+      "trials": 8,
+      "median_ms": 2429.5,
+      "within_1500ms": 0,
+      "input": 2841,
+      "output": 101
+    }
+  }
+}

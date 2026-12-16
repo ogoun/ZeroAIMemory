@@ -1,0 +1,4569 @@
+{
+  "synthetic": true,
+  "setup_excluded": true,
+  "order": [
+    "normal_first",
+    "clean_first"
+  ],
+  "agents": {
+    "codex": {
+      "client": {
+        "version": "codex-cli 0.177.3",
+        "model": "gpt-6.3-astra"
+      },
+      "cases": {
+        "short": {
+          "source_sha256": "cde6bd10829a312d0358807edcf11e3c2a0600573137042c5702ce23da867477",
+          "pairs": [
+            {
+              "normal": {
+                "input_fresh": 127,
+                "cache_read": 40485,
+                "cache_write": 0,
+                "output": 22,
+                "input": 40612,
+                "total": 40634,
+                "turns": 3,
+                "exact": 3,
+                "probes": 1,
+                "solved": 1,
+                "abstained": 0,
+                "independent_count": 1,
+                "independent_fresh": 42,
+                "return_count": 0,
+                "return_fresh": 0,
+                "fresh_by_turn": [
+                  41,
+                  44,
+                  42
+                ],
+                "missed": [],
+                "passed": true
+              },
+              "clean": {
+                "input_fresh": 866,
+                "cache_read": 39622,
+                "cache_write": 0,
+                "output": 22,
+                "input": 40488,
+                "total": 40510,
+                "turns": 3,
+                "exact": 3,
+                "probes": 1,
+                "solved": 1,
+                "abstained": 0,
+                "independent_count": 1,
+                "independent_fresh": 781,
+                "return_count": 0,
+                "return_fresh": 0,
+                "fresh_by_turn": [
+                  41,
+                  44,
+                  781
+                ],
+                "missed": [],
+                "passed": true,
+                "receipts": 3,
+                "skipped": [],
+                "retained": [
+                  1,
+                  2,
+                  0
+                ],
+                "packet_bytes": [
+                  0,
+                  0,
+                  0
+                ],
+                "independent_empty": true,
+                "table_lines": [
+                  [],
+                  [],
+                  []
+                ],
+                "packed_rows": [
+                  0,
+                  0,
+                  0
+                ],
+                "prefix_bytes": [
+                  66649,
+                  66649,
+                  66649
+                ],
+                "history_bytes": [
+                  850,
+                  1696,
+                  2567
+                ],
+                "kept_bytes": [
+                  849,
+                  1695,
+                  0
+                ],
+                "ms": [
+                  18,
+                  12,
+                  11
+                ]
+              },
+              "change_percent": {
+                "input": -0.31,
+                "input_fresh": 581.89,
+                "total": -0.31
+              }
+            },
+            {
+              "normal": {
+                "input_fresh": 181,
+                "cache_read": 40431,
+                "cache_write": 0,
+                "output": 22,
+                "input": 40612,
+                "total": 40634,
+                "turns": 3,
+                "exact": 3,
+                "probes": 1,
+                "solved": 1,
+                "abstained": 0,
+                "independent_count": 1,
+                "independent_fresh": 42,
+                "return_count": 0,
+                "return_fresh": 0,
+                "fresh_by_turn": [
+                  41,
+                  98,
+                  42
+                ],
+                "missed": [],
+                "passed": true
+              },
+              "clean": {
+                "input_fresh": 866,
+                "cache_read": 39622,
+                "cache_write": 0,
+                "output": 22,
+                "input": 40488,
+                "total": 40510,
+                "turns": 3,
+                "exact": 3,
+                "probes": 1,
+                "solved": 1,
+                "abstained": 0,
+                "independent_count": 1,
+                "independent_fresh": 781,
+                "return_count": 0,
+                "return_fresh": 0,
+                "fresh_by_turn": [
+                  41,
+                  44,
+                  781
+                ],
+                "missed": [],
+                "passed": true,
+                "receipts": 3,
+                "skipped": [],
+                "retained": [
+                  1,
+                  2,
+                  0
+                ],
+                "packet_bytes": [
+                  0,
+                  0,
+                  0
+                ],
+                "independent_empty": true,
+                "table_lines": [
+                  [],
+                  [],
+                  []
+                ],
+                "packed_rows": [
+                  0,
+                  0,
+                  0
+                ],
+                "prefix_bytes": [
+                  66650,
+                  66650,
+                  66650
+                ],
+                "history_bytes": [
+                  851,
+                  1698,
+                  2569
+                ],
+                "kept_bytes": [
+                  850,
+                  1697,
+                  0
+                ],
+                "ms": [
+                  21,
+                  14,
+                  11
+                ]
+              },
+              "change_percent": {
+                "input": -0.31,
+                "input_fresh": 378.45,
+                "total": -0.31
+              }
+            }
+          ]
+        },
+        "long": {
+          "source_sha256": "134f4f17148b8d7efbe6c0a02f040be7885d2908fcbc3905a0f6fd54be1a0f32",
+          "pairs": [
+            {
+              "normal": {
+                "input_fresh": 10672,
+                "cache_read": 160405,
+                "cache_write": 0,
+                "output": 57,
+                "input": 171077,
+                "total": 171134,
+                "turns": 8,
+                "exact": 8,
+                "probes": 1,
+                "solved": 1,
+                "abstained": 0,
+                "independent_count": 1,
+                "independent_fresh": 42,
+                "return_count": 0,
+                "return_fresh": 0,
+                "fresh_by_turn": [
+                  2107,
+                  2109,
+                  2109,
+                  2109,
+                  2109,
+                  43,
+                  44,
+                  42
+                ],
+                "missed": [],
+                "passed": true
+              },
+              "clean": {
+                "input_fresh": 11401,
+                "cache_read": 106902,
+                "cache_write": 0,
+                "output": 57,
+                "input": 118303,
+                "total": 118360,
+                "turns": 8,
+                "exact": 8,
+                "probes": 1,
+                "solved": 1,
+                "abstained": 0,
+                "independent_count": 1,
+                "independent_fresh": 781,
+                "return_count": 0,
+                "return_fresh": 0,
+                "fresh_by_turn": [
+                  2107,
+                  2107,
+                  2107,
+                  2107,
+                  2107,
+                  41,
+                  44,
+                  781
+                ],
+                "missed": [],
+                "passed": true,
+                "receipts": 8,
+                "skipped": [],
+                "retained": [
+                  1,
+                  1,
+                  1,
+                  1,
+                  1,
+                  1,
+                  2,
+                  0
+                ],
+                "packet_bytes": [
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0
+                ],
+                "independent_empty": true,
+                "table_lines": [
+                  [],
+                  [],
+                  [],
+                  [],
+                  [],
+                  [],
+                  [],
+                  []
+                ],
+                "packed_rows": [
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0
+                ],
+                "prefix_bytes": [
+                  66649,
+                  66649,
+                  66649,
+                  66649,
+                  66649,
+                  66649,
+                  66649,
+                  66649
+                ],
+                "history_bytes": [
+                  852,
+                  9320,
+                  17789,
+                  26258,
+                  34726,
+                  43195,
+                  44043,
+                  44912
+                ],
+                "kept_bytes": [
+                  851,
+                  851,
+                  851,
+                  851,
+                  851,
+                  851,
+                  1699,
+                  0
+                ],
+                "ms": [
+                  34,
+                  33,
+                  41,
+                  44,
+                  53,
+                  48,
+                  45,
+                  38
+                ]
+              },
+              "change_percent": {
+                "input": -30.85,
+                "input_fresh": 6.83,
+                "total": -30.84
+              }
+            },
+            {
+              "normal": {
+                "input_fresh": 10672,
+                "cache_read": 160405,
+                "cache_write": 0,
+                "output": 57,
+                "input": 171077,
+                "total": 171134,
+                "turns": 8,
+                "exact": 8,
+                "probes": 1,
+                "solved": 1,
+                "abstained": 0,
+                "independent_count": 1,
+                "independent_fresh": 42,
+                "return_count": 0,
+                "return_fresh": 0,
+                "fresh_by_turn": [
+                  2107,
+                  2109,
+                  2109,
+                  2109,
+                  2109,
+                  43,
+                  44,
+                  42
+                ],
+                "missed": [],
+                "passed": true
+              },
+              "clean": {
+                "input_fresh": 11401,
+                "cache_read": 106902,
+                "cache_write": 0,
+                "output": 57,
+                "input": 118303,
+                "total": 118360,
+                "turns": 8,
+                "exact": 8,
+                "probes": 1,
+                "solved": 1,
+                "abstained": 0,
+                "independent_count": 1,
+                "independent_fresh": 781,
+                "return_count": 0,
+                "return_fresh": 0,
+                "fresh_by_turn": [
+                  2107,
+                  2107,
+                  2107,
+                  2107,
+                  2107,
+                  41,
+                  44,
+                  781
+                ],
+                "missed": [],
+                "passed": true,
+                "receipts": 8,
+                "skipped": [],
+                "retained": [
+                  1,
+                  1,
+                  1,
+                  1,
+                  1,
+                  1,
+                  2,
+                  0
+                ],
+                "packet_bytes": [
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0
+                ],
+                "independent_empty": true,
+                "table_lines": [
+                  [],
+                  [],
+                  [],
+                  [],
+                  [],
+                  [],
+                  [],
+                  []
+                ],
+                "packed_rows": [
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0
+                ],
+                "prefix_bytes": [
+                  66650,
+                  66650,
+                  66650,
+                  66650,
+                  66650,
+                  66650,
+                  66650,
+                  66650
+                ],
+                "history_bytes": [
+                  852,
+                  9320,
+                  17789,
+                  26258,
+                  34724,
+                  43193,
+                  44039,
+                  44910
+                ],
+                "kept_bytes": [
+                  851,
+                  851,
+                  851,
+                  851,
+                  851,
+                  851,
+                  1697,
+                  0
+                ],
+                "ms": [
+                  32,
+                  35,
+                  39,
+                  42,
+                  54,
+                  50,
+                  50,
+                  35
+                ]
+              },
+              "change_percent": {
+                "input": -30.85,
+                "input_fresh": 6.83,
+                "total": -30.84
+              }
+            }
+          ]
+        },
+        "protected": {
+          "source_sha256": "c6ebddfbf4984d7d8438d034bce0d89c229dcdb382a97b73d0528cd98b820bab",
+          "pairs": [
+            {
+              "normal": {
+                "input_fresh": 10687,
+                "cache_read": 160448,
+                "cache_write": 0,
+                "output": 57,
+                "input": 171135,
+                "total": 171192,
+                "turns": 8,
+                "exact": 8,
+                "probes": 1,
+                "solved": 1,
+                "abstained": 0,
+                "independent_count": 1,
+                "independent_fresh": 42,
+                "return_count": 0,
+                "return_fresh": 0,
+                "fresh_by_turn": [
+                  2110,
+                  2112,
+                  2112,
+                  2112,
+                  2112,
+                  43,
+                  44,
+                  42
+                ],
+                "missed": [],
+                "passed": true
+              },
+              "clean": {
+                "input_fresh": 11862,
+                "cache_read": 107024,
+                "cache_write": 0,
+                "output": 57,
+                "input": 118886,
+                "total": 118943,
+                "turns": 8,
+                "exact": 8,
+                "probes": 1,
+                "solved": 1,
+                "abstained": 0,
+                "independent_count": 1,
+                "independent_fresh": 777,
+                "return_count": 0,
+                "return_fresh": 0,
+                "fresh_by_turn": [
+                  2110,
+                  2140,
+                  2170,
+                  2200,
+                  2230,
+                  191,
+                  44,
+                  777
+                ],
+                "missed": [],
+                "passed": true,
+                "receipts": 8,
+                "skipped": [],
+                "retained": [
+                  1,
+                  2,
+                  3,
+                  4,
+                  5,
+                  6,
+                  7,
+                  0
+                ],
+                "packet_bytes": [
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0
+                ],
+                "independent_empty": true,
+                "table_lines": [
+                  [],
+                  [
+                    2
+                  ],
+                  [
+                    2,
+                    2
+                  ],
+                  [
+                    2,
+                    2,
+                    2
+                  ],
+                  [
+                    2,
+                    2,
+                    2,
+                    2
+                  ],
+                  [
+                    2,
+                    2,
+                    2,
+                    2,
+                    2
+                  ],
+                  [
+                    2,
+                    2,
+                    2,
+                    2,
+                    2
+                  ],
+                  []
+                ],
+                "packed_rows": [
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0
+                ],
+                "prefix_bytes": [
+                  66649,
+                  66649,
+                  66649,
+                  66649,
+                  66649,
+                  66649,
+                  66649,
+                  66649
+                ],
+                "history_bytes": [
+                  853,
+                  9340,
+                  17828,
+                  26315,
+                  34801,
+                  43288,
+                  44135,
+                  45006
+                ],
+                "kept_bytes": [
+                  852,
+                  1666,
+                  2481,
+                  3295,
+                  4108,
+                  4922,
+                  5769,
+                  0
+                ],
+                "ms": [
+                  35,
+                  34,
+                  35,
+                  45,
+                  48,
+                  44,
+                  59,
+                  35
+                ]
+              },
+              "change_percent": {
+                "input": -30.53,
+                "input_fresh": 10.99,
+                "total": -30.52
+              }
+            },
+            {
+              "normal": {
+                "input_fresh": 10687,
+                "cache_read": 160448,
+                "cache_write": 0,
+                "output": 57,
+                "input": 171135,
+                "total": 171192,
+                "turns": 8,
+                "exact": 8,
+                "probes": 1,
+                "solved": 1,
+                "abstained": 0,
+                "independent_count": 1,
+                "independent_fresh": 42,
+                "return_count": 0,
+                "return_fresh": 0,
+                "fresh_by_turn": [
+                  2110,
+                  2112,
+                  2112,
+                  2112,
+                  2112,
+                  43,
+                  44,
+                  42
+                ],
+                "missed": [],
+                "passed": true
+              },
+              "clean": {
+                "input_fresh": 11862,
+                "cache_read": 107024,
+                "cache_write": 0,
+                "output": 57,
+                "input": 118886,
+                "total": 118943,
+                "turns": 8,
+                "exact": 8,
+                "probes": 1,
+                "solved": 1,
+                "abstained": 0,
+                "independent_count": 1,
+                "independent_fresh": 777,
+                "return_count": 0,
+                "return_fresh": 0,
+                "fresh_by_turn": [
+                  2110,
+                  2140,
+                  2170,
+                  2200,
+                  2230,
+                  191,
+                  44,
+                  777
+                ],
+                "missed": [],
+                "passed": true,
+                "receipts": 8,
+                "skipped": [],
+                "retained": [
+                  1,
+                  2,
+                  3,
+                  4,
+                  5,
+                  6,
+                  7,
+                  0
+                ],
+                "packet_bytes": [
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0
+                ],
+                "independent_empty": true,
+                "table_lines": [
+                  [],
+                  [
+                    2
+                  ],
+                  [
+                    2,
+                    2
+                  ],
+                  [
+                    2,
+                    2,
+                    2
+                  ],
+                  [
+                    2,
+                    2,
+                    2,
+                    2
+                  ],
+                  [
+                    2,
+                    2,
+                    2,
+                    2,
+                    2
+                  ],
+                  [
+                    2,
+                    2,
+                    2,
+                    2,
+                    2
+                  ],
+                  []
+                ],
+                "packed_rows": [
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0
+                ],
+                "prefix_bytes": [
+                  66650,
+                  66650,
+                  66650,
+                  66650,
+                  66650,
+                  66650,
+                  66650,
+                  66650
+                ],
+                "history_bytes": [
+                  853,
+                  9341,
+                  17828,
+                  26316,
+                  34804,
+                  43292,
+                  44138,
+                  45008
+                ],
+                "kept_bytes": [
+                  852,
+                  1667,
+                  2481,
+                  3296,
+                  4111,
+                  4926,
+                  5772,
+                  0
+                ],
+                "ms": [
+                  35,
+                  33,
+                  41,
+                  45,
+                  51,
+                  49,
+                  45,
+                  34
+                ]
+              },
+              "change_percent": {
+                "input": -30.53,
+                "input_fresh": 10.99,
+                "total": -30.52
+              }
+            }
+          ]
+        },
+        "switch": {
+          "source_sha256": "d3219606a05705587b68e7e9d02f21c28b18cf8602801e2903b26a16b9f0eebc",
+          "pairs": [
+            {
+              "normal": {
+                "input_fresh": 275,
+                "cache_read": 94933,
+                "cache_write": 0,
+                "output": 52,
+                "input": 95208,
+                "total": 95260,
+                "turns": 7,
+                "exact": 7,
+                "probes": 4,
+                "solved": 4,
+                "abstained": 0,
+                "independent_count": 1,
+                "independent_fresh": 36,
+                "return_count": 1,
+                "return_fresh": 43,
+                "fresh_by_turn": [
+                  34,
+                  40,
+                  43,
+                  40,
+                  36,
+                  43,
+                  39
+                ],
+                "missed": [],
+                "passed": true
+              },
+              "clean": {
+                "input_fresh": 1018,
+                "cache_read": 93944,
+                "cache_write": 0,
+                "output": 52,
+                "input": 94962,
+                "total": 95014,
+                "turns": 7,
+                "exact": 7,
+                "probes": 4,
+                "solved": 4,
+                "abstained": 0,
+                "independent_count": 1,
+                "independent_fresh": 774,
+                "return_count": 1,
+                "return_fresh": 48,
+                "fresh_by_turn": [
+                  34,
+                  40,
+                  43,
+                  40,
+                  774,
+                  48,
+                  39
+                ],
+                "missed": [],
+                "passed": true,
+                "receipts": 7,
+                "skipped": [],
+                "retained": [
+                  1,
+                  2,
+                  3,
+                  4,
+                  0,
+                  5,
+                  6
+                ],
+                "packet_bytes": [
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0
+                ],
+                "independent_empty": true,
+                "table_lines": [
+                  [],
+                  [],
+                  [],
+                  [],
+                  [],
+                  [],
+                  []
+                ],
+                "packed_rows": [
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0
+                ],
+                "prefix_bytes": [
+                  66650,
+                  66650,
+                  66650,
+                  66650,
+                  66650,
+                  66650,
+                  66650
+                ],
+                "history_bytes": [
+                  850,
+                  1653,
+                  2496,
+                  3332,
+                  4175,
+                  4998,
+                  5841
+                ],
+                "kept_bytes": [
+                  849,
+                  1652,
+                  2495,
+                  3331,
+                  0,
+                  4174,
+                  5017
+                ],
+                "ms": [
+                  21,
+                  13,
+                  14,
+                  15,
+                  13,
+                  17,
+                  13
+                ]
+              },
+              "change_percent": {
+                "input": -0.26,
+                "input_fresh": 270.18,
+                "total": -0.26
+              }
+            },
+            {
+              "normal": {
+                "input_fresh": 275,
+                "cache_read": 94933,
+                "cache_write": 0,
+                "output": 52,
+                "input": 95208,
+                "total": 95260,
+                "turns": 7,
+                "exact": 7,
+                "probes": 4,
+                "solved": 4,
+                "abstained": 0,
+                "independent_count": 1,
+                "independent_fresh": 36,
+                "return_count": 1,
+                "return_fresh": 43,
+                "fresh_by_turn": [
+                  34,
+                  40,
+                  43,
+                  40,
+                  36,
+                  43,
+                  39
+                ],
+                "missed": [],
+                "passed": true
+              },
+              "clean": {
+                "input_fresh": 2558,
+                "cache_read": 97200,
+                "cache_write": 0,
+                "output": 52,
+                "input": 99758,
+                "total": 99810,
+                "turns": 7,
+                "exact": 7,
+                "probes": 4,
+                "solved": 4,
+                "abstained": 0,
+                "independent_count": 1,
+                "independent_fresh": 1544,
+                "return_count": 1,
+                "return_fresh": 48,
+                "fresh_by_turn": [
+                  210,
+                  634,
+                  43,
+                  40,
+                  1544,
+                  48,
+                  39
+                ],
+                "missed": [],
+                "passed": true,
+                "receipts": 7,
+                "skipped": [],
+                "retained": [
+                  1,
+                  2,
+                  3,
+                  4,
+                  0,
+                  5,
+                  6
+                ],
+                "packet_bytes": [
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0
+                ],
+                "independent_empty": true,
+                "table_lines": [
+                  [],
+                  [],
+                  [],
+                  [],
+                  [],
+                  [],
+                  []
+                ],
+                "packed_rows": [
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0
+                ],
+                "prefix_bytes": [
+                  66649,
+                  66649,
+                  66649,
+                  66649,
+                  66649,
+                  66649,
+                  66649
+                ],
+                "history_bytes": [
+                  850,
+                  2611,
+                  5598,
+                  6436,
+                  7278,
+                  8101,
+                  8944
+                ],
+                "kept_bytes": [
+                  849,
+                  2610,
+                  5597,
+                  6435,
+                  3103,
+                  7277,
+                  8120
+                ],
+                "ms": [
+                  24,
+                  12,
+                  15,
+                  12,
+                  13,
+                  15,
+                  14
+                ]
+              },
+              "change_percent": {
+                "input": 4.78,
+                "input_fresh": 830.18,
+                "total": 4.78
+              }
+            }
+          ]
+        },
+        "detour1": {
+          "source_sha256": "30eab8e8ea6dcbd5a52d10f98d220b1f2fe752826d783fda5d41c50b1e365012",
+          "pairs": [
+            {
+              "normal": {
+                "input_fresh": 106,
+                "cache_read": 40424,
+                "cache_write": 0,
+                "output": 19,
+                "input": 40530,
+                "total": 40549,
+                "turns": 3,
+                "exact": 3,
+                "probes": 1,
+                "solved": 1,
+                "abstained": 0,
+                "independent_count": 1,
+                "independent_fresh": 32,
+                "return_count": 1,
+                "return_fresh": 41,
+                "fresh_by_turn": [
+                  33,
+                  32,
+                  41
+                ],
+                "missed": [],
+                "passed": true
+              },
+              "clean": {
+                "input_fresh": 236,
+                "cache_read": 40232,
+                "cache_write": 0,
+                "output": 19,
+                "input": 40468,
+                "total": 40487,
+                "turns": 3,
+                "exact": 3,
+                "probes": 1,
+                "solved": 1,
+                "abstained": 0,
+                "independent_count": 1,
+                "independent_fresh": 133,
+                "return_count": 1,
+                "return_fresh": 70,
+                "fresh_by_turn": [
+                  33,
+                  133,
+                  70
+                ],
+                "missed": [],
+                "passed": true,
+                "receipts": 3,
+                "skipped": [],
+                "retained": [
+                  1,
+                  0,
+                  3
+                ],
+                "packet_bytes": [
+                  0,
+                  0,
+                  0
+                ],
+                "independent_empty": true,
+                "table_lines": [
+                  [],
+                  [],
+                  []
+                ],
+                "packed_rows": [
+                  0,
+                  0,
+                  0
+                ],
+                "prefix_bytes": [
+                  66649,
+                  66649,
+                  66649
+                ],
+                "history_bytes": [
+                  826,
+                  1629,
+                  2439
+                ],
+                "kept_bytes": [
+                  825,
+                  0,
+                  2438
+                ],
+                "ms": [
+                  19,
+                  11,
+                  13
+                ]
+              },
+              "change_percent": {
+                "input": -0.15,
+                "input_fresh": 122.64,
+                "total": -0.15
+              }
+            },
+            {
+              "normal": {
+                "input_fresh": 106,
+                "cache_read": 40424,
+                "cache_write": 0,
+                "output": 19,
+                "input": 40530,
+                "total": 40549,
+                "turns": 3,
+                "exact": 3,
+                "probes": 1,
+                "solved": 1,
+                "abstained": 0,
+                "independent_count": 1,
+                "independent_fresh": 32,
+                "return_count": 1,
+                "return_fresh": 41,
+                "fresh_by_turn": [
+                  33,
+                  32,
+                  41
+                ],
+                "missed": [],
+                "passed": true
+              },
+              "clean": {
+                "input_fresh": 236,
+                "cache_read": 40232,
+                "cache_write": 0,
+                "output": 19,
+                "input": 40468,
+                "total": 40487,
+                "turns": 3,
+                "exact": 3,
+                "probes": 1,
+                "solved": 1,
+                "abstained": 0,
+                "independent_count": 1,
+                "independent_fresh": 133,
+                "return_count": 1,
+                "return_fresh": 70,
+                "fresh_by_turn": [
+                  33,
+                  133,
+                  70
+                ],
+                "missed": [],
+                "passed": true,
+                "receipts": 3,
+                "skipped": [],
+                "retained": [
+                  1,
+                  0,
+                  3
+                ],
+                "packet_bytes": [
+                  0,
+                  0,
+                  0
+                ],
+                "independent_empty": true,
+                "table_lines": [
+                  [],
+                  [],
+                  []
+                ],
+                "packed_rows": [
+                  0,
+                  0,
+                  0
+                ],
+                "prefix_bytes": [
+                  66650,
+                  66650,
+                  66650
+                ],
+                "history_bytes": [
+                  827,
+                  1630,
+                  2440
+                ],
+                "kept_bytes": [
+                  826,
+                  0,
+                  2439
+                ],
+                "ms": [
+                  19,
+                  11,
+                  13
+                ]
+              },
+              "change_percent": {
+                "input": -0.15,
+                "input_fresh": 122.64,
+                "total": -0.15
+              }
+            }
+          ]
+        },
+        "detour4": {
+          "source_sha256": "6dd3c76805561b6bfbdac0e90265127b8f42bd68118d29cc2be8598b51613439",
+          "pairs": [
+            {
+              "normal": {
+                "input_fresh": 202,
+                "cache_read": 81110,
+                "cache_write": 0,
+                "output": 34,
+                "input": 81312,
+                "total": 81346,
+                "turns": 6,
+                "exact": 6,
+                "probes": 1,
+                "solved": 1,
+                "abstained": 0,
+                "independent_count": 4,
+                "independent_fresh": 128,
+                "return_count": 1,
+                "return_fresh": 41,
+                "fresh_by_turn": [
+                  33,
+                  32,
+                  32,
+                  32,
+                  32,
+                  41
+                ],
+                "missed": [],
+                "passed": true
+              },
+              "clean": {
+                "input_fresh": 635,
+                "cache_read": 80168,
+                "cache_write": 0,
+                "output": 34,
+                "input": 80803,
+                "total": 80837,
+                "turns": 6,
+                "exact": 6,
+                "probes": 1,
+                "solved": 1,
+                "abstained": 0,
+                "independent_count": 4,
+                "independent_fresh": 532,
+                "return_count": 1,
+                "return_fresh": 70,
+                "fresh_by_turn": [
+                  33,
+                  133,
+                  133,
+                  133,
+                  133,
+                  70
+                ],
+                "missed": [],
+                "passed": true,
+                "receipts": 6,
+                "skipped": [],
+                "retained": [
+                  1,
+                  0,
+                  0,
+                  0,
+                  0,
+                  3
+                ],
+                "packet_bytes": [
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0
+                ],
+                "independent_empty": true,
+                "table_lines": [
+                  [],
+                  [],
+                  [],
+                  [],
+                  [],
+                  []
+                ],
+                "packed_rows": [
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0
+                ],
+                "prefix_bytes": [
+                  66650,
+                  66650,
+                  66650,
+                  66650,
+                  66650,
+                  66650
+                ],
+                "history_bytes": [
+                  827,
+                  1631,
+                  2443,
+                  3255,
+                  4067,
+                  4879
+                ],
+                "kept_bytes": [
+                  826,
+                  0,
+                  0,
+                  0,
+                  0,
+                  2442
+                ],
+                "ms": [
+                  20,
+                  12,
+                  12,
+                  14,
+                  12,
+                  13
+                ]
+              },
+              "change_percent": {
+                "input": -0.63,
+                "input_fresh": 214.36,
+                "total": -0.63
+              }
+            },
+            {
+              "normal": {
+                "input_fresh": 202,
+                "cache_read": 81110,
+                "cache_write": 0,
+                "output": 34,
+                "input": 81312,
+                "total": 81346,
+                "turns": 6,
+                "exact": 6,
+                "probes": 1,
+                "solved": 1,
+                "abstained": 0,
+                "independent_count": 4,
+                "independent_fresh": 128,
+                "return_count": 1,
+                "return_fresh": 41,
+                "fresh_by_turn": [
+                  33,
+                  32,
+                  32,
+                  32,
+                  32,
+                  41
+                ],
+                "missed": [],
+                "passed": true
+              },
+              "clean": {
+                "input_fresh": 1275,
+                "cache_read": 79528,
+                "cache_write": 0,
+                "output": 34,
+                "input": 80803,
+                "total": 80837,
+                "turns": 6,
+                "exact": 6,
+                "probes": 1,
+                "solved": 1,
+                "abstained": 0,
+                "independent_count": 4,
+                "independent_fresh": 1172,
+                "return_count": 1,
+                "return_fresh": 70,
+                "fresh_by_turn": [
+                  33,
+                  773,
+                  133,
+                  133,
+                  133,
+                  70
+                ],
+                "missed": [],
+                "passed": true,
+                "receipts": 6,
+                "skipped": [],
+                "retained": [
+                  1,
+                  0,
+                  0,
+                  0,
+                  0,
+                  3
+                ],
+                "packet_bytes": [
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0
+                ],
+                "independent_empty": true,
+                "table_lines": [
+                  [],
+                  [],
+                  [],
+                  [],
+                  [],
+                  []
+                ],
+                "packed_rows": [
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0
+                ],
+                "prefix_bytes": [
+                  66651,
+                  66651,
+                  66651,
+                  66651,
+                  66651,
+                  66651
+                ],
+                "history_bytes": [
+                  826,
+                  1630,
+                  2440,
+                  3252,
+                  4063,
+                  4875
+                ],
+                "kept_bytes": [
+                  825,
+                  0,
+                  0,
+                  0,
+                  0,
+                  2441
+                ],
+                "ms": [
+                  18,
+                  15,
+                  11,
+                  11,
+                  11,
+                  15
+                ]
+              },
+              "change_percent": {
+                "input": -0.63,
+                "input_fresh": 531.19,
+                "total": -0.63
+              }
+            }
+          ]
+        },
+        "bridge": {
+          "source_sha256": "726fceab17d678a53a39c036eb6e1d4a34d6665448eef47fd6b1fb961ab26ff8",
+          "pairs": [
+            {
+              "normal": {
+                "input_fresh": 1454,
+                "cache_read": 99632,
+                "cache_write": 0,
+                "output": 42,
+                "input": 101086,
+                "total": 101128,
+                "turns": 7,
+                "exact": 7,
+                "probes": 2,
+                "solved": 2,
+                "abstained": 0,
+                "independent_count": 1,
+                "independent_fresh": 32,
+                "return_count": 1,
+                "return_fresh": 50,
+                "fresh_by_turn": [
+                  35,
+                  32,
+                  1225,
+                  41,
+                  39,
+                  32,
+                  50
+                ],
+                "missed": [],
+                "passed": true
+              },
+              "clean": {
+                "input_fresh": 3170,
+                "cache_read": 92810,
+                "cache_write": 0,
+                "output": 42,
+                "input": 95980,
+                "total": 96022,
+                "turns": 7,
+                "exact": 7,
+                "probes": 2,
+                "solved": 2,
+                "abstained": 0,
+                "independent_count": 1,
+                "independent_fresh": 776,
+                "return_count": 1,
+                "return_fresh": 168,
+                "fresh_by_turn": [
+                  35,
+                  32,
+                  2002,
+                  74,
+                  83,
+                  776,
+                  168
+                ],
+                "missed": [],
+                "passed": true,
+                "receipts": 7,
+                "skipped": [],
+                "retained": [
+                  1,
+                  2,
+                  1,
+                  3,
+                  4,
+                  0,
+                  6
+                ],
+                "packet_bytes": [
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0
+                ],
+                "independent_empty": true,
+                "table_lines": [
+                  [],
+                  [],
+                  [],
+                  [
+                    3
+                  ],
+                  [
+                    4
+                  ],
+                  [],
+                  [
+                    4
+                  ]
+                ],
+                "packed_rows": [
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0
+                ],
+                "prefix_bytes": [
+                  66651,
+                  66651,
+                  66651,
+                  66651,
+                  66651,
+                  66651,
+                  66651
+                ],
+                "history_bytes": [
+                  871,
+                  1682,
+                  2482,
+                  6993,
+                  7863,
+                  8698,
+                  9519
+                ],
+                "kept_bytes": [
+                  870,
+                  1681,
+                  811,
+                  2510,
+                  3341,
+                  0,
+                  5046
+                ],
+                "ms": [
+                  24,
+                  14,
+                  19,
+                  18,
+                  18,
+                  18,
+                  19
+                ]
+              },
+              "change_percent": {
+                "input": -5.05,
+                "input_fresh": 118.02,
+                "total": -5.05
+              }
+            },
+            {
+              "normal": {
+                "input_fresh": 1454,
+                "cache_read": 99632,
+                "cache_write": 0,
+                "output": 42,
+                "input": 101086,
+                "total": 101128,
+                "turns": 7,
+                "exact": 7,
+                "probes": 2,
+                "solved": 2,
+                "abstained": 0,
+                "independent_count": 1,
+                "independent_fresh": 32,
+                "return_count": 1,
+                "return_fresh": 50,
+                "fresh_by_turn": [
+                  35,
+                  32,
+                  1225,
+                  41,
+                  39,
+                  32,
+                  50
+                ],
+                "missed": [],
+                "passed": true
+              },
+              "clean": {
+                "input_fresh": 3170,
+                "cache_read": 92810,
+                "cache_write": 0,
+                "output": 42,
+                "input": 95980,
+                "total": 96022,
+                "turns": 7,
+                "exact": 7,
+                "probes": 2,
+                "solved": 2,
+                "abstained": 0,
+                "independent_count": 1,
+                "independent_fresh": 776,
+                "return_count": 1,
+                "return_fresh": 168,
+                "fresh_by_turn": [
+                  35,
+                  32,
+                  2002,
+                  74,
+                  83,
+                  776,
+                  168
+                ],
+                "missed": [],
+                "passed": true,
+                "receipts": 7,
+                "skipped": [],
+                "retained": [
+                  1,
+                  2,
+                  1,
+                  3,
+                  4,
+                  0,
+                  6
+                ],
+                "packet_bytes": [
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0
+                ],
+                "independent_empty": true,
+                "table_lines": [
+                  [],
+                  [],
+                  [],
+                  [
+                    3
+                  ],
+                  [
+                    4
+                  ],
+                  [],
+                  [
+                    4
+                  ]
+                ],
+                "packed_rows": [
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0
+                ],
+                "prefix_bytes": [
+                  66650,
+                  66650,
+                  66650,
+                  66650,
+                  66650,
+                  66650,
+                  66650
+                ],
+                "history_bytes": [
+                  871,
+                  1680,
+                  2480,
+                  6990,
+                  7860,
+                  8695,
+                  9518
+                ],
+                "kept_bytes": [
+                  870,
+                  1679,
+                  809,
+                  2507,
+                  3338,
+                  0,
+                  5043
+                ],
+                "ms": [
+                  20,
+                  12,
+                  22,
+                  19,
+                  17,
+                  15,
+                  19
+                ]
+              },
+              "change_percent": {
+                "input": -5.05,
+                "input_fresh": 118.02,
+                "total": -5.05
+              }
+            }
+          ]
+        },
+        "update": {
+          "source_sha256": "267c909a6ddf123aceaa1c85fc3faa72636ae3d643bedeec6569b3e125fa2d46",
+          "pairs": [
+            {
+              "normal": {
+                "input_fresh": 4349,
+                "cache_read": 82055,
+                "cache_write": 0,
+                "output": 29,
+                "input": 86404,
+                "total": 86433,
+                "turns": 5,
+                "exact": 3,
+                "probes": 2,
+                "solved": 0,
+                "abstained": 2,
+                "independent_count": 1,
+                "independent_fresh": 31,
+                "return_count": 1,
+                "return_fresh": 50,
+                "fresh_by_turn": [
+                  2107,
+                  2109,
+                  52,
+                  31,
+                  50
+                ],
+                "missed": [
+                  3,
+                  5
+                ],
+                "passed": true
+              },
+              "clean": {
+                "input_fresh": 4865,
+                "cache_read": 66688,
+                "cache_write": 0,
+                "output": 34,
+                "input": 71553,
+                "total": 71587,
+                "turns": 5,
+                "exact": 5,
+                "probes": 2,
+                "solved": 2,
+                "abstained": 0,
+                "independent_count": 1,
+                "independent_fresh": 134,
+                "return_count": 1,
+                "return_fresh": 91,
+                "fresh_by_turn": [
+                  2210,
+                  2210,
+                  220,
+                  134,
+                  91
+                ],
+                "missed": [],
+                "passed": true,
+                "receipts": 5,
+                "skipped": [],
+                "retained": [
+                  0,
+                  0,
+                  0,
+                  0,
+                  0
+                ],
+                "packet_bytes": [
+                  0,
+                  0,
+                  295,
+                  0,
+                  295
+                ],
+                "independent_empty": true,
+                "table_lines": [
+                  [],
+                  [],
+                  [],
+                  [],
+                  []
+                ],
+                "packed_rows": [
+                  0,
+                  0,
+                  0,
+                  0,
+                  0
+                ],
+                "prefix_bytes": [
+                  66650,
+                  66650,
+                  66650,
+                  66650,
+                  66650
+                ],
+                "history_bytes": [
+                  789,
+                  9258,
+                  17726,
+                  18636,
+                  19459
+                ],
+                "kept_bytes": [
+                  0,
+                  0,
+                  0,
+                  0,
+                  0
+                ],
+                "ms": [
+                  34,
+                  33,
+                  29,
+                  22,
+                  32
+                ]
+              },
+              "change_percent": {
+                "input": -17.19,
+                "input_fresh": 11.86,
+                "total": -17.18
+              }
+            },
+            {
+              "normal": {
+                "input_fresh": 4349,
+                "cache_read": 82055,
+                "cache_write": 0,
+                "output": 29,
+                "input": 86404,
+                "total": 86433,
+                "turns": 5,
+                "exact": 3,
+                "probes": 2,
+                "solved": 0,
+                "abstained": 2,
+                "independent_count": 1,
+                "independent_fresh": 31,
+                "return_count": 1,
+                "return_fresh": 50,
+                "fresh_by_turn": [
+                  2107,
+                  2109,
+                  52,
+                  31,
+                  50
+                ],
+                "missed": [
+                  3,
+                  5
+                ],
+                "passed": true
+              },
+              "clean": {
+                "input_fresh": 4861,
+                "cache_read": 66688,
+                "cache_write": 0,
+                "output": 34,
+                "input": 71549,
+                "total": 71583,
+                "turns": 5,
+                "exact": 5,
+                "probes": 2,
+                "solved": 2,
+                "abstained": 0,
+                "independent_count": 1,
+                "independent_fresh": 134,
+                "return_count": 1,
+                "return_fresh": 89,
+                "fresh_by_turn": [
+                  2210,
+                  2210,
+                  218,
+                  134,
+                  89
+                ],
+                "missed": [],
+                "passed": true,
+                "receipts": 5,
+                "skipped": [],
+                "retained": [
+                  0,
+                  0,
+                  0,
+                  0,
+                  0
+                ],
+                "packet_bytes": [
+                  0,
+                  0,
+                  295,
+                  0,
+                  295
+                ],
+                "independent_empty": true,
+                "table_lines": [
+                  [],
+                  [],
+                  [],
+                  [],
+                  []
+                ],
+                "packed_rows": [
+                  0,
+                  0,
+                  0,
+                  0,
+                  0
+                ],
+                "prefix_bytes": [
+                  66649,
+                  66649,
+                  66649,
+                  66649,
+                  66649
+                ],
+                "history_bytes": [
+                  787,
+                  9253,
+                  17721,
+                  18632,
+                  19455
+                ],
+                "kept_bytes": [
+                  0,
+                  0,
+                  0,
+                  0,
+                  0
+                ],
+                "ms": [
+                  31,
+                  30,
+                  24,
+                  21,
+                  26
+                ]
+              },
+              "change_percent": {
+                "input": -17.19,
+                "input_fresh": 11.77,
+                "total": -17.18
+              }
+            }
+          ]
+        }
+      },
+      "original": {
+        "normal": {
+          "input_fresh": 43576,
+          "cache_read": 912488,
+          "cache_write": 0,
+          "output": 376,
+          "input": 956064,
+          "total": 956440,
+          "turns": 52,
+          "exact": 52,
+          "probes": 14,
+          "solved": 14,
+          "abstained": 0,
+          "independent_fresh": 324,
+          "independent_count": 8,
+          "return_fresh": 86,
+          "return_count": 2
+        },
+        "clean": {
+          "input_fresh": 51834,
+          "cache_read": 698240,
+          "cache_write": 0,
+          "output": 376,
+          "input": 750074,
+          "total": 750450,
+          "turns": 52,
+          "exact": 52,
+          "probes": 14,
+          "solved": 14,
+          "abstained": 0,
+          "independent_fresh": 6996,
+          "independent_count": 8,
+          "return_fresh": 96,
+          "return_count": 2
+        },
+        "change_percent": {
+          "input": -21.55,
+          "input_fresh": 18.95,
+          "total": -21.54
+        }
+      },
+      "same_information": {
+        "normal": {
+          "input_fresh": 47100,
+          "cache_read": 1354820,
+          "cache_write": 0,
+          "output": 566,
+          "input": 1401920,
+          "total": 1402486,
+          "turns": 84,
+          "exact": 84,
+          "probes": 22,
+          "solved": 22,
+          "abstained": 0,
+          "independent_fresh": 708,
+          "independent_count": 20,
+          "return_fresh": 350,
+          "return_count": 8
+        },
+        "clean": {
+          "input_fresh": 60556,
+          "cache_read": 1124020,
+          "cache_write": 0,
+          "output": 566,
+          "input": 1184576,
+          "total": 1185142,
+          "turns": 84,
+          "exact": 84,
+          "probes": 22,
+          "solved": 22,
+          "abstained": 0,
+          "independent_fresh": 10518,
+          "independent_count": 20,
+          "return_fresh": 712,
+          "return_count": 8
+        },
+        "change_percent": {
+          "input": -15.5,
+          "input_fresh": 28.57,
+          "total": -15.5
+        }
+      },
+      "external": {
+        "normal": {
+          "input_fresh": 8698,
+          "cache_read": 164110,
+          "cache_write": 0,
+          "output": 58,
+          "input": 172808,
+          "total": 172866,
+          "turns": 10,
+          "exact": 6,
+          "probes": 4,
+          "solved": 0,
+          "abstained": 4,
+          "independent_fresh": 62,
+          "independent_count": 2,
+          "return_fresh": 100,
+          "return_count": 2
+        },
+        "clean": {
+          "input_fresh": 9726,
+          "cache_read": 133376,
+          "cache_write": 0,
+          "output": 68,
+          "input": 143102,
+          "total": 143170,
+          "turns": 10,
+          "exact": 10,
+          "probes": 4,
+          "solved": 4,
+          "abstained": 0,
+          "independent_fresh": 268,
+          "independent_count": 2,
+          "return_fresh": 180,
+          "return_count": 2
+        },
+        "change_percent": {
+          "input": -17.19,
+          "input_fresh": 11.82,
+          "total": -17.18
+        }
+      },
+      "delivery": {
+        "receipts": 94,
+        "skipped": [],
+        "measured": 94,
+        "p50_ms": 20.5,
+        "p95_ms": 50
+      },
+      "passed": true
+    },
+    "kimi-code": {
+      "client": {
+        "version": "2.10.0",
+        "model": "k3.1-pro"
+      },
+      "cases": {
+        "short": {
+          "source_sha256": "6e14ebaac9b0ac15fc7941b99d1adfc81b70124457bda42b28d9584734cad36b",
+          "pairs": [
+            {
+              "normal": {
+                "input_fresh": 572,
+                "cache_read": 40598,
+                "cache_write": 0,
+                "output": 97,
+                "input": 41170,
+                "total": 41267,
+                "turns": 3,
+                "exact": 3,
+                "probes": 1,
+                "solved": 1,
+                "abstained": 0,
+                "independent_count": 1,
+                "independent_fresh": 185,
+                "return_count": 0,
+                "return_fresh": 0,
+                "fresh_by_turn": [
+                  191,
+                  196,
+                  185
+                ],
+                "missed": [],
+                "passed": true
+              },
+              "clean": {
+                "input_fresh": 820,
+                "cache_read": 39943,
+                "cache_write": 0,
+                "output": 161,
+                "input": 40763,
+                "total": 40924,
+                "turns": 3,
+                "exact": 3,
+                "probes": 1,
+                "solved": 1,
+                "abstained": 0,
+                "independent_count": 1,
+                "independent_fresh": 383,
+                "return_count": 0,
+                "return_fresh": 0,
+                "fresh_by_turn": [
+                  207,
+                  230,
+                  383
+                ],
+                "missed": [],
+                "passed": true,
+                "receipts": 3,
+                "skipped": [],
+                "retained": [
+                  1,
+                  2,
+                  0
+                ],
+                "packet_bytes": [
+                  0,
+                  0,
+                  0
+                ],
+                "independent_empty": true,
+                "table_lines": [
+                  [],
+                  [],
+                  []
+                ],
+                "packed_rows": [
+                  0,
+                  0,
+                  0
+                ],
+                "prefix_bytes": [
+                  11759,
+                  11759,
+                  11759
+                ],
+                "history_bytes": [
+                  1204,
+                  2187,
+                  3050
+                ],
+                "kept_bytes": [
+                  1203,
+                  2186,
+                  800
+                ],
+                "ms": [
+                  16,
+                  9,
+                  9
+                ]
+              },
+              "change_percent": {
+                "input": -0.99,
+                "input_fresh": 43.36,
+                "total": -0.83
+              }
+            },
+            {
+              "normal": {
+                "input_fresh": 564,
+                "cache_read": 40591,
+                "cache_write": 0,
+                "output": 91,
+                "input": 41155,
+                "total": 41246,
+                "turns": 3,
+                "exact": 3,
+                "probes": 1,
+                "solved": 1,
+                "abstained": 0,
+                "independent_count": 1,
+                "independent_fresh": 182,
+                "return_count": 0,
+                "return_fresh": 0,
+                "fresh_by_turn": [
+                  189,
+                  193,
+                  182
+                ],
+                "missed": [],
+                "passed": true
+              },
+              "clean": {
+                "input_fresh": 750,
+                "cache_read": 39918,
+                "cache_write": 0,
+                "output": 97,
+                "input": 40668,
+                "total": 40765,
+                "turns": 3,
+                "exact": 3,
+                "probes": 1,
+                "solved": 1,
+                "abstained": 0,
+                "independent_count": 1,
+                "independent_fresh": 383,
+                "return_count": 0,
+                "return_fresh": 0,
+                "fresh_by_turn": [
+                  182,
+                  185,
+                  383
+                ],
+                "missed": [],
+                "passed": true,
+                "receipts": 3,
+                "skipped": [],
+                "retained": [
+                  1,
+                  2,
+                  0
+                ],
+                "packet_bytes": [
+                  0,
+                  0,
+                  0
+                ],
+                "independent_empty": true,
+                "table_lines": [
+                  [],
+                  [],
+                  []
+                ],
+                "packed_rows": [
+                  0,
+                  0,
+                  0
+                ],
+                "prefix_bytes": [
+                  11759,
+                  11759,
+                  11759
+                ],
+                "history_bytes": [
+                  1079,
+                  1831,
+                  2592
+                ],
+                "kept_bytes": [
+                  1078,
+                  1830,
+                  800
+                ],
+                "ms": [
+                  17,
+                  8,
+                  7
+                ]
+              },
+              "change_percent": {
+                "input": -1.18,
+                "input_fresh": 32.98,
+                "total": -1.17
+              }
+            }
+          ]
+        },
+        "long": {
+          "source_sha256": "c53bc3a1ef7b2bfc93b261916600f3ebfa38ef45acbebad33bff679e97fdee39",
+          "pairs": [
+            {
+              "normal": {
+                "input_fresh": 11813,
+                "cache_read": 163560,
+                "cache_write": 0,
+                "output": 236,
+                "input": 175373,
+                "total": 175609,
+                "turns": 8,
+                "exact": 8,
+                "probes": 1,
+                "solved": 1,
+                "abstained": 0,
+                "independent_count": 1,
+                "independent_fresh": 194,
+                "return_count": 0,
+                "return_fresh": 0,
+                "fresh_by_turn": [
+                  2271,
+                  2243,
+                  2244,
+                  2244,
+                  2243,
+                  178,
+                  196,
+                  194
+                ],
+                "missed": [],
+                "passed": true
+              },
+              "clean": {
+                "input_fresh": 12043,
+                "cache_read": 106633,
+                "cache_write": 0,
+                "output": 257,
+                "input": 118676,
+                "total": 118933,
+                "turns": 8,
+                "exact": 8,
+                "probes": 1,
+                "solved": 1,
+                "abstained": 0,
+                "independent_count": 1,
+                "independent_fresh": 384,
+                "return_count": 0,
+                "return_fresh": 0,
+                "fresh_by_turn": [
+                  2255,
+                  2255,
+                  2255,
+                  2255,
+                  2255,
+                  190,
+                  194,
+                  384
+                ],
+                "missed": [],
+                "passed": true,
+                "receipts": 8,
+                "skipped": [],
+                "retained": [
+                  1,
+                  1,
+                  1,
+                  1,
+                  1,
+                  1,
+                  2,
+                  0
+                ],
+                "packet_bytes": [
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0
+                ],
+                "independent_empty": true,
+                "table_lines": [
+                  [],
+                  [],
+                  [],
+                  [],
+                  [],
+                  [],
+                  [],
+                  []
+                ],
+                "packed_rows": [
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0
+                ],
+                "prefix_bytes": [
+                  11759,
+                  11759,
+                  11759,
+                  11759,
+                  11759,
+                  11759,
+                  11759,
+                  11759
+                ],
+                "history_bytes": [
+                  1122,
+                  9647,
+                  17982,
+                  26332,
+                  34676,
+                  43020,
+                  43818,
+                  44568
+                ],
+                "kept_bytes": [
+                  1121,
+                  1121,
+                  1121,
+                  1121,
+                  1121,
+                  1121,
+                  1919,
+                  800
+                ],
+                "ms": [
+                  29,
+                  30,
+                  35,
+                  43,
+                  51,
+                  44,
+                  46,
+                  37
+                ]
+              },
+              "change_percent": {
+                "input": -32.33,
+                "input_fresh": 1.95,
+                "total": -32.27
+              }
+            },
+            {
+              "normal": {
+                "input_fresh": 11766,
+                "cache_read": 163418,
+                "cache_write": 0,
+                "output": 197,
+                "input": 175184,
+                "total": 175381,
+                "turns": 8,
+                "exact": 8,
+                "probes": 1,
+                "solved": 1,
+                "abstained": 0,
+                "independent_count": 1,
+                "independent_fresh": 180,
+                "return_count": 0,
+                "return_fresh": 0,
+                "fresh_by_turn": [
+                  2261,
+                  2244,
+                  2238,
+                  2239,
+                  2238,
+                  173,
+                  193,
+                  180
+                ],
+                "missed": [],
+                "passed": true
+              },
+              "clean": {
+                "input_fresh": 12047,
+                "cache_read": 106633,
+                "cache_write": 0,
+                "output": 252,
+                "input": 118680,
+                "total": 118932,
+                "turns": 8,
+                "exact": 8,
+                "probes": 1,
+                "solved": 1,
+                "abstained": 0,
+                "independent_count": 1,
+                "independent_fresh": 384,
+                "return_count": 0,
+                "return_fresh": 0,
+                "fresh_by_turn": [
+                  2255,
+                  2255,
+                  2255,
+                  2255,
+                  2255,
+                  190,
+                  198,
+                  384
+                ],
+                "missed": [],
+                "passed": true,
+                "receipts": 8,
+                "skipped": [],
+                "retained": [
+                  1,
+                  1,
+                  1,
+                  1,
+                  1,
+                  1,
+                  2,
+                  0
+                ],
+                "packet_bytes": [
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0
+                ],
+                "independent_empty": true,
+                "table_lines": [
+                  [],
+                  [],
+                  [],
+                  [],
+                  [],
+                  [],
+                  [],
+                  []
+                ],
+                "packed_rows": [
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0
+                ],
+                "prefix_bytes": [
+                  11759,
+                  11759,
+                  11759,
+                  11759,
+                  11759,
+                  11759,
+                  11759,
+                  11759
+                ],
+                "history_bytes": [
+                  1125,
+                  9461,
+                  17833,
+                  26200,
+                  34533,
+                  42877,
+                  43699,
+                  44459
+                ],
+                "kept_bytes": [
+                  1124,
+                  1124,
+                  1124,
+                  1124,
+                  1124,
+                  1124,
+                  1946,
+                  800
+                ],
+                "ms": [
+                  30,
+                  30,
+                  38,
+                  43,
+                  62,
+                  43,
+                  41,
+                  36
+                ]
+              },
+              "change_percent": {
+                "input": -32.25,
+                "input_fresh": 2.39,
+                "total": -32.19
+              }
+            }
+          ]
+        },
+        "protected": {
+          "source_sha256": "f63b8dce3b65c671320a5d7ba9a2596498e9f5e51391ab05938ad8de82086341",
+          "pairs": [
+            {
+              "normal": {
+                "input_fresh": 11774,
+                "cache_read": 163400,
+                "cache_write": 0,
+                "output": 198,
+                "input": 175174,
+                "total": 175372,
+                "turns": 8,
+                "exact": 8,
+                "probes": 1,
+                "solved": 1,
+                "abstained": 0,
+                "independent_count": 1,
+                "independent_fresh": 178,
+                "return_count": 0,
+                "return_fresh": 0,
+                "fresh_by_turn": [
+                  2251,
+                  2244,
+                  2245,
+                  2241,
+                  2245,
+                  173,
+                  197,
+                  178
+                ],
+                "missed": [],
+                "passed": true
+              },
+              "clean": {
+                "input_fresh": 13218,
+                "cache_read": 108899,
+                "cache_write": 0,
+                "output": 238,
+                "input": 122117,
+                "total": 122355,
+                "turns": 8,
+                "exact": 8,
+                "probes": 1,
+                "solved": 1,
+                "abstained": 0,
+                "independent_count": 1,
+                "independent_fresh": 382,
+                "return_count": 0,
+                "return_fresh": 0,
+                "fresh_by_turn": [
+                  2266,
+                  2437,
+                  2377,
+                  2545,
+                  2457,
+                  557,
+                  197,
+                  382
+                ],
+                "missed": [],
+                "passed": true,
+                "receipts": 8,
+                "skipped": [],
+                "retained": [
+                  1,
+                  2,
+                  3,
+                  4,
+                  5,
+                  6,
+                  7,
+                  0
+                ],
+                "packet_bytes": [
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0
+                ],
+                "independent_empty": true,
+                "table_lines": [
+                  [],
+                  [
+                    2
+                  ],
+                  [
+                    2,
+                    2
+                  ],
+                  [
+                    2,
+                    2,
+                    2
+                  ],
+                  [
+                    2,
+                    2,
+                    2,
+                    2
+                  ],
+                  [
+                    2,
+                    2,
+                    2,
+                    2,
+                    2
+                  ],
+                  [
+                    2,
+                    2,
+                    2,
+                    2,
+                    2
+                  ],
+                  []
+                ],
+                "packed_rows": [
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0
+                ],
+                "prefix_bytes": [
+                  11759,
+                  11759,
+                  11759,
+                  11759,
+                  11759,
+                  11759,
+                  11759,
+                  11759
+                ],
+                "history_bytes": [
+                  1156,
+                  9532,
+                  17903,
+                  26268,
+                  34633,
+                  42998,
+                  43797,
+                  44574
+                ],
+                "kept_bytes": [
+                  1155,
+                  1858,
+                  2556,
+                  3248,
+                  3940,
+                  4632,
+                  5431,
+                  800
+                ],
+                "ms": [
+                  31,
+                  26,
+                  36,
+                  40,
+                  51,
+                  45,
+                  47,
+                  33
+                ]
+              },
+              "change_percent": {
+                "input": -30.29,
+                "input_fresh": 12.26,
+                "total": -30.23
+              }
+            },
+            {
+              "normal": {
+                "input_fresh": 11777,
+                "cache_read": 163470,
+                "cache_write": 0,
+                "output": 197,
+                "input": 175247,
+                "total": 175444,
+                "turns": 8,
+                "exact": 8,
+                "probes": 1,
+                "solved": 1,
+                "abstained": 0,
+                "independent_count": 1,
+                "independent_fresh": 178,
+                "return_count": 0,
+                "return_fresh": 0,
+                "fresh_by_turn": [
+                  2261,
+                  2247,
+                  2242,
+                  2242,
+                  2242,
+                  171,
+                  194,
+                  178
+                ],
+                "missed": [],
+                "passed": true
+              },
+              "clean": {
+                "input_fresh": 13362,
+                "cache_read": 108648,
+                "cache_write": 0,
+                "output": 262,
+                "input": 122010,
+                "total": 122272,
+                "turns": 8,
+                "exact": 8,
+                "probes": 1,
+                "solved": 1,
+                "abstained": 0,
+                "independent_count": 1,
+                "independent_fresh": 382,
+                "return_count": 0,
+                "return_fresh": 0,
+                "fresh_by_turn": [
+                  2258,
+                  2427,
+                  2592,
+                  2528,
+                  2438,
+                  535,
+                  202,
+                  382
+                ],
+                "missed": [],
+                "passed": true,
+                "receipts": 8,
+                "skipped": [],
+                "retained": [
+                  1,
+                  2,
+                  3,
+                  4,
+                  5,
+                  6,
+                  7,
+                  0
+                ],
+                "packet_bytes": [
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0
+                ],
+                "independent_empty": true,
+                "table_lines": [
+                  [],
+                  [
+                    2
+                  ],
+                  [
+                    2,
+                    2
+                  ],
+                  [
+                    2,
+                    2,
+                    2
+                  ],
+                  [
+                    2,
+                    2,
+                    2,
+                    2
+                  ],
+                  [
+                    2,
+                    2,
+                    2,
+                    2,
+                    2
+                  ],
+                  [
+                    2,
+                    2,
+                    2,
+                    2,
+                    2
+                  ],
+                  []
+                ],
+                "packed_rows": [
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0
+                ],
+                "prefix_bytes": [
+                  11759,
+                  11759,
+                  11759,
+                  11759,
+                  11759,
+                  11759,
+                  11759,
+                  11759
+                ],
+                "history_bytes": [
+                  1129,
+                  9499,
+                  17854,
+                  26209,
+                  34569,
+                  42924,
+                  43743,
+                  44550
+                ],
+                "kept_bytes": [
+                  1128,
+                  1825,
+                  2507,
+                  3189,
+                  3876,
+                  4558,
+                  5377,
+                  800
+                ],
+                "ms": [
+                  29,
+                  34,
+                  36,
+                  41,
+                  48,
+                  44,
+                  43,
+                  32
+                ]
+              },
+              "change_percent": {
+                "input": -30.38,
+                "input_fresh": 13.46,
+                "total": -30.31
+              }
+            }
+          ]
+        },
+        "switch": {
+          "source_sha256": "1726fe4a4ddad3edcb5f22cc320439716300a2cea75dbbddd0ac10983762ec12",
+          "pairs": [
+            {
+              "normal": {
+                "input_fresh": 1266,
+                "cache_read": 97157,
+                "cache_write": 0,
+                "output": 210,
+                "input": 98423,
+                "total": 98633,
+                "turns": 7,
+                "exact": 7,
+                "probes": 4,
+                "solved": 4,
+                "abstained": 0,
+                "independent_count": 1,
+                "independent_fresh": 186,
+                "return_count": 1,
+                "return_fresh": 177,
+                "fresh_by_turn": [
+                  181,
+                  177,
+                  177,
+                  183,
+                  186,
+                  177,
+                  185
+                ],
+                "missed": [],
+                "passed": true
+              },
+              "clean": {
+                "input_fresh": 1572,
+                "cache_read": 96149,
+                "cache_write": 0,
+                "output": 272,
+                "input": 97721,
+                "total": 97993,
+                "turns": 7,
+                "exact": 7,
+                "probes": 4,
+                "solved": 4,
+                "abstained": 0,
+                "independent_count": 1,
+                "independent_fresh": 382,
+                "return_count": 1,
+                "return_fresh": 189,
+                "fresh_by_turn": [
+                  218,
+                  182,
+                  198,
+                  226,
+                  382,
+                  189,
+                  177
+                ],
+                "missed": [],
+                "passed": true,
+                "receipts": 7,
+                "skipped": [],
+                "retained": [
+                  1,
+                  2,
+                  3,
+                  4,
+                  0,
+                  5,
+                  6
+                ],
+                "packet_bytes": [
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0
+                ],
+                "independent_empty": true,
+                "table_lines": [
+                  [],
+                  [],
+                  [],
+                  [],
+                  [],
+                  [],
+                  []
+                ],
+                "packed_rows": [
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0
+                ],
+                "prefix_bytes": [
+                  11759,
+                  11759,
+                  11759,
+                  11759,
+                  11759,
+                  11759,
+                  11759
+                ],
+                "history_bytes": [
+                  1261,
+                  1981,
+                  2786,
+                  3667,
+                  4404,
+                  5147,
+                  5861
+                ],
+                "kept_bytes": [
+                  1260,
+                  1980,
+                  2785,
+                  3666,
+                  800,
+                  4403,
+                  5117
+                ],
+                "ms": [
+                  16,
+                  8,
+                  8,
+                  9,
+                  9,
+                  12,
+                  12
+                ]
+              },
+              "change_percent": {
+                "input": -0.71,
+                "input_fresh": 24.17,
+                "total": -0.65
+              }
+            },
+            {
+              "normal": {
+                "input_fresh": 1331,
+                "cache_read": 97450,
+                "cache_write": 0,
+                "output": 263,
+                "input": 98781,
+                "total": 99044,
+                "turns": 7,
+                "exact": 7,
+                "probes": 4,
+                "solved": 4,
+                "abstained": 0,
+                "independent_count": 1,
+                "independent_fresh": 188,
+                "return_count": 1,
+                "return_fresh": 187,
+                "fresh_by_turn": [
+                  205,
+                  177,
+                  204,
+                  192,
+                  188,
+                  187,
+                  178
+                ],
+                "missed": [],
+                "passed": true
+              },
+              "clean": {
+                "input_fresh": 1471,
+                "cache_read": 95830,
+                "cache_write": 0,
+                "output": 219,
+                "input": 97301,
+                "total": 97520,
+                "turns": 7,
+                "exact": 7,
+                "probes": 4,
+                "solved": 4,
+                "abstained": 0,
+                "independent_count": 1,
+                "independent_fresh": 382,
+                "return_count": 1,
+                "return_fresh": 185,
+                "fresh_by_turn": [
+                  181,
+                  176,
+                  194,
+                  179,
+                  382,
+                  185,
+                  174
+                ],
+                "missed": [],
+                "passed": true,
+                "receipts": 7,
+                "skipped": [],
+                "retained": [
+                  1,
+                  2,
+                  3,
+                  4,
+                  0,
+                  5,
+                  6
+                ],
+                "packet_bytes": [
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0
+                ],
+                "independent_empty": true,
+                "table_lines": [
+                  [],
+                  [],
+                  [],
+                  [],
+                  [],
+                  [],
+                  []
+                ],
+                "packed_rows": [
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0
+                ],
+                "prefix_bytes": [
+                  11759,
+                  11759,
+                  11759,
+                  11759,
+                  11759,
+                  11759,
+                  11759
+                ],
+                "history_bytes": [
+                  1109,
+                  1796,
+                  2597,
+                  3317,
+                  4036,
+                  4817,
+                  5522
+                ],
+                "kept_bytes": [
+                  1108,
+                  1795,
+                  2596,
+                  3316,
+                  800,
+                  4035,
+                  4740
+                ],
+                "ms": [
+                  17,
+                  9,
+                  9,
+                  12,
+                  8,
+                  11,
+                  11
+                ]
+              },
+              "change_percent": {
+                "input": -1.5,
+                "input_fresh": 10.52,
+                "total": -1.54
+              }
+            }
+          ]
+        },
+        "detour1": {
+          "source_sha256": "d58adba462f413bafbbe3af979a76eda44a0b0d867c0122d24f8a4fb7dc96b5f",
+          "pairs": [
+            {
+              "normal": {
+                "input_fresh": 530,
+                "cache_read": 40544,
+                "cache_write": 0,
+                "output": 75,
+                "input": 41074,
+                "total": 41149,
+                "turns": 3,
+                "exact": 3,
+                "probes": 1,
+                "solved": 1,
+                "abstained": 0,
+                "independent_count": 1,
+                "independent_fresh": 169,
+                "return_count": 1,
+                "return_fresh": 170,
+                "fresh_by_turn": [
+                  191,
+                  169,
+                  170
+                ],
+                "missed": [],
+                "passed": true
+              },
+              "clean": {
+                "input_fresh": 954,
+                "cache_read": 39916,
+                "cache_write": 0,
+                "output": 135,
+                "input": 40870,
+                "total": 41005,
+                "turns": 3,
+                "exact": 3,
+                "probes": 1,
+                "solved": 1,
+                "abstained": 0,
+                "independent_count": 1,
+                "independent_fresh": 380,
+                "return_count": 1,
+                "return_fresh": 376,
+                "fresh_by_turn": [
+                  198,
+                  380,
+                  376
+                ],
+                "missed": [],
+                "passed": true,
+                "receipts": 3,
+                "skipped": [],
+                "retained": [
+                  1,
+                  0,
+                  3
+                ],
+                "packet_bytes": [
+                  0,
+                  0,
+                  0
+                ],
+                "independent_empty": true,
+                "table_lines": [
+                  [],
+                  [],
+                  []
+                ],
+                "packed_rows": [
+                  0,
+                  0,
+                  0
+                ],
+                "prefix_bytes": [
+                  11759,
+                  11759,
+                  11759
+                ],
+                "history_bytes": [
+                  1193,
+                  1955,
+                  2682
+                ],
+                "kept_bytes": [
+                  1192,
+                  800,
+                  2681
+                ],
+                "ms": [
+                  14,
+                  8,
+                  9
+                ]
+              },
+              "change_percent": {
+                "input": -0.5,
+                "input_fresh": 80.0,
+                "total": -0.35
+              }
+            },
+            {
+              "normal": {
+                "input_fresh": 580,
+                "cache_read": 40583,
+                "cache_write": 0,
+                "output": 133,
+                "input": 41163,
+                "total": 41296,
+                "turns": 3,
+                "exact": 3,
+                "probes": 1,
+                "solved": 1,
+                "abstained": 0,
+                "independent_count": 1,
+                "independent_fresh": 190,
+                "return_count": 1,
+                "return_fresh": 190,
+                "fresh_by_turn": [
+                  200,
+                  190,
+                  190
+                ],
+                "missed": [],
+                "passed": true
+              },
+              "clean": {
+                "input_fresh": 928,
+                "cache_read": 39912,
+                "cache_write": 0,
+                "output": 109,
+                "input": 40840,
+                "total": 40949,
+                "turns": 3,
+                "exact": 3,
+                "probes": 1,
+                "solved": 1,
+                "abstained": 0,
+                "independent_count": 1,
+                "independent_fresh": 380,
+                "return_count": 1,
+                "return_fresh": 354,
+                "fresh_by_turn": [
+                  194,
+                  380,
+                  354
+                ],
+                "missed": [],
+                "passed": true,
+                "receipts": 3,
+                "skipped": [],
+                "retained": [
+                  1,
+                  0,
+                  3
+                ],
+                "packet_bytes": [
+                  0,
+                  0,
+                  0
+                ],
+                "independent_empty": true,
+                "table_lines": [
+                  [],
+                  [],
+                  []
+                ],
+                "packed_rows": [
+                  0,
+                  0,
+                  0
+                ],
+                "prefix_bytes": [
+                  11759,
+                  11759,
+                  11759
+                ],
+                "history_bytes": [
+                  1159,
+                  1836,
+                  2571
+                ],
+                "kept_bytes": [
+                  1158,
+                  800,
+                  2570
+                ],
+                "ms": [
+                  17,
+                  8,
+                  7
+                ]
+              },
+              "change_percent": {
+                "input": -0.78,
+                "input_fresh": 60.0,
+                "total": -0.84
+              }
+            }
+          ]
+        },
+        "detour4": {
+          "source_sha256": "c98c3722b28434237697ab98fb4f0d56751c725eafa515ec86facc2d241ae1de",
+          "pairs": [
+            {
+              "normal": {
+                "input_fresh": 1113,
+                "cache_read": 82914,
+                "cache_write": 0,
+                "output": 201,
+                "input": 84027,
+                "total": 84228,
+                "turns": 6,
+                "exact": 6,
+                "probes": 1,
+                "solved": 1,
+                "abstained": 0,
+                "independent_count": 4,
+                "independent_fresh": 721,
+                "return_count": 1,
+                "return_fresh": 176,
+                "fresh_by_turn": [
+                  216,
+                  189,
+                  187,
+                  174,
+                  171,
+                  176
+                ],
+                "missed": [],
+                "passed": true
+              },
+              "clean": {
+                "input_fresh": 2095,
+                "cache_read": 79097,
+                "cache_write": 0,
+                "output": 224,
+                "input": 81192,
+                "total": 81416,
+                "turns": 6,
+                "exact": 6,
+                "probes": 1,
+                "solved": 1,
+                "abstained": 0,
+                "independent_count": 4,
+                "independent_fresh": 1528,
+                "return_count": 1,
+                "return_fresh": 360,
+                "fresh_by_turn": [
+                  207,
+                  382,
+                  382,
+                  382,
+                  382,
+                  360
+                ],
+                "missed": [],
+                "passed": true,
+                "receipts": 6,
+                "skipped": [],
+                "retained": [
+                  1,
+                  0,
+                  0,
+                  0,
+                  0,
+                  3
+                ],
+                "packet_bytes": [
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0
+                ],
+                "independent_empty": true,
+                "table_lines": [
+                  [],
+                  [],
+                  [],
+                  [],
+                  [],
+                  []
+                ],
+                "packed_rows": [
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0
+                ],
+                "prefix_bytes": [
+                  11759,
+                  11759,
+                  11759,
+                  11759,
+                  11759,
+                  11759
+                ],
+                "history_bytes": [
+                  1212,
+                  1923,
+                  2667,
+                  3432,
+                  4218,
+                  4945
+                ],
+                "kept_bytes": [
+                  1211,
+                  800,
+                  800,
+                  800,
+                  800,
+                  2649
+                ],
+                "ms": [
+                  19,
+                  8,
+                  9,
+                  9,
+                  12,
+                  13
+                ]
+              },
+              "change_percent": {
+                "input": -3.37,
+                "input_fresh": 88.23,
+                "total": -3.34
+              }
+            },
+            {
+              "normal": {
+                "input_fresh": 1072,
+                "cache_read": 82787,
+                "cache_write": 0,
+                "output": 199,
+                "input": 83859,
+                "total": 84058,
+                "turns": 6,
+                "exact": 6,
+                "probes": 1,
+                "solved": 1,
+                "abstained": 0,
+                "independent_count": 4,
+                "independent_fresh": 706,
+                "return_count": 1,
+                "return_fresh": 169,
+                "fresh_by_turn": [
+                  197,
+                  185,
+                  188,
+                  167,
+                  166,
+                  169
+                ],
+                "missed": [],
+                "passed": true
+              },
+              "clean": {
+                "input_fresh": 2097,
+                "cache_read": 79073,
+                "cache_write": 0,
+                "output": 286,
+                "input": 81170,
+                "total": 81456,
+                "turns": 6,
+                "exact": 6,
+                "probes": 1,
+                "solved": 1,
+                "abstained": 0,
+                "independent_count": 4,
+                "independent_fresh": 1528,
+                "return_count": 1,
+                "return_fresh": 386,
+                "fresh_by_turn": [
+                  183,
+                  382,
+                  382,
+                  382,
+                  382,
+                  386
+                ],
+                "missed": [],
+                "passed": true,
+                "receipts": 6,
+                "skipped": [],
+                "retained": [
+                  1,
+                  0,
+                  0,
+                  0,
+                  0,
+                  3
+                ],
+                "packet_bytes": [
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0
+                ],
+                "independent_empty": true,
+                "table_lines": [
+                  [],
+                  [],
+                  [],
+                  [],
+                  [],
+                  []
+                ],
+                "packed_rows": [
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0
+                ],
+                "prefix_bytes": [
+                  11759,
+                  11759,
+                  11759,
+                  11759,
+                  11759,
+                  11759
+                ],
+                "history_bytes": [
+                  1088,
+                  1862,
+                  2597,
+                  3398,
+                  4165,
+                  4940
+                ],
+                "kept_bytes": [
+                  1087,
+                  800,
+                  800,
+                  800,
+                  800,
+                  2636
+                ],
+                "ms": [
+                  15,
+                  11,
+                  8,
+                  9,
+                  8,
+                  11
+                ]
+              },
+              "change_percent": {
+                "input": -3.21,
+                "input_fresh": 95.62,
+                "total": -3.1
+              }
+            }
+          ]
+        },
+        "bridge": {
+          "source_sha256": "2d6598e960190ebd66fc6c40871c4ce1389a2f48b21922ddcefa03219338c4c9",
+          "pairs": [
+            {
+              "normal": {
+                "input_fresh": 2482,
+                "cache_read": 102069,
+                "cache_write": 0,
+                "output": 268,
+                "input": 104551,
+                "total": 104819,
+                "turns": 7,
+                "exact": 7,
+                "probes": 2,
+                "solved": 2,
+                "abstained": 0,
+                "independent_count": 1,
+                "independent_fresh": 176,
+                "return_count": 1,
+                "return_fresh": 195,
+                "fresh_by_turn": [
+                  196,
+                  183,
+                  1362,
+                  178,
+                  192,
+                  176,
+                  195
+                ],
+                "missed": [],
+                "passed": true
+              },
+              "clean": {
+                "input_fresh": 3981,
+                "cache_read": 94171,
+                "cache_write": 0,
+                "output": 278,
+                "input": 98152,
+                "total": 98430,
+                "turns": 7,
+                "exact": 7,
+                "probes": 2,
+                "solved": 2,
+                "abstained": 0,
+                "independent_count": 1,
+                "independent_fresh": 383,
+                "return_count": 1,
+                "return_fresh": 705,
+                "fresh_by_turn": [
+                  222,
+                  177,
+                  1752,
+                  370,
+                  372,
+                  383,
+                  705
+                ],
+                "missed": [],
+                "passed": true,
+                "receipts": 7,
+                "skipped": [],
+                "retained": [
+                  1,
+                  2,
+                  1,
+                  3,
+                  4,
+                  0,
+                  6
+                ],
+                "packet_bytes": [
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0
+                ],
+                "independent_empty": true,
+                "table_lines": [
+                  [],
+                  [],
+                  [],
+                  [
+                    3
+                  ],
+                  [
+                    4
+                  ],
+                  [],
+                  [
+                    4
+                  ]
+                ],
+                "packed_rows": [
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0
+                ],
+                "prefix_bytes": [
+                  11759,
+                  11759,
+                  11759,
+                  11759,
+                  11759,
+                  11759,
+                  11759
+                ],
+                "history_bytes": [
+                  1307,
+                  2049,
+                  2767,
+                  7188,
+                  7993,
+                  8784,
+                  9577
+                ],
+                "kept_bytes": [
+                  1306,
+                  2048,
+                  1542,
+                  2787,
+                  3536,
+                  800,
+                  5132
+                ],
+                "ms": [
+                  21,
+                  11,
+                  16,
+                  16,
+                  13,
+                  12,
+                  15
+                ]
+              },
+              "change_percent": {
+                "input": -6.12,
+                "input_fresh": 60.39,
+                "total": -6.1
+              }
+            },
+            {
+              "normal": {
+                "input_fresh": 2490,
+                "cache_read": 102123,
+                "cache_write": 0,
+                "output": 212,
+                "input": 104613,
+                "total": 104825,
+                "turns": 7,
+                "exact": 7,
+                "probes": 2,
+                "solved": 2,
+                "abstained": 0,
+                "independent_count": 1,
+                "independent_fresh": 173,
+                "return_count": 1,
+                "return_fresh": 192,
+                "fresh_by_turn": [
+                  200,
+                  187,
+                  1355,
+                  193,
+                  190,
+                  173,
+                  192
+                ],
+                "missed": [],
+                "passed": true
+              },
+              "clean": {
+                "input_fresh": 3761,
+                "cache_read": 94092,
+                "cache_write": 0,
+                "output": 224,
+                "input": 97853,
+                "total": 98077,
+                "turns": 7,
+                "exact": 7,
+                "probes": 2,
+                "solved": 2,
+                "abstained": 0,
+                "independent_count": 1,
+                "independent_fresh": 383,
+                "return_count": 1,
+                "return_fresh": 613,
+                "fresh_by_turn": [
+                  190,
+                  164,
+                  1739,
+                  321,
+                  351,
+                  383,
+                  613
+                ],
+                "missed": [],
+                "passed": true,
+                "receipts": 7,
+                "skipped": [],
+                "retained": [
+                  1,
+                  2,
+                  1,
+                  3,
+                  4,
+                  0,
+                  6
+                ],
+                "packet_bytes": [
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0
+                ],
+                "independent_empty": true,
+                "table_lines": [
+                  [],
+                  [],
+                  [],
+                  [
+                    3
+                  ],
+                  [
+                    4
+                  ],
+                  [],
+                  [
+                    4
+                  ]
+                ],
+                "packed_rows": [
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0
+                ],
+                "prefix_bytes": [
+                  11759,
+                  11759,
+                  11759,
+                  11759,
+                  11759,
+                  11759,
+                  11759
+                ],
+                "history_bytes": [
+                  1181,
+                  1862,
+                  2518,
+                  6906,
+                  7679,
+                  8381,
+                  9141
+                ],
+                "kept_bytes": [
+                  1180,
+                  1861,
+                  1481,
+                  2567,
+                  3254,
+                  800,
+                  4729
+                ],
+                "ms": [
+                  20,
+                  9,
+                  16,
+                  14,
+                  14,
+                  10,
+                  14
+                ]
+              },
+              "change_percent": {
+                "input": -6.46,
+                "input_fresh": 51.04,
+                "total": -6.44
+              }
+            }
+          ]
+        },
+        "update": {
+          "source_sha256": "bfe104e297c496086f8853b13fe7b1c211b56189ce929edd18861884ca95f0d1",
+          "pairs": [
+            {
+              "normal": {
+                "input_fresh": 5051,
+                "cache_read": 82902,
+                "cache_write": 0,
+                "output": 133,
+                "input": 87953,
+                "total": 88086,
+                "turns": 5,
+                "exact": 3,
+                "probes": 2,
+                "solved": 0,
+                "abstained": 2,
+                "independent_count": 1,
+                "independent_fresh": 184,
+                "return_count": 1,
+                "return_fresh": 187,
+                "fresh_by_turn": [
+                  2247,
+                  2244,
+                  189,
+                  184,
+                  187
+                ],
+                "missed": [
+                  3,
+                  5
+                ],
+                "passed": true
+              },
+              "clean": {
+                "input_fresh": 6007,
+                "cache_read": 65536,
+                "cache_write": 0,
+                "output": 212,
+                "input": 71543,
+                "total": 71755,
+                "turns": 5,
+                "exact": 5,
+                "probes": 2,
+                "solved": 2,
+                "abstained": 0,
+                "independent_count": 1,
+                "independent_fresh": 382,
+                "return_count": 1,
+                "return_fresh": 232,
+                "fresh_by_turn": [
+                  2452,
+                  2452,
+                  489,
+                  382,
+                  232
+                ],
+                "missed": [],
+                "passed": true,
+                "receipts": 5,
+                "skipped": [],
+                "retained": [
+                  0,
+                  0,
+                  0,
+                  0,
+                  0
+                ],
+                "packet_bytes": [
+                  0,
+                  0,
+                  295,
+                  0,
+                  295
+                ],
+                "independent_empty": true,
+                "table_lines": [
+                  [],
+                  [],
+                  [],
+                  [],
+                  []
+                ],
+                "packed_rows": [
+                  0,
+                  0,
+                  0,
+                  0,
+                  0
+                ],
+                "prefix_bytes": [
+                  11759,
+                  11759,
+                  11759,
+                  11759,
+                  11759
+                ],
+                "history_bytes": [
+                  1015,
+                  9408,
+                  17757,
+                  18643,
+                  19503
+                ],
+                "kept_bytes": [
+                  800,
+                  800,
+                  800,
+                  800,
+                  800
+                ],
+                "ms": [
+                  29,
+                  32,
+                  23,
+                  18,
+                  26
+                ]
+              },
+              "change_percent": {
+                "input": -18.66,
+                "input_fresh": 18.93,
+                "total": -18.54
+              }
+            },
+            {
+              "normal": {
+                "input_fresh": 5082,
+                "cache_read": 82931,
+                "cache_write": 0,
+                "output": 165,
+                "input": 88013,
+                "total": 88178,
+                "turns": 5,
+                "exact": 3,
+                "probes": 2,
+                "solved": 0,
+                "abstained": 2,
+                "independent_count": 1,
+                "independent_fresh": 211,
+                "return_count": 1,
+                "return_fresh": 192,
+                "fresh_by_turn": [
+                  2247,
+                  2248,
+                  184,
+                  211,
+                  192
+                ],
+                "missed": [
+                  3,
+                  5
+                ],
+                "passed": true
+              },
+              "clean": {
+                "input_fresh": 6007,
+                "cache_read": 65536,
+                "cache_write": 0,
+                "output": 246,
+                "input": 71543,
+                "total": 71789,
+                "turns": 5,
+                "exact": 5,
+                "probes": 2,
+                "solved": 2,
+                "abstained": 0,
+                "independent_count": 1,
+                "independent_fresh": 382,
+                "return_count": 1,
+                "return_fresh": 232,
+                "fresh_by_turn": [
+                  2452,
+                  2452,
+                  489,
+                  382,
+                  232
+                ],
+                "missed": [],
+                "passed": true,
+                "receipts": 5,
+                "skipped": [],
+                "retained": [
+                  0,
+                  0,
+                  0,
+                  0,
+                  0
+                ],
+                "packet_bytes": [
+                  0,
+                  0,
+                  295,
+                  0,
+                  295
+                ],
+                "independent_empty": true,
+                "table_lines": [
+                  [],
+                  [],
+                  [],
+                  [],
+                  []
+                ],
+                "packed_rows": [
+                  0,
+                  0,
+                  0,
+                  0,
+                  0
+                ],
+                "prefix_bytes": [
+                  11759,
+                  11759,
+                  11759,
+                  11759,
+                  11759
+                ],
+                "history_bytes": [
+                  1138,
+                  9493,
+                  17919,
+                  18886,
+                  19670
+                ],
+                "kept_bytes": [
+                  800,
+                  800,
+                  800,
+                  800,
+                  800
+                ],
+                "ms": [
+                  31,
+                  28,
+                  24,
+                  17,
+                  25
+                ]
+              },
+              "change_percent": {
+                "input": -18.71,
+                "input_fresh": 18.2,
+                "total": -18.59
+              }
+            }
+          ]
+        }
+      },
+      "original": {
+        "normal": {
+          "input_fresh": 50863,
+          "cache_read": 929644,
+          "cache_write": 0,
+          "output": 1489,
+          "input": 980507,
+          "total": 981996,
+          "turns": 52,
+          "exact": 52,
+          "probes": 14,
+          "solved": 14,
+          "abstained": 0,
+          "independent_fresh": 1471,
+          "independent_count": 8,
+          "return_fresh": 364,
+          "return_count": 2
+        },
+        "clean": {
+          "input_fresh": 55283,
+          "cache_read": 702653,
+          "cache_write": 0,
+          "output": 1758,
+          "input": 757936,
+          "total": 759694,
+          "turns": 52,
+          "exact": 52,
+          "probes": 14,
+          "solved": 14,
+          "abstained": 0,
+          "independent_fresh": 3062,
+          "independent_count": 8,
+          "return_fresh": 374,
+          "return_count": 2
+        },
+        "change_percent": {
+          "input": -22.7,
+          "input_fresh": 8.69,
+          "total": -22.64
+        }
+      },
+      "same_information": {
+        "normal": {
+          "input_fresh": 59130,
+          "cache_read": 1380664,
+          "cache_write": 0,
+          "output": 2577,
+          "input": 1439794,
+          "total": 1442371,
+          "turns": 84,
+          "exact": 84,
+          "probes": 22,
+          "solved": 22,
+          "abstained": 0,
+          "independent_fresh": 3606,
+          "independent_count": 20,
+          "return_fresh": 1456,
+          "return_count": 8
+        },
+        "clean": {
+          "input_fresh": 69099,
+          "cache_read": 1128914,
+          "cache_write": 0,
+          "output": 3014,
+          "input": 1198013,
+          "total": 1201027,
+          "turns": 84,
+          "exact": 84,
+          "probes": 22,
+          "solved": 22,
+          "abstained": 0,
+          "independent_fresh": 7644,
+          "independent_count": 20,
+          "return_fresh": 3168,
+          "return_count": 8
+        },
+        "change_percent": {
+          "input": -16.79,
+          "input_fresh": 16.86,
+          "total": -16.73
+        }
+      },
+      "external": {
+        "normal": {
+          "input_fresh": 10133,
+          "cache_read": 165833,
+          "cache_write": 0,
+          "output": 298,
+          "input": 175966,
+          "total": 176264,
+          "turns": 10,
+          "exact": 6,
+          "probes": 4,
+          "solved": 0,
+          "abstained": 4,
+          "independent_fresh": 395,
+          "independent_count": 2,
+          "return_fresh": 379,
+          "return_count": 2
+        },
+        "clean": {
+          "input_fresh": 12014,
+          "cache_read": 131072,
+          "cache_write": 0,
+          "output": 458,
+          "input": 143086,
+          "total": 143544,
+          "turns": 10,
+          "exact": 10,
+          "probes": 4,
+          "solved": 4,
+          "abstained": 0,
+          "independent_fresh": 764,
+          "independent_count": 2,
+          "return_fresh": 464,
+          "return_count": 2
+        },
+        "change_percent": {
+          "input": -18.69,
+          "input_fresh": 18.56,
+          "total": -18.56
+        }
+      },
+      "delivery": {
+        "receipts": 94,
+        "skipped": [],
+        "measured": 94,
+        "p50_ms": 17.0,
+        "p95_ms": 47
+      },
+      "passed": true
+    }
+  },
+  "build": {
+    "driver": "da1a3385d1412c89ab7da7927683b2b2d57b62d9fc5102fbb45ca937a4d646be",
+    "cli": "823106db0df0ea95b7213ca87833186a12b89c5aab7b205815bff67e54002fdc",
+    "server": "735788ddf4ac999638351ed10e58ce9a0f0d928689eff16ae63ea54f5ab777ce"
+  }
+}

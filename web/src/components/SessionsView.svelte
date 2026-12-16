@@ -33,13 +33,8 @@
   import {
     ApiError,
     errorText,
-    getSession,
     isAdminSession,
-    listSessions,
     listSpaces,
-    sessionSnapshot,
-    sessionSubagents,
-    unattributed,
     type Me,
     type SessionItem,
     type SessionSnapshot,
@@ -49,6 +44,7 @@
     type UnattributedRow,
     type User,
   } from '../lib/api';
+  import { getSession, listSessions, sessionSnapshot, sessionSubagents, unattributed } from '../lib/sessionApi';
   import { untrack } from 'svelte';
   import { go, href } from '../lib/router';
   import { SILENT_END_HINT, SILENT_END_TEXT, descendantsOf, groupSessions, maybePartial, sessionEnd } from '../lib/sessionTree';
@@ -396,20 +392,13 @@
   /** Итог потомка `id` открытой сессии (нет — `null`). */
   const resultOf = (id: string) => (results && results.id === opened?.id ? (results.items.get(id) ?? null) : null);
 
-  let refError = $state('');
-  /** Запись итога субагента (`i:…`, `c:…`, `n:…`) — в её журнал или заметку. */
-  async function openRef(ref: string) {
-    refError = '';
-    try {
-      const r = await refRoute(who, ref);
-      if (r) go(r);
-      else refError = `Запись ${ref} недоступна: удалена или вне ваших пространств.`;
-    } catch (e) {
-      if (e instanceof ApiError && e.status === 401) return onexpired();
-      refError = `Запись ${ref}: ${errorText(e)}`;
-    }
-  }
 </script>
+
+{#snippet eventCells(r: Pick<Row, 'event' | 'calls' | 'tokens'>)}
+  <td>{EVENT_TITLE[r.event] ?? r.event} <code class="muted">{r.event}</code></td>
+  <td class="n">{num(r.calls)}</td>
+  <td class="n">{num(r.tokens)}</td>
+{/snippet}
 
 {#snippet table(rs: Row[], label: string)}
   {@const read = share(rs, 'read')}
@@ -420,9 +409,7 @@
       <tbody>
         {#each rs as r (r.event)}
           <tr data-event={r.event}>
-            <td>{EVENT_TITLE[r.event] ?? r.event} <code class="muted">{r.event}</code></td>
-            <td class="n">{num(r.calls)}</td>
-            <td class="n">{num(r.tokens)}</td>
+            {@render eventCells(r)}
             <td class="n">{r.reread ? num(r.reread) : ''}</td>
           </tr>
         {/each}
@@ -520,9 +507,7 @@
           <tbody>
             {#each unEvents as r (r.event)}
               <tr data-event={r.event}>
-                <td>{EVENT_TITLE[r.event] ?? r.event} <code class="muted">{r.event}</code></td>
-                <td class="n">{num(r.calls)}</td>
-                <td class="n">{num(r.tokens)}</td>
+                {@render eventCells(r)}
               </tr>
             {/each}
           </tbody>
@@ -553,6 +538,13 @@
 {/snippet}
 
 {#snippet usage(id: string | null)}
+  {#if id && hasFeature('context_blocks_v2')}
+    {#await import('./ContextReceipt.svelte') then { default: ContextReceipt }}
+      <ContextReceipt session={id} user={admin ? who : undefined} {onexpired} />
+    {:catch e}
+      <LazyFail error={e} label="Квитанция контекста не загрузилась" />
+    {/await}
+  {/if}
   {#await import('./ModelUsage.svelte') then { default: ModelUsage }}
     <ModelUsage session={id} user={admin ? who : undefined} {solutions} {onexpired} />
   {:catch e}
@@ -561,52 +553,17 @@
 {/snippet}
 
 {#snippet subResult(d: SubagentData, data: SessionSnapshot['data'] | null)}
-  {@const failed = data ? data.commands.filter((c) => c.failed) : []}
-  {#if d.title}
-    <h5>Задача</h5>
-    <p class="sub-title" data-part="title">{d.title}</p>
-    {#if d.task}<pre class="text" data-part="task">{d.task}</pre>{/if}
-  {:else if d.task}
-    <h5>Задача</h5>
-    <pre class="text" data-part="task">{d.task}</pre>
-  {/if}
-  {#if d.result}
-    <h5>Итог</h5>
-    <pre class="text" data-part="result">{d.result}</pre>
-  {:else}
-    <p class="muted small" data-part="result">итога нет</p>
-  {/if}
-  {#if data?.files.length}
-    <h5>Изменённые файлы ({data.files.length})</h5>
-    <ul data-part="files">{#each data.files as f, i (i)}<li><code>{f}</code></li>{/each}</ul>
-  {/if}
-  {#if d.files_read.length}
-    <h5>Прочитанные файлы ({d.files_read.length})</h5>
-    <ul data-part="read">{#each d.files_read as f, i (i)}<li><code>{f}</code></li>{/each}</ul>
-  {/if}
-  {#if failed.length}
-    <h5>Неудачные команды ({failed.length})</h5>
-    <ul data-part="failed">{#each failed as c, i (i)}<li><code>{c.cmd}</code></li>{/each}</ul>
-  {/if}
-  {#if d.entries.length}
-    <h5>Записи памяти ({d.entries.length})</h5>
-    <div class="refs" data-part="entries">
-      {#each d.entries as e (e)}
-        <button type="button" class="link ref" aria-label="Открыть запись {e}" onclick={() => openRef(e)}>{e}</button>
-      {/each}
-    </div>
-  {/if}
-  {#if d.facts.length}
-    <h5>Факты ({d.facts.length})</h5>
-    <ul data-part="facts">{#each d.facts as f, i (i)}<li><code>{f}</code></li>{/each}</ul>
-  {/if}
+  {#await import('./SubagentResult.svelte') then { default: SubagentResult }}
+    <SubagentResult {d} {data} {who} {onexpired} {refRoute} />
+  {:catch e}
+    <LazyFail error={e} label="Итог субагента не загрузился" />
+  {/await}
 {/snippet}
 
 {#snippet subagents(parent: SessionItem, list: SessionItem[])}
   <section class="subagents" aria-label="Субагенты">
     <h3>Субагенты ({list.length})</h3>
     {#if resultsError}<p class="error" role="alert">{resultsError}</p>{/if}
-    {#if refError}<p class="error" role="alert">{refError}</p>{/if}
     <div class="sub-cards">
       {#each list as s (s.id)}
         {@const r = resultOf(s.id)}
@@ -819,8 +776,7 @@
     margin: 0;
     padding-left: 18px;
   }
-  .snapshot pre.text,
-  .subagents pre.text {
+  .snapshot pre.text {
     margin: 0;
     white-space: pre-wrap;
     word-break: break-word;
@@ -854,30 +810,8 @@
     font-size: 11px;
     color: var(--muted);
   }
-  .sub-title {
-    margin: 0 0 4px;
-    font-weight: 600;
-    overflow-wrap: anywhere;
-  }
-  .sub-card h5,
-  .sub-own h5 {
-    margin: 6px 0 2px;
-    font-size: 12px;
-  }
-  .sub-card ul,
-  .sub-own ul {
-    margin: 0;
-    padding-left: 18px;
-    font-size: 12px;
-    overflow-wrap: anywhere;
-  }
   .sub-own {
     margin-top: 8px;
-  }
-  .refs {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 4px 10px;
   }
   /* касание: цели 44 px (§5.1 п. 2), между кнопками периода — зазор полосы */
   @media (pointer: coarse) {
@@ -887,9 +821,6 @@
     .days summary {
       display: flex;
       align-items: center;
-      min-height: 44px;
-    }
-    .ref {
       min-height: 44px;
     }
   }

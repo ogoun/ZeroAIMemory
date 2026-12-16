@@ -521,6 +521,18 @@ async fn deep_trace() {
     assert_eq!(t["gate"], true);
     assert_eq!(t["verdict"], "selected");
     assert_eq!(t["variant"], "v2");
+    assert_eq!(t["metrics_version"], 2);
+    let request = m.requests()[0].json();
+    let helper = request["messages"][1]["content"].as_str().unwrap();
+    let agent = j["text"].as_str().unwrap();
+    for (field, delivered) in [("previews", helper), ("visible", agent)] {
+        let items = t[field].as_array().unwrap();
+        assert!(!items.is_empty(), "{t}");
+        for item in items {
+            let text = item["text"].as_str().unwrap();
+            assert!(!text.is_empty() && delivered.contains(text), "{item}");
+        }
+    }
     assert_eq!(t["label"], t["label_round"]);
     assert!(t["features"]["cov1"].is_number(), "{t}");
     assert!(t["stages"]["rank_ms"].is_number(), "{t}");

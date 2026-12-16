@@ -2355,33 +2355,9 @@ export interface SubagentData {
   source: string;
 }
 
-/** Снимок сессии `id`; администратор — пользователя `user`. */
-export const sessionSnapshot = (id: string, user?: string) =>
-  call<SessionSnapshot>('GET', `sessions/${encodeURIComponent(id)}/snapshot`, undefined, user);
-
 /** Сессия-потомок с итогом субагента (`GET /sessions/{id}/subagents`, M8.8 §6). */
 export interface SubagentItem extends SessionItem {
   snapshot: SessionSnapshot;
-}
-
-/** Итоги субагентов сессии `id` — её потомки (и их субагенты) со снимком итога, свежие первыми,
- * до `limit` (1–500); администратор — пользователя `user`. */
-export const sessionSubagents = (id: string, limit: number, user?: string) =>
-  call<{ items: SubagentItem[] }>('GET', `sessions/${encodeURIComponent(id)}/subagents?limit=${limit}`, undefined, user);
-
-/** Сессия `id` с выданным по событию (`GET /sessions/{id}`; `snapshot_at` в ответе нет);
- * администратор — пользователя `user`. */
-export const getSession = (id: string, user?: string) =>
-  call<SessionItem>('GET', `sessions/${encodeURIComponent(id)}`, undefined, user);
-
-/** Свои сессии, свежие первыми, с выданным по событию; `parent` — только субагенты этой сессии и
- * их субагенты (M7 §5.8 п. 1); администратор — пользователя `user`. */
-export function listSessions(f: { solution?: string; limit?: number; parent?: string }, user?: string) {
-  const p = new URLSearchParams({ tokens: 'true' });
-  if (f.solution) p.set('solution', f.solution);
-  if (f.limit) p.set('limit', String(f.limit));
-  if (f.parent) p.set('parent', f.parent);
-  return call<{ items: SessionItem[] }>('GET', `sessions?${p}`, undefined, user);
 }
 
 /** Выданное без явной сессии за сутки UTC `day` по событию (M6 §7.1): MCP по HTTP без привязки
@@ -2392,11 +2368,6 @@ export interface UnattributedRow {
   calls: number;
   tokens: number;
 }
-
-/** Выдача без сессии за `days` суток (1..=366), свежие сутки первыми; администратор —
- * пользователя `user`. */
-export const unattributed = (days: number, user?: string) =>
-  call<{ items: UnattributedRow[] }>('GET', `sessions/unattributed?days=${days}`, undefined, user);
 
 // ---- посредник памяти (M9.1 §6, §8.3; признак `memory_proxy`) ----
 // Подписи, разбор и суммы — `proxy.ts`; страницы — «Решения → Контекст агентов» (`ProxyModes`) и
@@ -2502,26 +2473,6 @@ export interface UsageQuery {
   solution?: string;
   group?: 'day' | 'model' | 'solution' | 'session';
 }
-
-/** Расход моделей агентов по группам; администратор — пользователя `user`. */
-export function getModelUsage(f: UsageQuery, user?: string) {
-  const p = new URLSearchParams();
-  for (const [k, v] of Object.entries(f)) if (v !== undefined) p.set(k, v);
-  return call<{ from: string; to: string; group: string; items: UsageAgg[] }>('GET', `usage/models?${p}`, undefined, user);
-}
-
-/** Шаги сессии `id` с номером больше `since` по возрастанию, до `limit` (1–64, по умолчанию 64);
- * администратор — пользователя `user`. */
-export function getSessionSteps(id: string, since?: number, limit?: number, user?: string) {
-  const p = new URLSearchParams();
-  if (since !== undefined) p.set('since_seq', String(since));
-  if (limit !== undefined) p.set('limit', String(limit));
-  return call<{ items: ProxyStep[] }>('GET', `sessions/${q(id)}/steps?${p}`, undefined, user);
-}
-
-/** Точный расход всех шагов сессии по модели и агенту; администратор — пользователя `user`. */
-export const getSessionUsage = (id: string, user?: string) =>
-  call<{ items: UsageAgg[] }>('GET', `sessions/${q(id)}/usage`, undefined, user);
 
 /** Rules пользователя (`GET /index/status?only=rules`, M6 §8): `warning` — `rules_heavy` при
  * числе правил больше `warn_count` или L1 в сумме больше `warn_tokens` (пороги пользователя,

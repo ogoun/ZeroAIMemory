@@ -1,0 +1,329 @@
+{
+  "synthetic": true,
+  "setup_included": true,
+  "scenes": [
+    "festival",
+    "transfer",
+    "migration",
+    "detour4",
+    "roster",
+    "freight",
+    "venue",
+    "edition",
+    "permits"
+  ],
+  "budget": 4096,
+  "diagnostic_budget": 16384,
+  "workflow": "32fec74b92e51ba964195c6cb706fca0da16dcc163b28bd0caed3c93653dce4a",
+  "consumer": "9c5c51c29951f11508f6a6b60c328e6b23ab4d6668f401bd5b2e5e87a3117379",
+  "servers": {
+    "before": "b36423620c81694dbf546c6b7d977cb5d3aabf610128b3828ac758967d168889",
+    "after": "54aa3fe5c51e29ec336bd133645ad50ad3e245259b8ff8d38c1c37f4f9ba3914"
+  },
+  "turns": 120,
+  "before": {
+    "sha256": "50d5b2fa34dc2da4ead512986fa0e4b409c0dfa99e4fadd4b394699ad07c0dc7",
+    "overflow": [
+      {
+        "scene": "edition",
+        "turn": 8
+      },
+      {
+        "scene": "edition",
+        "turn": 9
+      },
+      {
+        "scene": "edition",
+        "turn": 10
+      },
+      {
+        "scene": "edition",
+        "turn": 11
+      },
+      {
+        "scene": "permits",
+        "turn": 9
+      }
+    ]
+  },
+  "after": {
+    "sha256": "37abbce5b0de9dc2714064a7260140de9621f0df0dba2e0fcc00c6a8df1e57e0",
+    "overflow": []
+  },
+  "changes": [
+    {
+      "scene": "edition",
+      "turn": 8,
+      "before": {
+        "overflow": true,
+        "request_bytes": null,
+        "diagnostic_bytes": 7056,
+        "sha256": "c0365415ee97777fb255e409e53aed3d15f669957d75e0213b44f76e0601e3c4",
+        "sources": [
+          0,
+          1,
+          2,
+          4,
+          5,
+          6,
+          7
+        ],
+        "table_lines": {
+          "1": 114,
+          "4": 114
+        }
+      },
+      "after": {
+        "overflow": false,
+        "request_bytes": 1520,
+        "diagnostic_bytes": null,
+        "sha256": "2a78f4e00cc6ad2026049f743c5365b56252089c0af0cce5c3582ff56a9d8c9f",
+        "sources": [
+          0,
+          1,
+          2,
+          4,
+          5,
+          6,
+          7
+        ],
+        "table_lines": {
+          "1": 4,
+          "4": 4
+        }
+      }
+    },
+    {
+      "scene": "edition",
+      "turn": 9,
+      "before": {
+        "overflow": true,
+        "request_bytes": null,
+        "diagnostic_bytes": 7250,
+        "sha256": "6430fce0d4647fad3e23f7744f196f418f34b8698c63e5baf453476dc18c7f9b",
+        "sources": [
+          0,
+          1,
+          2,
+          4,
+          5,
+          6,
+          7,
+          8
+        ],
+        "table_lines": {
+          "1": 114,
+          "4": 114
+        }
+      },
+      "after": {
+        "overflow": false,
+        "request_bytes": 1714,
+        "diagnostic_bytes": null,
+        "sha256": "8a7a91058dd5d73f35544718128f1932b98296a7c9b32d0a7f432d1ddf9341f3",
+        "sources": [
+          0,
+          1,
+          2,
+          4,
+          5,
+          6,
+          7,
+          8
+        ],
+        "table_lines": {
+          "1": 4,
+          "4": 4
+        }
+      }
+    },
+    {
+      "scene": "edition",
+      "turn": 10,
+      "before": {
+        "overflow": true,
+        "request_bytes": null,
+        "diagnostic_bytes": 7430,
+        "sha256": "1fdbbc6b761c1350220161c93069b24f5cb25b4cf388d067bb7a8232427db815",
+        "sources": [
+          0,
+          1,
+          2,
+          4,
+          5,
+          6,
+          7,
+          8,
+          9
+        ],
+        "table_lines": {
+          "1": 114,
+          "4": 114
+        }
+      },
+      "after": {
+        "overflow": false,
+        "request_bytes": 1883,
+        "diagnostic_bytes": null,
+        "sha256": "5030e29791f2feecb3bba7fa0e21ec24be70cb39acf61e67a25174c870b78fc4",
+        "sources": [
+          0,
+          1,
+          2,
+          4,
+          5,
+          6,
+          7,
+          8,
+          9
+        ],
+        "table_lines": {
+          "1": 4,
+          "4": 4
+        }
+      }
+    },
+    {
+      "scene": "edition",
+      "turn": 11,
+      "before": {
+        "overflow": true,
+        "request_bytes": null,
+        "diagnostic_bytes": 7626,
+        "sha256": "0c17c5a74d21e2919ede2da36110a7e070458a1ebdb35aae13bff79fa1c4acdc",
+        "sources": [
+          0,
+          1,
+          2,
+          4,
+          5,
+          6,
+          7,
+          8,
+          9,
+          10
+        ],
+        "table_lines": {
+          "1": 114,
+          "4": 114
+        }
+      },
+      "after": {
+        "overflow": false,
+        "request_bytes": 2090,
+        "diagnostic_bytes": null,
+        "sha256": "fcaa09b3b2e2ed4a0045393f5d358b0903c564d4af1620c6b5ba65d99d24e44d",
+        "sources": [
+          0,
+          1,
+          2,
+          4,
+          5,
+          6,
+          7,
+          8,
+          9,
+          10
+        ],
+        "table_lines": {
+          "1": 4,
+          "4": 4
+        }
+      }
+    },
+    {
+      "scene": "edition",
+      "turn": 12,
+      "before": {
+        "overflow": false,
+        "request_bytes": 2333,
+        "diagnostic_bytes": null,
+        "sha256": "99a6eba6a6432c84177e5ce126466738213d5860d720b3da76bf5281eb4f8af4",
+        "sources": [
+          0,
+          1,
+          2,
+          4,
+          5,
+          6,
+          7,
+          8,
+          9,
+          10,
+          11
+        ],
+        "table_lines": {
+          "1": 5,
+          "4": 5
+        }
+      },
+      "after": {
+        "overflow": false,
+        "request_bytes": 2283,
+        "diagnostic_bytes": null,
+        "sha256": "233d46212fe443c056b20d777976d1a83772f6ccfc6664caa5648a200cbdd79a",
+        "sources": [
+          0,
+          1,
+          2,
+          4,
+          5,
+          6,
+          7,
+          8,
+          9,
+          10,
+          11
+        ],
+        "table_lines": {
+          "1": 4,
+          "4": 4
+        }
+      }
+    },
+    {
+      "scene": "permits",
+      "turn": 9,
+      "before": {
+        "overflow": true,
+        "request_bytes": null,
+        "diagnostic_bytes": 12052,
+        "sha256": "3e8e60e30289285d20fb846537a5adbc8a1acb69caeb552f146c8d19d16b1e74",
+        "sources": [
+          0,
+          1,
+          2,
+          4,
+          5,
+          6,
+          7,
+          8
+        ],
+        "table_lines": {
+          "1": 98,
+          "4": 98
+        }
+      },
+      "after": {
+        "overflow": false,
+        "request_bytes": 2566,
+        "diagnostic_bytes": null,
+        "sha256": "cf8a4b699d548cb57bce16b753de91fab50b15548b3585129022f78bb99d9673",
+        "sources": [
+          0,
+          1,
+          2,
+          4,
+          5,
+          6,
+          7,
+          8
+        ],
+        "table_lines": {
+          "1": 4,
+          "4": 4
+        }
+      }
+    }
+  ]
+}

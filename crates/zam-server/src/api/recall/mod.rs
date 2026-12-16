@@ -383,7 +383,7 @@ use zam_store::{
 use super::json_body;
 use super::scope::Role;
 use super::search::targets::{ScopeReq, SearchTarget, dedup_keep_order, resolve_targets};
-use super::search::{Health, LightSearch, SOLUTION_HEADER};
+use super::search::{Health, SOLUTION_HEADER, SearchPath};
 use super::sessions::{McpOrigin, RequestSession, explicit_only, seen_session};
 use super::user_settings::{UserFlags, cached_user_flags};
 use crate::app::AppState;
@@ -1041,15 +1041,23 @@ fn pack_limited(
         while loses_kept(packed, cap, &fits) && f.degrade(short, 10) {
             f.apply(packed, picked);
         }
-        // (1″) предел снял бы обязательные строки (`keep` ≥ 2: уведомления, задачи, ответы, идеи,
+        // (1″) предел снял бы обязательные строки (уведомления, задачи, ответы, идеи,
         // первая ловушка) — у правил с конца приоритета строка L0 сокращается до пути
         // (`<путь> … n:<id>`; ТС-2 Codex sh-05, правки ревью 8b): правило остаётся на месте со
         // ссылкой, обязательная строка — тоже. Впустую не сокращается: если обязательную строку
         // не спасти и со всеми правилами до пути, шаг пропускается (повторное ревью 8b)
-        if loses_at(packed, cap, &fits, KEEP_MANDATORY)
-            && rescues_mandatory(f, packed, picked, short, cap, &fits)
-        {
-            while loses_at(packed, cap, &fits, KEEP_MANDATORY) && f.strip(short) {
+        // Отдельная попытка для первой строки состояния. Если даже со всеми ссылками
+        // снимок не влезет, это не должно отменять спасение задач и ответов.
+        for keep in [KEEP_MANDATORY, KEEP_SNAPSHOT] {
+            if keep == KEEP_SNAPSHOT && !packed.iter().any(|s| s.keep_head == Some(keep)) {
+                continue;
+            }
+            if !loses_at(packed, cap, &fits, keep)
+                || !rescues_at(f, packed, picked, short, cap, &fits, keep)
+            {
+                continue;
+            }
+            while loses_at(packed, cap, &fits, keep) && f.strip(short) {
                 f.apply(packed, picked);
             }
         }
@@ -1081,21 +1089,21 @@ fn loses_kept(packed: &[Section], cap: usize, fits: &dyn Fn(&str) -> bool) -> bo
     loses_at(packed, cap, fits, KEEP_POINTERS)
 }
 
-/// Спасёт ли шаг (1″) обязательные строки: пробная укладка со всеми правилами до пути не снимает
-/// блоков со стойкостью ≥ [`KEEP_MANDATORY`].
-fn rescues_mandatory<'c>(
+/// Пробная укладка со всеми правилами до пути не снимает блоков со стойкостью ≥ `keep`.
+fn rescues_at<'c>(
     f: &RulesFit<'c>,
     packed: &[Section],
     picked: &[Vec<&'c Cand>],
     short: &HashMap<TargetRef, RuleShort>,
     cap: usize,
     fits: &dyn Fn(&str) -> bool,
+    keep: u8,
 ) -> bool {
     let mut trial = f.clone();
     while trial.strip(short) {}
     let (mut tp, mut tk) = (packed.to_vec(), picked.to_vec());
     trial.apply(&mut tp, &mut tk);
-    !loses_at(&tp, cap, fits, KEEP_MANDATORY)
+    !loses_at(&tp, cap, fits, keep)
 }
 
 /// Снимет ли упаковка в пределе хоть один блок со стойкостью ≥ `keep`, что вошёл бы в бюджет без
@@ -3051,7 +3059,18 @@ async fn brief_search(
         "format": "json",
     });
     let area = req.area.as_deref();
-    let Some(v) = inner_search(st, p, headers, area, body, None, health, deadline).await? else {
+    let Some(v) = inner_search(
+        st,
+        p,
+        headers,
+        area,
+        body,
+        SearchPath::Standard,
+        health,
+        deadline,
+    )
+    .await?
+    else {
         return Ok((decisions, traps));
     };
     let min = st.cfg.recall.prompt_min_score;
@@ -3891,7 +3910,8 @@ async fn term_cands(
                 continue;
             }
         };
-        for t in idx.find_in_head(prompt, &spaces, chars) {
+        let inflect = chars == crate::glossary::HINT_TEXT_CHARS && st.cfg.recall.dialogue_retrieval;
+        for t in idx.find_for_prompt(prompt, &spaces, chars, inflect) {
             if out.iter().any(|c| c.tref.id == t.id) {
                 continue;
             }
@@ -3943,8 +3963,8 @@ fn search_degraded(search: &Value) -> bool {
 /// Внутренний `POST /search` подсказок (тело `body`): без сессии (показанное учитывает сам
 /// `/recall`), `area` — в `X-Zam-Area`, если его нет. Срок вышел — `None`; сбой поиска —
 /// `None` и `warnings: ["recall search failed"]`; предупреждения поиска переходят в ответ.
-/// `light` — облегчение поиска ([`LightSearch`]; только подсказки-идеи, `idea_light_search`),
-/// `None` — обычный поиск.
+/// `path` задаёт отбор для реплики и облегчённый поиск для идей,
+/// `SearchPath::Standard` — обычный поиск.
 ///
 /// `idea_light_search`: ideas::idea_light_search
 #[allow(clippy::too_many_arguments)]
@@ -3954,7 +3974,7 @@ async fn inner_search(
     headers: &HeaderMap,
     area: Option<&str>,
     body: Value,
-    light: Option<LightSearch>,
+    path: SearchPath,
     health: &mut Health<'_>,
     deadline: &mut Deadline,
 ) -> Result<Option<Value>, ApiError> {
@@ -3977,7 +3997,7 @@ async fn inner_search(
         h,
         None,
         Ok(Bytes::from(body.to_string())),
-        light,
+        path,
         Accounting::Normal,
         // векторы — не дольше остатка срока сбора за вычетом запаса на FTS и сборку ответа
         Some(deadline.at),
@@ -4719,8 +4739,19 @@ fn arrange<'c>(
             if recovery {
                 out.notices(&mut notices, &mut protocol, &mut open_line);
             }
-            if let Some(sn) = snapshot.take() {
+            if let Some(mut sn) = snapshot.take() {
+                // Пометка об автоматическом извлечении обязательна для любой строки журнала.
+                // В общем бюджете pack_sections может пропустить длинный блок и взять
+                // короткий за ним. Оплачиваем пометку вместе с заголовком при любом выборе.
+                let has_state = sn.blocks.len() > 1;
+                if has_state {
+                    sn.title.push('\n');
+                    sn.title.push_str(&sn.blocks.remove(0));
+                }
                 out.line(Some(&sn.title), sn.blocks, 0);
+                if has_state && let Some(section) = out.packed.last_mut() {
+                    section.keep_head = Some(KEEP_SNAPSHOT);
+                }
                 out.omit_last(OMIT_SNAPSHOT);
             }
         }
@@ -4752,9 +4783,11 @@ const OMIT_STALE_TASKS: Omit = ("строк о застое задач", "memory
 
 /// Стойкость к пределу вывода (ревью 8a, C1; [`Section::keep`]): обязательные строки ТС-2 —
 /// уведомления, задачи, ответы, идеи.
-const KEEP_MANDATORY: u8 = 2;
+const KEEP_MANDATORY: u8 = 3;
+/// Первая строка состояния важнее указателя на полную запись, но уступает задачам и ответам.
+const KEEP_SNAPSHOT: u8 = 2;
 /// Первая (самая новая) ловушка: шаг (2) снимает её последней — после обязательных строк.
-const KEEP_FIRST_TRAP: u8 = 3;
+const KEEP_FIRST_TRAP: u8 = 4;
 /// Строки-указатели: открытые задачи и вопросы, строки после правил (словарь, проверенные
 /// команды, карта кода) и ловушки; при снятии — с конца, то есть открытые задачи и вопросы —
 /// последними.
@@ -6050,6 +6083,98 @@ mod tests {
         assert!(long.starts_with(last.trim_end_matches('…')), "{last}");
         assert_eq!(open_tasks_text(1, &[]), "Открыто задач: 1");
         assert_eq!(OPEN_TASKS_TITLES, 3);
+    }
+
+    #[test]
+    fn snapshot_keeps_evidence_with_its_warning_under_channel_limit() {
+        let task = cand("mandatory-task");
+        let lines = Lines {
+            snapshot: Some(crate::api::snapshot::Shown {
+                title: "### snapshot".into(),
+                blocks: vec![
+                    "automatic-warning".into(),
+                    "first-evidence".into(),
+                    "tail".into(),
+                ],
+                session: "aborted".into(),
+            }),
+            open_tasks: Some("optional-pointer".repeat(32)),
+            ..Lines::default()
+        };
+        let chosen = vec![
+            (Some(SECTION_TASKS), vec![&task]),
+            (Some(SECTION_ANSWERS), Vec::new()),
+        ];
+        let (packed, _) = arrange(false, true, lines, Vec::new(), chosen);
+        let (text, _) = pack_sections(&packed, 10_000, &str::len, &|s| s.len() <= 400);
+        assert!(text.contains("mandatory-task"), "{text}");
+        assert!(text.contains("automatic-warning\nfirst-evidence"), "{text}");
+        assert!(!text.contains("optional-pointer"), "{text}");
+        let snap = packed
+            .iter()
+            .find(|s| s.keep_head == Some(KEEP_SNAPSHOT))
+            .unwrap();
+        let only = std::slice::from_ref(snap);
+        for cap in 0..100 {
+            let (text, _) = pack_sections(only, cap, &str::len, &|_| true);
+            if text.contains("tail") || text.contains("first-evidence") {
+                assert!(text.contains("automatic-warning"), "{cap} {text}");
+            }
+        }
+    }
+
+    #[test]
+    fn snapshot_under_pressure_preserves_task_and_rule_reference() {
+        let rule = rule_node("policy", None, 1000);
+        let rc = rule_cand(&rule, "policy", "rules");
+        let task = cand("mandatory-task");
+        let short = HashMap::from([(
+            node_ref(&rule),
+            RuleShort {
+                rank: 0,
+                l0: format!("{}{}", "rule summary ".repeat(21), rc.reference),
+                bare: rule_bare_block(&rule, "policy"),
+                cut: false,
+                l1_tokens: 300,
+            },
+        )]);
+        let assemble = |size| {
+            let lines = Lines {
+                snapshot: Some(crate::api::snapshot::Shown {
+                    title: "### snapshot".into(),
+                    blocks: vec!["automatic-warning".into(), "evidence".repeat(size)],
+                    session: "aborted".into(),
+                }),
+                ..Lines::default()
+            };
+            let chosen = vec![
+                (Some(SECTION_TASKS), vec![&task]),
+                (Some(SECTION_ANSWERS), Vec::new()),
+                (Some(SECTION_RULES), vec![&rc]),
+            ];
+            let (mut packed, mut picked) = arrange(false, true, lines, Vec::new(), chosen);
+            let limit = OutputLimit {
+                unit: LimitUnit::Bytes,
+                max: 640,
+            };
+            let (text, _) = pack_limited(
+                &mut packed,
+                &mut picked,
+                &short,
+                [0, 0],
+                10_000,
+                Some(limit),
+            );
+            assert!(limit.fits(&text), "{text}");
+            assert!(text.contains("mandatory-task"), "{text}");
+            assert!(text.contains(&rc.reference), "{text}");
+            text
+        };
+        let fits = assemble(36);
+        assert!(fits.contains("automatic-warning\nevidence"), "{fits}");
+        let too_large = assemble(200);
+        assert!(!too_large.contains("automatic-warning"));
+        assert!(too_large.contains("rule summary"), "{too_large}");
     }
 
     /// M6.6 §4.2: строка открытых задач — сразу за задачами (до строки плана), всегда с

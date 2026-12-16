@@ -133,7 +133,7 @@ pub(super) async fn requester_db(
 }
 
 /// Пользователь запроса (у администратора — `X-Zam-User`) и его база.
-async fn requester(
+pub(super) async fn requester(
     st: &AppState,
     p: &Principal,
     headers: &HeaderMap,

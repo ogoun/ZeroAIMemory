@@ -28,7 +28,7 @@ use super::{
     prompt_min_score, seen_key, shown, solution_space,
 };
 use crate::api::search::targets::SearchTarget;
-use crate::api::search::{Health, LightSearch};
+use crate::api::search::{Health, LightSearch, SearchPath};
 use crate::api::sessions::RequestSession;
 use crate::api::user_settings::{UserFlags, ideas_mode};
 use crate::app::AppState;
@@ -788,7 +788,17 @@ async fn review_similar(
         return Ok(None);
     }
     let area = req.area.as_deref();
-    let Some(v) = inner_search(st, p, headers, area, body, Some(light), health, deadline).await?
+    let Some(v) = inner_search(
+        st,
+        p,
+        headers,
+        area,
+        body,
+        SearchPath::Ideas(light),
+        health,
+        deadline,
+    )
+    .await?
     else {
         return Ok(None);
     };
@@ -1595,7 +1605,8 @@ async fn search_prompt_ideas(
     let light = light.filter(|_| !TEST_IDEA_LIGHT_OFF.load(std::sync::atomic::Ordering::Relaxed));
     #[cfg(feature = "test-hooks")]
     let search_t = std::time::Instant::now();
-    let found = inner_search(st, p, headers, area, body, light, health, d).await?;
+    let path = light.map_or(SearchPath::Standard, SearchPath::Ideas);
+    let found = inner_search(st, p, headers, area, body, path, health, d).await?;
     #[cfg(feature = "test-hooks")]
     if let Ok(mut times) = TEST_IDEA_SEARCH_TIMES.lock() {
         let stages = found.as_ref().map_or(Value::Null, |v| v["timings"].clone());

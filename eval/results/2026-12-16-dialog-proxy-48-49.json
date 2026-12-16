@@ -1,0 +1,1872 @@
+{
+  "synthetic": true,
+  "setup_excluded": true,
+  "provider_calls": 0,
+  "unit": "tokenized_message_json",
+  "remote_blocks": false,
+  "before": "36f1b762c07a79fcc8eb6133ea304568e253c6e289fb334dac3ee83affc3b918",
+  "after": "95829e2eb49515fe41a1c69082a0e547915e1cb4185316056c13bf3ae65d2789",
+  "tokenizer": "0997f410c57a1f4e53b09e4be8f4a172d90edd9564368fb0847030937229b9f3",
+  "corpus": "8c5552047bee4653c23afac5b3ea830410fc57c4d82b129dd6f48ea671b60ec4",
+  "driver": "1c68a9cac778638ab4668003a2b5b98b979f595af4412a1cd53652c82772f56e",
+  "controls": {
+    "input": {
+      "before": {
+        "probes": 7,
+        "failed": [
+          {
+            "scene": "catalog",
+            "turn": 4,
+            "sources": [
+              0,
+              2,
+              3
+            ],
+            "missing": [],
+            "extra": [
+              2,
+              3
+            ],
+            "missing_answers": []
+          },
+          {
+            "scene": "catalog",
+            "turn": 5,
+            "sources": [
+              0,
+              1,
+              2,
+              3
+            ],
+            "missing": [],
+            "extra": [
+              2,
+              3
+            ],
+            "missing_answers": []
+          },
+          {
+            "scene": "note",
+            "turn": 3,
+            "sources": [
+              0,
+              1
+            ],
+            "missing": [],
+            "extra": [
+              1
+            ],
+            "missing_answers": []
+          },
+          {
+            "scene": "note",
+            "turn": 5,
+            "sources": [
+              0,
+              1,
+              3,
+              4
+            ],
+            "missing": [],
+            "extra": [
+              1
+            ],
+            "missing_answers": []
+          }
+        ]
+      },
+      "after": {
+        "probes": 7,
+        "failed": []
+      }
+    },
+    "messages": {
+      "before": {
+        "probes": 7,
+        "failed": [
+          {
+            "scene": "catalog",
+            "turn": 4,
+            "sources": [
+              0,
+              2,
+              3
+            ],
+            "missing": [],
+            "extra": [
+              2,
+              3
+            ],
+            "missing_answers": []
+          },
+          {
+            "scene": "catalog",
+            "turn": 5,
+            "sources": [
+              0,
+              1,
+              2,
+              3
+            ],
+            "missing": [],
+            "extra": [
+              2,
+              3
+            ],
+            "missing_answers": []
+          },
+          {
+            "scene": "note",
+            "turn": 3,
+            "sources": [
+              0,
+              1
+            ],
+            "missing": [],
+            "extra": [
+              1
+            ],
+            "missing_answers": []
+          },
+          {
+            "scene": "note",
+            "turn": 5,
+            "sources": [
+              0,
+              1,
+              3,
+              4
+            ],
+            "missing": [],
+            "extra": [
+              1
+            ],
+            "missing_answers": []
+          }
+        ]
+      },
+      "after": {
+        "probes": 7,
+        "failed": []
+      }
+    }
+  },
+  "fields": {
+    "input": {
+      "before": {
+        "totals": {
+          "raw": {
+            "tokens": 314536,
+            "last": 29714,
+            "fifo2": 29714,
+            "anchored2": 29714,
+            "block128_last": 37416,
+            "block128_fifo2": 37416,
+            "block128_anchored2": 37416,
+            "turns": 111,
+            "packets": 0
+          },
+          "sent": {
+            "tokens": 59614,
+            "last": 40961,
+            "fifo2": 36669,
+            "anchored2": 40007,
+            "block128_last": 46942,
+            "block128_fifo2": 43230,
+            "block128_anchored2": 46430,
+            "turns": 111,
+            "packets": 18
+          }
+        },
+        "phases": {
+          "write": {
+            "raw": {
+              "tokens": 112564,
+              "last": 15885,
+              "fifo2": 15885,
+              "anchored2": 15885,
+              "block128_last": 18740,
+              "block128_fifo2": 18740,
+              "block128_anchored2": 18740,
+              "turns": 43,
+              "packets": 0
+            },
+            "sent": {
+              "tokens": 26403,
+              "last": 19430,
+              "fifo2": 18626,
+              "anchored2": 19296,
+              "block128_last": 22179,
+              "block128_fifo2": 21539,
+              "block128_anchored2": 22051,
+              "turns": 43,
+              "packets": 7
+            }
+          },
+          "detour": {
+            "raw": {
+              "tokens": 14027,
+              "last": 507,
+              "fifo2": 507,
+              "anchored2": 507,
+              "block128_last": 1355,
+              "block128_fifo2": 1355,
+              "block128_anchored2": 1355,
+              "turns": 12,
+              "packets": 0
+            },
+            "sent": {
+              "tokens": 430,
+              "last": 334,
+              "fifo2": 334,
+              "anchored2": 334,
+              "block128_last": 430,
+              "block128_fifo2": 430,
+              "block128_anchored2": 430,
+              "turns": 12,
+              "packets": 0
+            }
+          },
+          "return": {
+            "raw": {
+              "tokens": 24102,
+              "last": 10579,
+              "fifo2": 10579,
+              "anchored2": 10579,
+              "block128_last": 11302,
+              "block128_fifo2": 11302,
+              "block128_anchored2": 11302,
+              "turns": 9,
+              "packets": 0
+            },
+            "sent": {
+              "tokens": 11781,
+              "last": 11718,
+              "fifo2": 10972,
+              "anchored2": 10898,
+              "block128_last": 11781,
+              "block128_fifo2": 11397,
+              "block128_anchored2": 11397,
+              "turns": 9,
+              "packets": 2
+            }
+          },
+          "probe": {
+            "raw": {
+              "tokens": 163843,
+              "last": 2743,
+              "fifo2": 2743,
+              "anchored2": 2743,
+              "block128_last": 6019,
+              "block128_fifo2": 6019,
+              "block128_anchored2": 6019,
+              "turns": 47,
+              "packets": 0
+            },
+            "sent": {
+              "tokens": 21000,
+              "last": 9479,
+              "fifo2": 6737,
+              "anchored2": 9479,
+              "block128_last": 12552,
+              "block128_fifo2": 9864,
+              "block128_anchored2": 12552,
+              "turns": 47,
+              "packets": 9
+            }
+          }
+        },
+        "peaks": {
+          "festival": {
+            "turn": 16,
+            "phase": "probe",
+            "excess": 581,
+            "raw": 68,
+            "sent": 649,
+            "previous": [
+              "15:1:0:1.0.47.81:2:4.0.47.81:5:6:7:8:9:10:11:12:13:14",
+              "-"
+            ],
+            "current": [
+              "16:1:0:1.0.47.81:2",
+              "3,4.0.47.81,5+5,6,7+7,8,9+11,10+4,11,12+3,13,14+8,15+5"
+            ]
+          },
+          "transfer": {
+            "turn": 13,
+            "phase": "write",
+            "excess": 536,
+            "raw": 61,
+            "sent": 597,
+            "previous": [
+              "12:1:0:10:11",
+              "-"
+            ],
+            "current": [
+              "13:1:0:1.0.64.91:2:4.0.64.91:5:6:7:8:9:10:11:12",
+              "-"
+            ]
+          },
+          "migration": {
+            "turn": 9,
+            "phase": "write",
+            "excess": 186,
+            "raw": 50,
+            "sent": 236,
+            "previous": [
+              "8:1:0:7",
+              "-"
+            ],
+            "current": [
+              "9:1:0:1.0.37.101:2:7:8.0.37.101",
+              "-"
+            ]
+          },
+          "detour4": {
+            "turn": 6,
+            "phase": "return",
+            "excess": 73,
+            "raw": 52,
+            "sent": 125,
+            "previous": [
+              "5:1",
+              "-"
+            ],
+            "current": [
+              "6:1:0:1",
+              "-"
+            ]
+          },
+          "roster": {
+            "turn": 11,
+            "phase": "probe",
+            "excess": 403,
+            "raw": 60,
+            "sent": 463,
+            "previous": [
+              "10:1:0:1.0.62.101:2",
+              "3,4.0.62.101,5,6+7,7,8+11,9+5"
+            ],
+            "current": [
+              "11:1:0:1.0.62.101:2:4.0.62.101:5",
+              "6,7,8+11,9,10+8"
+            ]
+          },
+          "freight": {
+            "turn": 8,
+            "phase": "probe",
+            "excess": 233,
+            "raw": 62,
+            "sent": 295,
+            "previous": [
+              "7:1:0:1.0.53.81:4.0.53.81:6",
+              "-"
+            ],
+            "current": [
+              "8:1:0:1.0.53.81:2:4.0.53.81:5:6:7",
+              "-"
+            ]
+          },
+          "venue": {
+            "turn": 11,
+            "phase": "probe",
+            "excess": 317,
+            "raw": 68,
+            "sent": 385,
+            "previous": [
+              "10:1:0:1.0.28.81:2:4.0.28.81:5",
+              "6,7,8,9"
+            ],
+            "current": [
+              "11:1:0:1.0.28.81:2:4.0.28.81:5:6:7:8:9:10",
+              "-"
+            ]
+          },
+          "edition": {
+            "turn": 8,
+            "phase": "probe",
+            "excess": 300,
+            "raw": 50,
+            "sent": 350,
+            "previous": [
+              "7:1:0:1.0.47.74.113:2:4.0.47.74.113:5:6",
+              "-"
+            ],
+            "current": [
+              "8:1:0:1.0.47.113:2:4.0.47.113:5:6:7",
+              "-"
+            ]
+          },
+          "permits": {
+            "turn": 8,
+            "phase": "probe",
+            "excess": 344,
+            "raw": 59,
+            "sent": 403,
+            "previous": [
+              "7:1:0:1.0.36.63.97:2:4.0.36.63.97:5:6",
+              "-"
+            ],
+            "current": [
+              "8:1:0:1.0.63.97:2:4.0.63.97:5:6:7",
+              "-"
+            ]
+          }
+        },
+        "sha256": "b838a2b9a54fce124ca5aee2de8dd0a4621629741d351af143420b58b32e0340"
+      },
+      "after": {
+        "totals": {
+          "raw": {
+            "tokens": 314536,
+            "last": 29714,
+            "fifo2": 29714,
+            "anchored2": 29714,
+            "block128_last": 37416,
+            "block128_fifo2": 37416,
+            "block128_anchored2": 37416,
+            "turns": 111,
+            "packets": 0
+          },
+          "sent": {
+            "tokens": 59657,
+            "last": 39684,
+            "fifo2": 35381,
+            "anchored2": 38730,
+            "block128_last": 45705,
+            "block128_fifo2": 41993,
+            "block128_anchored2": 45193,
+            "turns": 111,
+            "packets": 13
+          }
+        },
+        "phases": {
+          "write": {
+            "raw": {
+              "tokens": 112564,
+              "last": 15885,
+              "fifo2": 15885,
+              "anchored2": 15885,
+              "block128_last": 18740,
+              "block128_fifo2": 18740,
+              "block128_anchored2": 18740,
+              "turns": 43,
+              "packets": 0
+            },
+            "sent": {
+              "tokens": 26363,
+              "last": 19347,
+              "fifo2": 18588,
+              "anchored2": 19213,
+              "block128_last": 22011,
+              "block128_fifo2": 21371,
+              "block128_anchored2": 21883,
+              "turns": 43,
+              "packets": 6
+            }
+          },
+          "detour": {
+            "raw": {
+              "tokens": 14027,
+              "last": 507,
+              "fifo2": 507,
+              "anchored2": 507,
+              "block128_last": 1355,
+              "block128_fifo2": 1355,
+              "block128_anchored2": 1355,
+              "turns": 12,
+              "packets": 0
+            },
+            "sent": {
+              "tokens": 430,
+              "last": 334,
+              "fifo2": 334,
+              "anchored2": 334,
+              "block128_last": 430,
+              "block128_fifo2": 430,
+              "block128_anchored2": 430,
+              "turns": 12,
+              "packets": 0
+            }
+          },
+          "return": {
+            "raw": {
+              "tokens": 24102,
+              "last": 10579,
+              "fifo2": 10579,
+              "anchored2": 10579,
+              "block128_last": 11302,
+              "block128_fifo2": 11302,
+              "block128_anchored2": 11302,
+              "turns": 9,
+              "packets": 0
+            },
+            "sent": {
+              "tokens": 11667,
+              "last": 11604,
+              "fifo2": 10858,
+              "anchored2": 10784,
+              "block128_last": 11667,
+              "block128_fifo2": 11283,
+              "block128_anchored2": 11283,
+              "turns": 9,
+              "packets": 0
+            }
+          },
+          "probe": {
+            "raw": {
+              "tokens": 163843,
+              "last": 2743,
+              "fifo2": 2743,
+              "anchored2": 2743,
+              "block128_last": 6019,
+              "block128_fifo2": 6019,
+              "block128_anchored2": 6019,
+              "turns": 47,
+              "packets": 0
+            },
+            "sent": {
+              "tokens": 21197,
+              "last": 8399,
+              "fifo2": 5601,
+              "anchored2": 8399,
+              "block128_last": 11597,
+              "block128_fifo2": 8909,
+              "block128_anchored2": 11597,
+              "turns": 47,
+              "packets": 7
+            }
+          }
+        },
+        "peaks": {
+          "festival": {
+            "turn": 14,
+            "phase": "probe",
+            "excess": 424,
+            "raw": 68,
+            "sent": 492,
+            "previous": [
+              "13:1:0:1.0.47.81:2:4.0.47.81:5:6",
+              "7,8,9+11,10+4,11,12"
+            ],
+            "current": [
+              "14:1:0:1.0.47.81:2:4.0.47.81:5:6:7:8:9:10:11:12:13",
+              "-"
+            ]
+          },
+          "transfer": {
+            "turn": 13,
+            "phase": "write",
+            "excess": 536,
+            "raw": 61,
+            "sent": 597,
+            "previous": [
+              "12:1:0:10:11",
+              "-"
+            ],
+            "current": [
+              "13:1:0:1.0.64.91:2:4.0.64.91:5:6:7:8:9:10:11:12",
+              "-"
+            ]
+          },
+          "migration": {
+            "turn": 9,
+            "phase": "write",
+            "excess": 186,
+            "raw": 50,
+            "sent": 236,
+            "previous": [
+              "8:1:0:7",
+              "-"
+            ],
+            "current": [
+              "9:1:0:1.0.37.101:2:7:8.0.37.101",
+              "-"
+            ]
+          },
+          "detour4": {
+            "turn": 6,
+            "phase": "return",
+            "excess": 73,
+            "raw": 52,
+            "sent": 125,
+            "previous": [
+              "5:1",
+              "-"
+            ],
+            "current": [
+              "6:1:0:1",
+              "-"
+            ]
+          },
+          "roster": {
+            "turn": 12,
+            "phase": "probe",
+            "excess": 379,
+            "raw": 67,
+            "sent": 446,
+            "previous": [
+              "11:1:0:1.0.62.101:2:4.0.62.101:5",
+              "6,7,8+11,9,10+8"
+            ],
+            "current": [
+              "12:1:0:1.0.62.101:2:4.0.62.101:5:6:7:8:9:10:11",
+              "-"
+            ]
+          },
+          "freight": {
+            "turn": 8,
+            "phase": "probe",
+            "excess": 233,
+            "raw": 62,
+            "sent": 295,
+            "previous": [
+              "7:1:0:1.0.53.81:4.0.53.81:6",
+              "-"
+            ],
+            "current": [
+              "8:1:0:1.0.53.81:2:4.0.53.81:5:6:7",
+              "-"
+            ]
+          },
+          "venue": {
+            "turn": 11,
+            "phase": "probe",
+            "excess": 317,
+            "raw": 68,
+            "sent": 385,
+            "previous": [
+              "10:1:0:1.0.28.81:2:4.0.28.81:5",
+              "6,7,8,9"
+            ],
+            "current": [
+              "11:1:0:1.0.28.81:2:4.0.28.81:5:6:7:8:9:10",
+              "-"
+            ]
+          },
+          "edition": {
+            "turn": 8,
+            "phase": "probe",
+            "excess": 300,
+            "raw": 50,
+            "sent": 350,
+            "previous": [
+              "7:1:0:1.0.47.74.113:2:4.0.47.74.113:5:6",
+              "-"
+            ],
+            "current": [
+              "8:1:0:1.0.47.113:2:4.0.47.113:5:6:7",
+              "-"
+            ]
+          },
+          "permits": {
+            "turn": 8,
+            "phase": "probe",
+            "excess": 344,
+            "raw": 59,
+            "sent": 403,
+            "previous": [
+              "7:1:0:1.0.36.63.97:2:4.0.36.63.97:5:6",
+              "-"
+            ],
+            "current": [
+              "8:1:0:1.0.63.97:2:4.0.63.97:5:6:7",
+              "-"
+            ]
+          }
+        },
+        "sha256": "5da19a2c0ff55ae53c19277f9f9df0782e17baf9f54cf8628a2cd37e198f76a5"
+      },
+      "changes": [
+        {
+          "scene": "festival",
+          "before": {
+            "turn": 4,
+            "phase": "return",
+            "sources": {
+              "0": [],
+              "1": [
+                0,
+                47,
+                81
+              ],
+              "2": [],
+              "3": []
+            },
+            "packet": "3",
+            "sha256": "7341a54396dcb3b0165eed22114c4ac0f117db4ea8d1917918a19f1ae713cdd0"
+          },
+          "after": {
+            "turn": 4,
+            "phase": "return",
+            "sources": {
+              "0": [],
+              "1": [
+                0,
+                47,
+                81
+              ],
+              "2": []
+            },
+            "packet": "-",
+            "sha256": "ad94aa0a55fa4b867496f9b8498c827a7746a3d9d09c323a4216ae518a8fc6a7"
+          }
+        },
+        {
+          "scene": "festival",
+          "before": {
+            "turn": 6,
+            "phase": "write",
+            "sources": {
+              "0": [],
+              "1": [
+                0,
+                47,
+                81
+              ],
+              "2": [],
+              "3": [],
+              "4": [
+                0,
+                47,
+                81
+              ],
+              "5": []
+            },
+            "packet": "3,4.0.47.81,5+5",
+            "sha256": "4674cebbf79706c7ca91d14a728bdbc430e3c2eb9a560cd3998da67fbdf99444"
+          },
+          "after": {
+            "turn": 6,
+            "phase": "write",
+            "sources": {
+              "0": [],
+              "1": [
+                0,
+                47,
+                81
+              ],
+              "2": [],
+              "4": [
+                0,
+                47,
+                81
+              ],
+              "5": []
+            },
+            "packet": "-",
+            "sha256": "e130626031e4adb6dd6da61aec1d660d884fe487e4bc558a5fabc6cc64bda620"
+          }
+        },
+        {
+          "scene": "festival",
+          "before": {
+            "turn": 9,
+            "phase": "probe",
+            "sources": {
+              "0": [],
+              "1": [
+                0,
+                47,
+                81
+              ],
+              "2": [],
+              "3": [],
+              "4": [
+                0,
+                47,
+                81
+              ],
+              "5": [],
+              "6": [],
+              "7": [],
+              "8": []
+            },
+            "packet": "3,4.0.47.81,5,6,7,8",
+            "sha256": "98fa48bea4e7cbbc708d444cf8364d411f57ca0b6b9e10ad21c92c69ba8e00ec"
+          },
+          "after": {
+            "turn": 9,
+            "phase": "probe",
+            "sources": {
+              "0": [],
+              "1": [
+                0,
+                47,
+                81
+              ],
+              "2": [],
+              "4": [
+                0,
+                47,
+                81
+              ],
+              "5": [],
+              "6": [],
+              "7": [],
+              "8": []
+            },
+            "packet": "5,6,7,8",
+            "sha256": "6a385c9aa24da641d40af8383715e7a5183e98835627b884aa9474c4dc28e393"
+          }
+        },
+        {
+          "scene": "festival",
+          "before": {
+            "turn": 16,
+            "phase": "probe",
+            "sources": {
+              "0": [],
+              "1": [
+                0,
+                47,
+                81
+              ],
+              "2": [],
+              "3": [],
+              "4": [
+                0,
+                47,
+                81
+              ],
+              "5": [],
+              "6": [],
+              "7": [],
+              "8": [],
+              "9": [],
+              "10": [],
+              "11": [],
+              "12": [],
+              "13": [],
+              "14": [],
+              "15": []
+            },
+            "packet": "3,4.0.47.81,5+5,6,7+7,8,9+11,10+4,11,12+3,13,14+8,15+5",
+            "sha256": "f25a4468aae3de562c9a10945e2e1e0bdf7988bed4e44261a8eb0379240aecea"
+          },
+          "after": {
+            "turn": 16,
+            "phase": "probe",
+            "sources": {
+              "0": [],
+              "1": [
+                0,
+                47,
+                81
+              ],
+              "2": [],
+              "4": [
+                0,
+                47,
+                81
+              ],
+              "5": [],
+              "6": [],
+              "7": [],
+              "8": [],
+              "9": [],
+              "10": [],
+              "11": [],
+              "12": [],
+              "13": [],
+              "14": [],
+              "15": []
+            },
+            "packet": "-",
+            "sha256": "8bb21b2286ddae5a6d9c8f594f164389e44e9932cd48cd78c1411770c9f4b6fa"
+          }
+        },
+        {
+          "scene": "roster",
+          "before": {
+            "turn": 4,
+            "phase": "return",
+            "sources": {
+              "0": [],
+              "1": [
+                0,
+                62,
+                101
+              ],
+              "2": [],
+              "3": []
+            },
+            "packet": "3",
+            "sha256": "f37df4fbe65b26ecdf8804b79cc911d21556bdd34e99c813cefa158ee67d0cef"
+          },
+          "after": {
+            "turn": 4,
+            "phase": "return",
+            "sources": {
+              "0": [],
+              "1": [
+                0,
+                62,
+                101
+              ],
+              "2": []
+            },
+            "packet": "-",
+            "sha256": "f1602374ba53a42f11ba3da3e3f75e050801613400e4a76bf14909821c1e6ebc"
+          }
+        },
+        {
+          "scene": "roster",
+          "before": {
+            "turn": 5,
+            "phase": "write",
+            "sources": {
+              "0": [],
+              "1": [
+                0,
+                62,
+                101
+              ],
+              "2": [],
+              "3": [],
+              "4": [
+                0,
+                62,
+                101
+              ]
+            },
+            "packet": "3,4.0.62.101+8",
+            "sha256": "c6388d08da43e88f89e173992484fe38ab81101e33e7800eef43e901c9c78127"
+          },
+          "after": {
+            "turn": 5,
+            "phase": "write",
+            "sources": {
+              "0": [],
+              "1": [
+                0,
+                62,
+                101
+              ],
+              "2": [],
+              "4": [
+                0,
+                62,
+                101
+              ]
+            },
+            "packet": "4.0.62.101+8",
+            "sha256": "3af1196121841564eaf37836e4adc16fa76e794bf913f565da2e129cddeb8e7f"
+          }
+        },
+        {
+          "scene": "roster",
+          "before": {
+            "turn": 10,
+            "phase": "probe",
+            "sources": {
+              "0": [],
+              "1": [
+                0,
+                62,
+                101
+              ],
+              "2": [],
+              "3": [],
+              "4": [
+                0,
+                62,
+                101
+              ],
+              "5": [],
+              "6": [],
+              "7": [],
+              "8": [],
+              "9": []
+            },
+            "packet": "3,4.0.62.101,5,6+7,7,8+11,9+5",
+            "sha256": "9b5157becf1a84e2e5ac35a616f1ae74fcf6a3f582f01fe7cb02615c6f0d396e"
+          },
+          "after": {
+            "turn": 10,
+            "phase": "probe",
+            "sources": {
+              "0": [],
+              "1": [
+                0,
+                62,
+                101
+              ],
+              "2": [],
+              "4": [
+                0,
+                62,
+                101
+              ],
+              "5": [],
+              "6": [],
+              "7": [],
+              "8": [],
+              "9": []
+            },
+            "packet": "-",
+            "sha256": "0a262326d4120595982245eb79a60c2b9d0a9371135662e26bbd90bb59cfd93a"
+          }
+        }
+      ]
+    },
+    "messages": {
+      "before": {
+        "totals": {
+          "raw": {
+            "tokens": 307400,
+            "last": 28826,
+            "fifo2": 28826,
+            "anchored2": 28826,
+            "block128_last": 35656,
+            "block128_fifo2": 35656,
+            "block128_anchored2": 35656,
+            "turns": 111,
+            "packets": 0
+          },
+          "sent": {
+            "tokens": 54996,
+            "last": 38897,
+            "fifo2": 35169,
+            "anchored2": 38077,
+            "block128_last": 43860,
+            "block128_fifo2": 40788,
+            "block128_anchored2": 43604,
+            "turns": 111,
+            "packets": 18
+          }
+        },
+        "phases": {
+          "write": {
+            "raw": {
+              "tokens": 110372,
+              "last": 15541,
+              "fifo2": 15541,
+              "anchored2": 15541,
+              "block128_last": 17700,
+              "block128_fifo2": 17700,
+              "block128_anchored2": 17700,
+              "turns": 43,
+              "packets": 0
+            },
+            "sent": {
+              "tokens": 24708,
+              "last": 18651,
+              "fifo2": 17967,
+              "anchored2": 18539,
+              "block128_last": 20996,
+              "block128_fifo2": 20356,
+              "block128_anchored2": 20996,
+              "turns": 43,
+              "packets": 7
+            }
+          },
+          "detour": {
+            "raw": {
+              "tokens": 13627,
+              "last": 411,
+              "fifo2": 411,
+              "anchored2": 411,
+              "block128_last": 1083,
+              "block128_fifo2": 1083,
+              "block128_anchored2": 1083,
+              "turns": 12,
+              "packets": 0
+            },
+            "sent": {
+              "tokens": 334,
+              "last": 262,
+              "fifo2": 262,
+              "anchored2": 262,
+              "block128_last": 334,
+              "block128_fifo2": 334,
+              "block128_anchored2": 334,
+              "turns": 12,
+              "packets": 0
+            }
+          },
+          "return": {
+            "raw": {
+              "tokens": 23726,
+              "last": 10507,
+              "fifo2": 10507,
+              "anchored2": 10507,
+              "block128_last": 11182,
+              "block128_fifo2": 11182,
+              "block128_anchored2": 11182,
+              "turns": 9,
+              "packets": 0
+            },
+            "sent": {
+              "tokens": 11547,
+              "last": 11502,
+              "fifo2": 10854,
+              "anchored2": 10794,
+              "block128_last": 11547,
+              "block128_fifo2": 11291,
+              "block128_anchored2": 11291,
+              "turns": 9,
+              "packets": 2
+            }
+          },
+          "probe": {
+            "raw": {
+              "tokens": 159675,
+              "last": 2367,
+              "fifo2": 2367,
+              "anchored2": 2367,
+              "block128_last": 5691,
+              "block128_fifo2": 5691,
+              "block128_anchored2": 5691,
+              "turns": 47,
+              "packets": 0
+            },
+            "sent": {
+              "tokens": 18407,
+              "last": 8482,
+              "fifo2": 6086,
+              "anchored2": 8482,
+              "block128_last": 10983,
+              "block128_fifo2": 8807,
+              "block128_anchored2": 10983,
+              "turns": 47,
+              "packets": 9
+            }
+          }
+        },
+        "peaks": {
+          "festival": {
+            "turn": 16,
+            "phase": "probe",
+            "excess": 582,
+            "raw": 60,
+            "sent": 642,
+            "previous": [
+              "15:1:0:1.0.47.81:2:4.0.47.81:5:6:7:8:9:10:11:12:13:14",
+              "-"
+            ],
+            "current": [
+              "16:1:0:1.0.47.81:2",
+              "3,4.0.47.81,5+5,6,7+7,8,9+11,10+4,11,12+3,13,14+8,15+5"
+            ]
+          },
+          "transfer": {
+            "turn": 13,
+            "phase": "write",
+            "excess": 450,
+            "raw": 53,
+            "sent": 503,
+            "previous": [
+              "12:1:0:10:11",
+              "-"
+            ],
+            "current": [
+              "13:1:0:1.0.64.91:2:4.0.64.91:5:6:7:8:9:10:11:12",
+              "-"
+            ]
+          },
+          "migration": {
+            "turn": 9,
+            "phase": "write",
+            "excess": 156,
+            "raw": 42,
+            "sent": 198,
+            "previous": [
+              "8:1:0:7",
+              "-"
+            ],
+            "current": [
+              "9:1:0:1.0.37.101:2:7:8.0.37.101",
+              "-"
+            ]
+          },
+          "detour4": {
+            "turn": 6,
+            "phase": "return",
+            "excess": 59,
+            "raw": 44,
+            "sent": 103,
+            "previous": [
+              "5:1",
+              "-"
+            ],
+            "current": [
+              "6:1:0:1",
+              "-"
+            ]
+          },
+          "roster": {
+            "turn": 11,
+            "phase": "probe",
+            "excess": 388,
+            "raw": 52,
+            "sent": 440,
+            "previous": [
+              "10:1:0:1.0.62.101:2",
+              "3,4.0.62.101,5,6+7,7,8+11,9+5"
+            ],
+            "current": [
+              "11:1:0:1.0.62.101:2:4.0.62.101:5",
+              "6,7,8+11,9,10+8"
+            ]
+          },
+          "freight": {
+            "turn": 8,
+            "phase": "probe",
+            "excess": 195,
+            "raw": 54,
+            "sent": 249,
+            "previous": [
+              "7:1:0:1.0.53.81:4.0.53.81:6",
+              "-"
+            ],
+            "current": [
+              "8:1:0:1.0.53.81:2:4.0.53.81:5:6:7",
+              "-"
+            ]
+          },
+          "venue": {
+            "turn": 11,
+            "phase": "probe",
+            "excess": 279,
+            "raw": 60,
+            "sent": 339,
+            "previous": [
+              "10:1:0:1.0.28.81:2:4.0.28.81:5",
+              "6,7,8,9"
+            ],
+            "current": [
+              "11:1:0:1.0.28.81:2:4.0.28.81:5:6:7:8:9:10",
+              "-"
+            ]
+          },
+          "edition": {
+            "turn": 8,
+            "phase": "probe",
+            "excess": 254,
+            "raw": 42,
+            "sent": 296,
+            "previous": [
+              "7:1:0:1.0.47.74.113:2:4.0.47.74.113:5:6",
+              "-"
+            ],
+            "current": [
+              "8:1:0:1.0.47.113:2:4.0.47.113:5:6:7",
+              "-"
+            ]
+          },
+          "permits": {
+            "turn": 8,
+            "phase": "probe",
+            "excess": 298,
+            "raw": 51,
+            "sent": 349,
+            "previous": [
+              "7:1:0:1.0.36.63.97:2:4.0.36.63.97:5:6",
+              "-"
+            ],
+            "current": [
+              "8:1:0:1.0.63.97:2:4.0.63.97:5:6:7",
+              "-"
+            ]
+          }
+        },
+        "sha256": "2bcd62057bfec892ebcefb5c1a5c496adc9c7fed1c0ac33599b847d448817890"
+      },
+      "after": {
+        "totals": {
+          "raw": {
+            "tokens": 307400,
+            "last": 28826,
+            "fifo2": 28826,
+            "anchored2": 28826,
+            "block128_last": 35656,
+            "block128_fifo2": 35656,
+            "block128_anchored2": 35656,
+            "turns": 111,
+            "packets": 0
+          },
+          "sent": {
+            "tokens": 54876,
+            "last": 37635,
+            "fifo2": 33896,
+            "anchored2": 36815,
+            "block128_last": 42716,
+            "block128_fifo2": 39516,
+            "block128_anchored2": 42460,
+            "turns": 111,
+            "packets": 13
+          }
+        },
+        "phases": {
+          "write": {
+            "raw": {
+              "tokens": 110372,
+              "last": 15541,
+              "fifo2": 15541,
+              "anchored2": 15541,
+              "block128_last": 17700,
+              "block128_fifo2": 17700,
+              "block128_anchored2": 17700,
+              "turns": 43,
+              "packets": 0
+            },
+            "sent": {
+              "tokens": 24653,
+              "last": 18567,
+              "fifo2": 17928,
+              "anchored2": 18455,
+              "block128_last": 20941,
+              "block128_fifo2": 20301,
+              "block128_anchored2": 20941,
+              "turns": 43,
+              "packets": 6
+            }
+          },
+          "detour": {
+            "raw": {
+              "tokens": 13627,
+              "last": 411,
+              "fifo2": 411,
+              "anchored2": 411,
+              "block128_last": 1083,
+              "block128_fifo2": 1083,
+              "block128_anchored2": 1083,
+              "turns": 12,
+              "packets": 0
+            },
+            "sent": {
+              "tokens": 334,
+              "last": 262,
+              "fifo2": 262,
+              "anchored2": 262,
+              "block128_last": 334,
+              "block128_fifo2": 334,
+              "block128_anchored2": 334,
+              "turns": 12,
+              "packets": 0
+            }
+          },
+          "return": {
+            "raw": {
+              "tokens": 23726,
+              "last": 10507,
+              "fifo2": 10507,
+              "anchored2": 10507,
+              "block128_last": 11182,
+              "block128_fifo2": 11182,
+              "block128_anchored2": 11182,
+              "turns": 9,
+              "packets": 0
+            },
+            "sent": {
+              "tokens": 11435,
+              "last": 11390,
+              "fifo2": 10742,
+              "anchored2": 10682,
+              "block128_last": 11435,
+              "block128_fifo2": 11179,
+              "block128_anchored2": 11179,
+              "turns": 9,
+              "packets": 0
+            }
+          },
+          "probe": {
+            "raw": {
+              "tokens": 159675,
+              "last": 2367,
+              "fifo2": 2367,
+              "anchored2": 2367,
+              "block128_last": 5691,
+              "block128_fifo2": 5691,
+              "block128_anchored2": 5691,
+              "turns": 47,
+              "packets": 0
+            },
+            "sent": {
+              "tokens": 18454,
+              "last": 7416,
+              "fifo2": 4964,
+              "anchored2": 7416,
+              "block128_last": 10006,
+              "block128_fifo2": 7702,
+              "block128_anchored2": 10006,
+              "turns": 47,
+              "packets": 7
+            }
+          }
+        },
+        "peaks": {
+          "festival": {
+            "turn": 14,
+            "phase": "probe",
+            "excess": 370,
+            "raw": 60,
+            "sent": 430,
+            "previous": [
+              "13:1:0:1.0.47.81:2:4.0.47.81:5:6",
+              "7,8,9+11,10+4,11,12"
+            ],
+            "current": [
+              "14:1:0:1.0.47.81:2:4.0.47.81:5:6:7:8:9:10:11:12:13",
+              "-"
+            ]
+          },
+          "transfer": {
+            "turn": 13,
+            "phase": "write",
+            "excess": 450,
+            "raw": 53,
+            "sent": 503,
+            "previous": [
+              "12:1:0:10:11",
+              "-"
+            ],
+            "current": [
+              "13:1:0:1.0.64.91:2:4.0.64.91:5:6:7:8:9:10:11:12",
+              "-"
+            ]
+          },
+          "migration": {
+            "turn": 9,
+            "phase": "write",
+            "excess": 156,
+            "raw": 42,
+            "sent": 198,
+            "previous": [
+              "8:1:0:7",
+              "-"
+            ],
+            "current": [
+              "9:1:0:1.0.37.101:2:7:8.0.37.101",
+              "-"
+            ]
+          },
+          "detour4": {
+            "turn": 6,
+            "phase": "return",
+            "excess": 59,
+            "raw": 44,
+            "sent": 103,
+            "previous": [
+              "5:1",
+              "-"
+            ],
+            "current": [
+              "6:1:0:1",
+              "-"
+            ]
+          },
+          "roster": {
+            "turn": 12,
+            "phase": "probe",
+            "excess": 333,
+            "raw": 59,
+            "sent": 392,
+            "previous": [
+              "11:1:0:1.0.62.101:2:4.0.62.101:5",
+              "6,7,8+11,9,10+8"
+            ],
+            "current": [
+              "12:1:0:1.0.62.101:2:4.0.62.101:5:6:7:8:9:10:11",
+              "-"
+            ]
+          },
+          "freight": {
+            "turn": 8,
+            "phase": "probe",
+            "excess": 195,
+            "raw": 54,
+            "sent": 249,
+            "previous": [
+              "7:1:0:1.0.53.81:4.0.53.81:6",
+              "-"
+            ],
+            "current": [
+              "8:1:0:1.0.53.81:2:4.0.53.81:5:6:7",
+              "-"
+            ]
+          },
+          "venue": {
+            "turn": 11,
+            "phase": "probe",
+            "excess": 279,
+            "raw": 60,
+            "sent": 339,
+            "previous": [
+              "10:1:0:1.0.28.81:2:4.0.28.81:5",
+              "6,7,8,9"
+            ],
+            "current": [
+              "11:1:0:1.0.28.81:2:4.0.28.81:5:6:7:8:9:10",
+              "-"
+            ]
+          },
+          "edition": {
+            "turn": 8,
+            "phase": "probe",
+            "excess": 254,
+            "raw": 42,
+            "sent": 296,
+            "previous": [
+              "7:1:0:1.0.47.74.113:2:4.0.47.74.113:5:6",
+              "-"
+            ],
+            "current": [
+              "8:1:0:1.0.47.113:2:4.0.47.113:5:6:7",
+              "-"
+            ]
+          },
+          "permits": {
+            "turn": 8,
+            "phase": "probe",
+            "excess": 298,
+            "raw": 51,
+            "sent": 349,
+            "previous": [
+              "7:1:0:1.0.36.63.97:2:4.0.36.63.97:5:6",
+              "-"
+            ],
+            "current": [
+              "8:1:0:1.0.63.97:2:4.0.63.97:5:6:7",
+              "-"
+            ]
+          }
+        },
+        "sha256": "30a0403bce259e52e888b72be65f259f47b7594c44d4001519dff78592ed0c7a"
+      },
+      "changes": [
+        {
+          "scene": "festival",
+          "before": {
+            "turn": 4,
+            "phase": "return",
+            "sources": {
+              "0": [],
+              "1": [
+                0,
+                47,
+                81
+              ],
+              "2": [],
+              "3": []
+            },
+            "packet": "3",
+            "sha256": "26006cc4b3ea4fda6f96f2228012c8368020ac4b2fbedb36b961f3ce96a80b3f"
+          },
+          "after": {
+            "turn": 4,
+            "phase": "return",
+            "sources": {
+              "0": [],
+              "1": [
+                0,
+                47,
+                81
+              ],
+              "2": []
+            },
+            "packet": "-",
+            "sha256": "5e53847b4c2bd71623f7c22cdebd92a5be1b715e07f6c029353e59bff45bdf66"
+          }
+        },
+        {
+          "scene": "festival",
+          "before": {
+            "turn": 6,
+            "phase": "write",
+            "sources": {
+              "0": [],
+              "1": [
+                0,
+                47,
+                81
+              ],
+              "2": [],
+              "3": [],
+              "4": [
+                0,
+                47,
+                81
+              ],
+              "5": []
+            },
+            "packet": "3,4.0.47.81,5+5",
+            "sha256": "588bf4a6e15db46ea17409237b6e2ebff42c25bda4028199a1ce74bfdf167ffb"
+          },
+          "after": {
+            "turn": 6,
+            "phase": "write",
+            "sources": {
+              "0": [],
+              "1": [
+                0,
+                47,
+                81
+              ],
+              "2": [],
+              "4": [
+                0,
+                47,
+                81
+              ],
+              "5": []
+            },
+            "packet": "-",
+            "sha256": "17224a888760a8a00104dff628781ada9481bcdc67011a47719ada8b202897c1"
+          }
+        },
+        {
+          "scene": "festival",
+          "before": {
+            "turn": 9,
+            "phase": "probe",
+            "sources": {
+              "0": [],
+              "1": [
+                0,
+                47,
+                81
+              ],
+              "2": [],
+              "3": [],
+              "4": [
+                0,
+                47,
+                81
+              ],
+              "5": [],
+              "6": [],
+              "7": [],
+              "8": []
+            },
+            "packet": "3,4.0.47.81,5,6,7,8",
+            "sha256": "2db0a94f7ad11d0a0013cdaf675ec4fc6a03deb971d6a1e62fba3c8614b2eb23"
+          },
+          "after": {
+            "turn": 9,
+            "phase": "probe",
+            "sources": {
+              "0": [],
+              "1": [
+                0,
+                47,
+                81
+              ],
+              "2": [],
+              "4": [
+                0,
+                47,
+                81
+              ],
+              "5": [],
+              "6": [],
+              "7": [],
+              "8": []
+            },
+            "packet": "5,6,7,8",
+            "sha256": "90601e10aac69c872c0815ea8ddca1fb94ef24579e4f513ecc157b8619ac3c19"
+          }
+        },
+        {
+          "scene": "festival",
+          "before": {
+            "turn": 16,
+            "phase": "probe",
+            "sources": {
+              "0": [],
+              "1": [
+                0,
+                47,
+                81
+              ],
+              "2": [],
+              "3": [],
+              "4": [
+                0,
+                47,
+                81
+              ],
+              "5": [],
+              "6": [],
+              "7": [],
+              "8": [],
+              "9": [],
+              "10": [],
+              "11": [],
+              "12": [],
+              "13": [],
+              "14": [],
+              "15": []
+            },
+            "packet": "3,4.0.47.81,5+5,6,7+7,8,9+11,10+4,11,12+3,13,14+8,15+5",
+            "sha256": "1ad58f3881a93c078b5a4eabde2d0a3efc7c9fcd7c80d8cb459b0dc1a3c2e42d"
+          },
+          "after": {
+            "turn": 16,
+            "phase": "probe",
+            "sources": {
+              "0": [],
+              "1": [
+                0,
+                47,
+                81
+              ],
+              "2": [],
+              "4": [
+                0,
+                47,
+                81
+              ],
+              "5": [],
+              "6": [],
+              "7": [],
+              "8": [],
+              "9": [],
+              "10": [],
+              "11": [],
+              "12": [],
+              "13": [],
+              "14": [],
+              "15": []
+            },
+            "packet": "-",
+            "sha256": "d9ea290834c87589b841aef5f0b6e86975f985ab188144addd9f580cd89ee255"
+          }
+        },
+        {
+          "scene": "roster",
+          "before": {
+            "turn": 4,
+            "phase": "return",
+            "sources": {
+              "0": [],
+              "1": [
+                0,
+                62,
+                101
+              ],
+              "2": [],
+              "3": []
+            },
+            "packet": "3",
+            "sha256": "9e385d6aea8cf54e3a331069e8f2be05b1250548526f3b1b8f830eda8dc6c4f6"
+          },
+          "after": {
+            "turn": 4,
+            "phase": "return",
+            "sources": {
+              "0": [],
+              "1": [
+                0,
+                62,
+                101
+              ],
+              "2": []
+            },
+            "packet": "-",
+            "sha256": "f657d3bd279fdf39163e382eec8db53b6773e9ff6a3b3578ba932a20fd070ca4"
+          }
+        },
+        {
+          "scene": "roster",
+          "before": {
+            "turn": 5,
+            "phase": "write",
+            "sources": {
+              "0": [],
+              "1": [
+                0,
+                62,
+                101
+              ],
+              "2": [],
+              "3": [],
+              "4": [
+                0,
+                62,
+                101
+              ]
+            },
+            "packet": "3,4.0.62.101+8",
+            "sha256": "6a9b28a26f2dbac38a975d2d22f9436ba137996e88a9894cef71c8871921c93d"
+          },
+          "after": {
+            "turn": 5,
+            "phase": "write",
+            "sources": {
+              "0": [],
+              "1": [
+                0,
+                62,
+                101
+              ],
+              "2": [],
+              "4": [
+                0,
+                62,
+                101
+              ]
+            },
+            "packet": "4.0.62.101+8",
+            "sha256": "2dcf9c29f8c86f3d744408d618edcbf9bed1b45bab84bba461ee9fae50c4d93c"
+          }
+        },
+        {
+          "scene": "roster",
+          "before": {
+            "turn": 10,
+            "phase": "probe",
+            "sources": {
+              "0": [],
+              "1": [
+                0,
+                62,
+                101
+              ],
+              "2": [],
+              "3": [],
+              "4": [
+                0,
+                62,
+                101
+              ],
+              "5": [],
+              "6": [],
+              "7": [],
+              "8": [],
+              "9": []
+            },
+            "packet": "3,4.0.62.101,5,6+7,7,8+11,9+5",
+            "sha256": "f38495d1b27abd2077b78b0bf9b73c8080e9a66abbc92f753ab17362c85f5f36"
+          },
+          "after": {
+            "turn": 10,
+            "phase": "probe",
+            "sources": {
+              "0": [],
+              "1": [
+                0,
+                62,
+                101
+              ],
+              "2": [],
+              "4": [
+                0,
+                62,
+                101
+              ],
+              "5": [],
+              "6": [],
+              "7": [],
+              "8": [],
+              "9": []
+            },
+            "packet": "-",
+            "sha256": "556dcceebe0a900bd8b823ba03ea1454be46933ea4656f5453d8957c4d3537a3"
+          }
+        }
+      ]
+    }
+  }
+}

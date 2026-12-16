@@ -6,6 +6,7 @@ mod bundles;
 mod changelog;
 mod clean_test_tmp;
 mod code_bench;
+mod dialogue;
 mod docs_corpus;
 mod eval;
 mod fetch;
@@ -125,6 +126,8 @@ enum Cmd {
     /// Агентный A/B (M6 §12): отчёт по плечам с интервалами из транскриптов агента (только
     /// поля usage), меток eval/ab/runs.toml и GET /sessions/{id} сервера
     Ab(ab::AbArgs),
+    /// Воспроизвести диалоги из JSONL на stdin, без БД и моделей.
+    Dialogue,
     /// Eval качества поиска (ТЗ §18.2): корпус eval/, метрики recall@5, MRR@10, nDCG@10
     /// по режимам и видам запросов; --quality-gate — int8 против fp32; --grid — подбор весов
     Eval(eval::EvalArgs),
@@ -564,6 +567,7 @@ fn run(cmd: Cmd) -> Result<()> {
         ),
         Cmd::SmokeCuda { archive } => smoke::run_cuda(&archive, &repo_root()),
         Cmd::Ab(a) => ab::main(a),
+        Cmd::Dialogue => dialogue::run(),
         Cmd::Eval(a) => eval::main(a, &repo_root()),
         Cmd::DocsCorpus(a) => docs_corpus::main(a, &repo_root()),
         Cmd::FetchEvalOcr(a) => eval::ocr_fetch::run(&a, &repo_root()),

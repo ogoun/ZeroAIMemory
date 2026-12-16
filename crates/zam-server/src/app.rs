@@ -25,6 +25,9 @@ pub const GIT_SHA: &str = env!("ZAM_GIT_SHA");
 /// Общее состояние; дёшево клонируется.
 #[derive(Clone)]
 pub struct AppState {
+    pub(crate) clean_steps: Arc<crate::api::proxy_steps::CleanSteps>,
+    pub(crate) context_receipts: Arc<crate::api::context_receipts::Book>,
+    pub(crate) observations: Arc<crate::api::observations::Book>,
     /// Конфигурация запуска. Секцию `[works]` читают через [`AppState::works`]: значения из
     /// WebUI администратора сильнее файла (M7.6 §9.9), `cfg.works` — только файл.
     pub cfg: Arc<ServerConfig>,
@@ -699,6 +702,9 @@ pub(crate) async fn finish(p: Prepared) -> anyhow::Result<(Router, AppState, Boo
     )
     .await;
     let state = AppState {
+        clean_steps: Arc::default(),
+        context_receipts: Arc::default(),
+        observations: Arc::default(),
         update,
         run_mode,
         config_file: config_file.map(Arc::from),

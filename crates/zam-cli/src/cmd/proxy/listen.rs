@@ -377,7 +377,8 @@ impl Handler for AgentRoutes {
                 .as_ref()
                 .map(|reg| self.modes.modes(reg))
                 .unwrap_or_default();
-            let (mode, previous, blocked, unsupported) = if let Some(state) = &state {
+            let (mode, previous, blocked, unsupported, context_epoch) = if let Some(state) = &state
+            {
                 let mut st = state.lock().unwrap_or_else(PoisonError::into_inner);
                 let boundary = step::new_turn(&st, &info);
                 let was_unsupported = st.mode_unsupported;
@@ -396,9 +397,15 @@ impl Handler for AgentRoutes {
                 if mode == ProxyMode::Normal {
                     st.epoch = None;
                 }
-                (mode, previous, blocked, unsupported)
+                (
+                    mode,
+                    previous,
+                    blocked,
+                    unsupported,
+                    st.seq.saturating_add(1),
+                )
             } else {
-                (ProxyMode::Normal, None, false, None)
+                (ProxyMode::Normal, None, false, None, 0)
             };
             let restore = agent == crate::cmd::hook::Agent::Codex
                 && state.as_ref().is_some_and(|state| {
@@ -442,59 +449,258 @@ impl Handler for AgentRoutes {
                     .and_then(|plain| decode::encode(encoding, &plain).ok())
             };
             let mut swapped = restored.as_ref().and_then(encode_body);
+            let mut delivery = None;
+            let mut preserved = false;
+            let mut applied = false;
+            let trace_prefix = info.class == zam_core::proxy::RequestClass::Main
+                && info.sub_id.is_none()
+                && matches!(
+                    agent,
+                    crate::cmd::hook::Agent::Codex | crate::cmd::hook::Agent::Kimi
+                )
+                && std::env::var("ZAM_MEASURE_PREFIX").as_deref() == Ok("1");
+            let mut selected_prefix = None;
+            let mut evidence = None;
             if mode == ProxyMode::Memory
                 && !blocked
                 && let Some(value) = working
             {
                 let reg = registration.clone();
                 let session_id = info.session_id.clone();
-                let rewrite = context::rewrite(agent, value, &info, previous.as_ref(), |dropped| {
-                    let local = context::build_pack(agent, dropped, |id| {
-                        context::load_pack(&self.paths, id)
-                    });
-                    let server = match (reg.as_ref(), session_id.as_deref()) {
-                        (Some(reg), Some(id)) => {
-                            match settings::fetch_context(reg, id, &self.env, &self.home) {
-                                Ok(pack) if pack.version == 1 && !pack.pack.trim().is_empty() => {
-                                    Some(pack)
-                                }
-                                Ok(_) => {
-                                    log(
-                                        &self.paths,
-                                        "пакет памяти сервера пропущен: незнакомая версия или пустой пакет",
-                                    );
-                                    None
-                                }
-                                Err(e) => {
-                                    log(
-                                        &self.paths,
-                                        &format!(
-                                            "пакет памяти сервера не получен: {e}; используется локальная выжимка"
-                                        ),
-                                    );
-                                    None
+                let window = std::env::var("ZAM_CONTEXT_WINDOW")
+                    .ok()
+                    .and_then(|v| v.parse().ok());
+                let cap = std::env::var("ZAM_CONTEXT_CAP")
+                    .ok()
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .unwrap_or(zam_core::dialogue::MAX_INSERT)
+                    .min(zam_core::dialogue::MAX_INSERT);
+                let rewrite = if let Some(reg) = reg.as_ref()
+                    && settings::context_variant(reg) == Some("clean")
+                {
+                    let started = std::time::Instant::now();
+                    match context::clean::rewrite(value, &info, previous.as_ref(), cap, |query| {
+                        settings::fetch_context(
+                            reg,
+                            session_id.as_deref()?,
+                            &self.env,
+                            &self.home,
+                            info.turn_key.as_deref()?,
+                            query,
+                            context_epoch,
+                        )
+                        .ok()
+                    }) {
+                        Ok((rewrite, stats)) => {
+                            if let Some(stats) = stats {
+                                let cost = stats.cost;
+                                let (id, gaps) = stats.receipt;
+                                let ms = started.elapsed().as_millis() as u64;
+                                let action = if rewrite.body == *value {
+                                    preserved = true;
+                                    "preserve"
+                                } else if cost.total == 0 {
+                                    "clear"
+                                } else {
+                                    "replace"
+                                };
+                                log(
+                                    &self.paths,
+                                    &format!(
+                                        "context clean estimated bytes={} required={} optional={} wrapper={} omitted={} duplicates={} ms={ms} retained={} action={action} prefix_bytes={} history_bytes={} kept_bytes={} excerpts={} verified_suffix={}",
+                                        cost.total,
+                                        cost.required,
+                                        cost.optional,
+                                        cost.wrapper,
+                                        cost.omitted,
+                                        cost.duplicates,
+                                        stats.retained,
+                                        stats.prefix_bytes,
+                                        stats.history_bytes,
+                                        stats.kept_bytes,
+                                        stats.excerpts,
+                                        stats.verified_suffix
+                                    ),
+                                );
+                                delivery = Some(
+                                    serde_json::json!({"receipt":id,"attempt":1,"epoch":context_epoch,"elapsed_ms":ms,"gaps":gaps,"cost":cost}),
+                                );
+                            }
+                            Some(rewrite)
+                        }
+                        Err(reason) => {
+                            log(
+                                &self.paths,
+                                &format!("context clean skipped reason={reason}"),
+                            );
+                            None
+                        }
+                    }
+                } else {
+                    context::rewrite(agent, value, &info, previous.as_ref(), |dropped| {
+                        let started = std::time::Instant::now();
+                        let query = context::query(value);
+                        let server = match (reg.as_ref(), session_id.as_deref()) {
+                            (Some(reg), Some(id)) => {
+                                match settings::fetch_context(
+                                    reg,
+                                    id,
+                                    &self.env,
+                                    &self.home,
+                                    info.turn_key.as_deref().unwrap_or_default(),
+                                    &query,
+                                    context_epoch,
+                                ) {
+                                    Ok(pack) if pack.overflow => {
+                                        log(&self.paths, "context required_overflow");
+                                        return None;
+                                    }
+                                    Ok(pack) => Some(pack),
+                                    Err(e) => {
+                                        log(
+                                            &self.paths,
+                                            &format!(
+                                                "пакет памяти сервера не получен: {e}; используется локальная выжимка"
+                                            ),
+                                        );
+                                        None
+                                    }
                                 }
                             }
+                            _ => None,
+                        };
+                        let through_seq = server.as_ref().map_or(0, |pack| pack.through_seq);
+                        if let Some((bytes, gaps, ms)) = server.as_ref().and_then(|s| s.shadow) {
+                            log(
+                                &self.paths,
+                                &format!("context shadow server bytes={bytes} gaps={gaps} ms={ms}"),
+                            );
                         }
-                        _ => None,
-                    };
-                    let through_seq = server.as_ref().map_or(0, |pack| pack.through_seq);
-                    Some(context::FetchedPack {
-                        pack: context::merge_packs(
-                            server.as_ref().map(|pack| pack.pack.as_str()),
-                            &local,
-                        ),
-                        through_seq,
+                        let receipt = server.as_ref().and_then(|s| s.receipt.clone());
+                        let strategy = server.as_ref().map_or("local", |p| p.path);
+                        let adaptive = strategy == "v2"
+                            && matches!(
+                                agent,
+                                crate::cmd::hook::Agent::Codex | crate::cmd::hook::Agent::Kimi
+                            );
+                        let pressure = adaptive && !context::within_window(value, window);
+                        let warm = adaptive
+                            && state.as_ref().is_some_and(|s| {
+                                s.lock()
+                                    .unwrap_or_else(PoisonError::into_inner)
+                                    .warm_prefix(info.model.as_deref())
+                            });
+                        let blocks = server.map(|s| s.blocks).unwrap_or_default();
+                        let candidate = if !adaptive
+                            || pressure
+                            || (!warm && context::worth_replacing(dropped, "", false))
+                        {
+                            let local = context::local_blocks(agent, dropped, |id| {
+                                context::load_pack(&self.paths, id)
+                            });
+                            let local = if strategy == "v2" {
+                                context::focused_local(local, &query)
+                            } else {
+                                local
+                            };
+                            let limit = window.map_or(cap, |w| {
+                                cap.min(context::remaining(agent, value, &info, w))
+                            });
+                            context::merge_packs(blocks.clone(), local, limit).filter(
+                                |(pack, _)| {
+                                    !adaptive || context::worth_replacing(dropped, pack, pressure)
+                                },
+                            )
+                        } else {
+                            None
+                        };
+                        let preserve_prefix = adaptive && candidate.is_none() && !pressure;
+                        let selected = if preserve_prefix {
+                            let (delta, duplicates) = context::delta_blocks(value, blocks);
+                            preserved = delta.is_empty();
+                            if preserved {
+                                Some((
+                                    String::new(),
+                                    zam_core::dialogue::Cost {
+                                        estimated: true,
+                                        cap,
+                                        duplicates,
+                                        ..Default::default()
+                                    },
+                                ))
+                            } else {
+                                context::merge_packs(delta, Vec::new(), cap).map(
+                                    |(pack, mut cost)| {
+                                        cost.duplicates += duplicates;
+                                        (pack, cost)
+                                    },
+                                )
+                            }
+                        } else {
+                            candidate
+                        };
+                        let Some((pack, cost)) = selected else {
+                            log(&self.paths, "context empty_or_required_overflow");
+                            return None;
+                        };
+                        log(
+                            &self.paths,
+                            &format!(
+                                "context {strategy} estimated bytes={} required={} optional={} wrapper={} omitted={} duplicates={} ms={} action={}",
+                                cost.total,
+                                cost.required,
+                                cost.optional,
+                                cost.wrapper,
+                                cost.omitted,
+                                cost.duplicates,
+                                started.elapsed().as_millis(),
+                                if preserved {
+                                    "preserve"
+                                } else if preserve_prefix {
+                                    "append"
+                                } else {
+                                    "replace"
+                                }
+                            ),
+                        );
+                        if let Some((id, gaps)) = receipt {
+                            delivery = Some(
+                                serde_json::json!({"receipt":id,"attempt":1,"epoch":context_epoch,"elapsed_ms":started.elapsed().as_millis() as u64,"gaps":gaps,"cost":cost}),
+                            );
+                        }
+                        (!preserved).then_some(context::FetchedPack {
+                            pack,
+                            through_seq,
+                            preserve_prefix,
+                        })
                     })
-                });
+                };
                 if let Some(rewrite) = rewrite
-                    && let Some(bytes) = encode_body(&rewrite.body)
+                    && context::within_window(&rewrite.body, window)
+                    && let Some(bytes) = if &rewrite.body == value {
+                        Some(None)
+                    } else {
+                        encode_body(&rewrite.body).map(Some)
+                    }
                 {
-                    swapped = Some(bytes);
+                    if let Some(bytes) = bytes {
+                        swapped = Some(bytes);
+                    }
+                    if trace_prefix {
+                        selected_prefix = super::state::MessagePrefix::measure(&rewrite.body);
+                        evidence = super::state::evidence::compare(
+                            value,
+                            &rewrite.body,
+                            &rewrite.epoch.pack,
+                        );
+                    }
+                    applied = true;
                     if let Some(state) = &state {
                         state.lock().unwrap_or_else(PoisonError::into_inner).epoch =
                             Some(rewrite.epoch);
                     }
+                } else if preserved && let Some(state) = &state {
+                    state.lock().unwrap_or_else(PoisonError::into_inner).epoch = None;
                 }
             }
             let local = if compaction_reserved {
@@ -574,6 +780,77 @@ impl Handler for AgentRoutes {
                     ),
                 }
             };
+            // Test-only diagnostics. Normal mode keeps its no-decode fast path
+            // unless explicitly enabled. No text or hash leaves this process.
+            let measured = trace_prefix
+                && !fw.fallback
+                && sent.is_ok()
+                && fw.complete
+                && (200..300).contains(&fw.status)
+                && !info.compaction;
+            // Sequence comes from the session recorder, not the number of
+            // user messages or prefix samples. The first request after a
+            // restart may not have a previous sample to compare against.
+            if measured && applied {
+                let (proof, packed, bytes) = evidence.as_ref().map_or(("na", "-", 0), |e| {
+                    (e.native.as_str(), e.packed.as_str(), e.bytes)
+                });
+                log(
+                    &self.paths,
+                    &format!(
+                        "context delivery seq={context_epoch} evidence={proof} packed={packed} bytes={bytes}"
+                    ),
+                );
+            }
+            if measured
+                && let Some(state) = &state
+                && let Some((raw, raw_size)) = working
+                    .and_then(super::state::MessagePrefix::measure)
+                    .or_else(|| {
+                        parse_json()
+                            .as_ref()
+                            .and_then(super::state::MessagePrefix::measure)
+                    })
+            {
+                let (selected, size) = selected_prefix.unwrap_or_else(|| (raw.clone(), raw_size));
+                let current = [raw, selected];
+                let previous = state
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .measured_prefix
+                    .replace(current.clone());
+                if let Some(previous) = previous {
+                    let raw_common = current[0].common(&previous[0]);
+                    let common = current[1].common(&previous[1]);
+                    log(
+                        &self.paths,
+                        &format!(
+                            "context prefix raw_bytes={raw_size} sent_bytes={size} raw_common={raw_common} sent_common={common} {} raw_parts={} sent_parts={} evidence={} seq={context_epoch} budget={}",
+                            current[0].diagnostic(&previous[0]),
+                            current[0].composition(),
+                            current[1].composition(),
+                            evidence
+                                .as_ref()
+                                .filter(|e| e.bytes == 0)
+                                .map_or("na", |e| e.native.as_str()),
+                            current[0].budget()
+                        ),
+                    );
+                }
+            }
+            if (applied || preserved)
+                && let (Some(reg), Some(mut receipt)) = (registration.as_ref(), delivery)
+            {
+                let phase = if fw.fallback {
+                    "fallback"
+                } else if sent.is_ok() && fw.complete && (200..300).contains(&fw.status) {
+                    if preserved { "preserved" } else { "included" }
+                } else {
+                    "interrupted"
+                };
+                receipt["phase"] = serde_json::json!(phase);
+                settings::send_receipt(reg, &self.env, &self.home, receipt);
+            }
             if fw.fallback
                 && let (Some(hex), Some(state)) = (&session_hex, &state)
             {

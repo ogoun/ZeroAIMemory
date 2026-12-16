@@ -1,0 +1,1961 @@
+{
+  "synthetic": true,
+  "setup_excluded": true,
+  "build": {
+    "driver": "0e41edac7a2ca8cfcad347cb3cbd8bc691bbbc4b678486294bf65b3b794e5873",
+    "cli": "46c82146d018733e94780847d5104d23cc4f70a25d152d7cd5694342d021d314",
+    "server": "4a89153788af141bee15f660fa64df9f1562d00ac8947ebee9e37ed49d8dc1d4"
+  },
+  "workflow": "bc6ec506f5cbd4a3c7e3ec050a7195957b07d85b3003c15051d616777c1da561",
+  "sources": {
+    "festival": "d5b273a6e854ad3babb03ea90ff64794662fb0d5d25cf332da8731533e856a7f",
+    "transfer": "516e6cc88d400c6424e32acb838b6a588c06c66e227fdb5eecb916883f96bd68",
+    "migration": "f25da3c199f1476e4d225506f5e0b8276cce64724f94e9d142439011c7ae2bf5",
+    "detour4": "5ce7818a226fc61cf010afe35bba829f41cc061cd62361e3f6c43b6498078c5a",
+    "roster": "97a2d9991f06abd4d3447ab7626d57a8d507ada0f24c3b5902959371aca6eff5",
+    "freight": "f57b1cf1fa8b1b994e2ca284f02710afccd36d601040224c25c85cfb4311acf1",
+    "venue": "1c461b9e44d0ef4e8feeb84dee0077338c1748f9ba01d179e5a1510b861f775b"
+  },
+  "agents": {
+    "codex": {
+      "client": {
+        "version": "codex-cli 0.177.3",
+        "model": "gpt-6.3-astra"
+      },
+      "development": {
+        "normal": {
+          "input_fresh": 16725,
+          "cache_read": 1614234,
+          "cache_write": 0,
+          "output": 709,
+          "input": 1630959,
+          "total": 1631668,
+          "turns": 106,
+          "exact": 106,
+          "probes": 50,
+          "solved": 50,
+          "abstained": 0,
+          "independent_fresh": 436,
+          "independent_count": 14,
+          "return_fresh": 180,
+          "return_count": 4
+        },
+        "clean": {
+          "input_fresh": 33161,
+          "cache_read": 1435404,
+          "cache_write": 0,
+          "output": 672,
+          "input": 1468565,
+          "total": 1469237,
+          "turns": 106,
+          "exact": 106,
+          "probes": 50,
+          "solved": 50,
+          "abstained": 0,
+          "independent_fresh": 9290,
+          "independent_count": 14,
+          "return_fresh": 252,
+          "return_count": 4
+        },
+        "change_percent": {
+          "input": -9.96,
+          "input_fresh": 98.27,
+          "total": -9.95
+        },
+        "by_order": [
+          {
+            "normal": {
+              "input_fresh": 8729,
+              "cache_read": 811366,
+              "cache_write": 0,
+              "output": 336,
+              "input": 820095,
+              "total": 820431,
+              "turns": 53,
+              "exact": 53,
+              "probes": 25,
+              "solved": 25,
+              "abstained": 0,
+              "independent_fresh": 218,
+              "independent_count": 7,
+              "return_fresh": 90,
+              "return_count": 2
+            },
+            "clean": {
+              "input_fresh": 17712,
+              "cache_read": 717470,
+              "cache_write": 0,
+              "output": 336,
+              "input": 735182,
+              "total": 735518,
+              "turns": 53,
+              "exact": 53,
+              "probes": 25,
+              "solved": 25,
+              "abstained": 0,
+              "independent_fresh": 4965,
+              "independent_count": 7,
+              "return_fresh": 126,
+              "return_count": 2
+            },
+            "change_percent": {
+              "input": -10.35,
+              "input_fresh": 102.91,
+              "total": -10.35
+            }
+          },
+          {
+            "normal": {
+              "input_fresh": 7996,
+              "cache_read": 802868,
+              "cache_write": 0,
+              "output": 373,
+              "input": 810864,
+              "total": 811237,
+              "turns": 53,
+              "exact": 53,
+              "probes": 25,
+              "solved": 25,
+              "abstained": 0,
+              "independent_fresh": 218,
+              "independent_count": 7,
+              "return_fresh": 90,
+              "return_count": 2
+            },
+            "clean": {
+              "input_fresh": 15449,
+              "cache_read": 717934,
+              "cache_write": 0,
+              "output": 336,
+              "input": 733383,
+              "total": 733719,
+              "turns": 53,
+              "exact": 53,
+              "probes": 25,
+              "solved": 25,
+              "abstained": 0,
+              "independent_fresh": 4325,
+              "independent_count": 7,
+              "return_fresh": 126,
+              "return_count": 2
+            },
+            "change_percent": {
+              "input": -9.56,
+              "input_fresh": 93.21,
+              "total": -9.56
+            }
+          }
+        ],
+        "checks": [
+          {
+            "scene": "festival",
+            "order": 1,
+            "gained": [],
+            "lost": [],
+            "both_wrong": [],
+            "unverified": [],
+            "changed": [],
+            "missing": [],
+            "extra_sources": 60,
+            "neighbors": 0,
+            "checked": 9,
+            "formats": []
+          },
+          {
+            "scene": "festival",
+            "order": 2,
+            "gained": [],
+            "lost": [],
+            "both_wrong": [],
+            "unverified": [],
+            "changed": [],
+            "missing": [],
+            "extra_sources": 60,
+            "neighbors": 0,
+            "checked": 9,
+            "formats": []
+          },
+          {
+            "scene": "transfer",
+            "order": 1,
+            "gained": [],
+            "lost": [],
+            "both_wrong": [],
+            "unverified": [],
+            "changed": [],
+            "missing": [],
+            "extra_sources": 3,
+            "neighbors": 0,
+            "checked": 9,
+            "formats": []
+          },
+          {
+            "scene": "transfer",
+            "order": 2,
+            "gained": [],
+            "lost": [],
+            "both_wrong": [],
+            "unverified": [],
+            "changed": [],
+            "missing": [],
+            "extra_sources": 3,
+            "neighbors": 0,
+            "checked": 9,
+            "formats": []
+          },
+          {
+            "scene": "migration",
+            "order": 1,
+            "gained": [],
+            "lost": [],
+            "both_wrong": [],
+            "unverified": [],
+            "changed": [],
+            "missing": [],
+            "extra_sources": 0,
+            "neighbors": 0,
+            "checked": 9,
+            "formats": [
+              12
+            ]
+          },
+          {
+            "scene": "migration",
+            "order": 2,
+            "gained": [],
+            "lost": [],
+            "both_wrong": [],
+            "unverified": [
+              2
+            ],
+            "changed": [],
+            "missing": [],
+            "extra_sources": 0,
+            "neighbors": 0,
+            "checked": 9,
+            "formats": [
+              12
+            ]
+          },
+          {
+            "scene": "detour4",
+            "order": 1,
+            "gained": [],
+            "lost": [],
+            "both_wrong": [],
+            "unverified": [],
+            "changed": [],
+            "missing": [],
+            "extra_sources": 0,
+            "neighbors": 0,
+            "checked": 5,
+            "formats": []
+          },
+          {
+            "scene": "detour4",
+            "order": 2,
+            "gained": [],
+            "lost": [],
+            "both_wrong": [],
+            "unverified": [],
+            "changed": [],
+            "missing": [],
+            "extra_sources": 0,
+            "neighbors": 0,
+            "checked": 5,
+            "formats": []
+          }
+        ],
+        "counts": {
+          "gained": 0,
+          "lost": 0,
+          "both_wrong": 0,
+          "unverified": 1,
+          "missing": 0,
+          "changed": 0,
+          "formats": 2,
+          "extra_sources": 126,
+          "neighbors": 0,
+          "checked": 64,
+          "skipped": 0
+        }
+      },
+      "regression": {
+        "normal": {
+          "input_fresh": 6942,
+          "cache_read": 381862,
+          "cache_write": 0,
+          "output": 166,
+          "input": 388804,
+          "total": 388970,
+          "turns": 24,
+          "exact": 24,
+          "probes": 10,
+          "solved": 10,
+          "abstained": 0,
+          "independent_fresh": 58,
+          "independent_count": 2,
+          "return_fresh": 0,
+          "return_count": 0
+        },
+        "clean": {
+          "input_fresh": 15458,
+          "cache_read": 332704,
+          "cache_write": 0,
+          "output": 166,
+          "input": 348162,
+          "total": 348328,
+          "turns": 24,
+          "exact": 24,
+          "probes": 10,
+          "solved": 10,
+          "abstained": 0,
+          "independent_fresh": 1310,
+          "independent_count": 2,
+          "return_fresh": 0,
+          "return_count": 0
+        },
+        "change_percent": {
+          "input": -10.45,
+          "input_fresh": 122.67,
+          "total": -10.45
+        },
+        "by_order": [
+          {
+            "normal": {
+              "input_fresh": 3383,
+              "cache_read": 187752,
+              "cache_write": 0,
+              "output": 83,
+              "input": 191135,
+              "total": 191218,
+              "turns": 12,
+              "exact": 12,
+              "probes": 5,
+              "solved": 5,
+              "abstained": 0,
+              "independent_fresh": 29,
+              "independent_count": 1,
+              "return_fresh": 0,
+              "return_count": 0
+            },
+            "clean": {
+              "input_fresh": 5076,
+              "cache_read": 163003,
+              "cache_write": 0,
+              "output": 83,
+              "input": 168079,
+              "total": 168162,
+              "turns": 12,
+              "exact": 12,
+              "probes": 5,
+              "solved": 5,
+              "abstained": 0,
+              "independent_fresh": 88,
+              "independent_count": 1,
+              "return_fresh": 0,
+              "return_count": 0
+            },
+            "change_percent": {
+              "input": -12.06,
+              "input_fresh": 50.04,
+              "total": -12.06
+            }
+          },
+          {
+            "normal": {
+              "input_fresh": 3559,
+              "cache_read": 194110,
+              "cache_write": 0,
+              "output": 83,
+              "input": 197669,
+              "total": 197752,
+              "turns": 12,
+              "exact": 12,
+              "probes": 5,
+              "solved": 5,
+              "abstained": 0,
+              "independent_fresh": 29,
+              "independent_count": 1,
+              "return_fresh": 0,
+              "return_count": 0
+            },
+            "clean": {
+              "input_fresh": 10382,
+              "cache_read": 169701,
+              "cache_write": 0,
+              "output": 83,
+              "input": 180083,
+              "total": 180166,
+              "turns": 12,
+              "exact": 12,
+              "probes": 5,
+              "solved": 5,
+              "abstained": 0,
+              "independent_fresh": 1222,
+              "independent_count": 1,
+              "return_fresh": 0,
+              "return_count": 0
+            },
+            "change_percent": {
+              "input": -8.9,
+              "input_fresh": 191.71,
+              "total": -8.89
+            }
+          }
+        ],
+        "checks": [
+          {
+            "scene": "roster",
+            "order": 1,
+            "gained": [],
+            "lost": [],
+            "both_wrong": [],
+            "unverified": [],
+            "changed": [],
+            "missing": [],
+            "extra_sources": 30,
+            "neighbors": 0,
+            "checked": 6,
+            "formats": []
+          },
+          {
+            "scene": "roster",
+            "order": 2,
+            "gained": [],
+            "lost": [],
+            "both_wrong": [],
+            "unverified": [],
+            "changed": [],
+            "missing": [],
+            "extra_sources": 30,
+            "neighbors": 0,
+            "checked": 6,
+            "formats": []
+          }
+        ],
+        "counts": {
+          "gained": 0,
+          "lost": 0,
+          "both_wrong": 0,
+          "unverified": 0,
+          "missing": 0,
+          "changed": 0,
+          "formats": 0,
+          "extra_sources": 60,
+          "neighbors": 0,
+          "checked": 12,
+          "skipped": 0
+        }
+      },
+      "holdout": {
+        "normal": {
+          "input_fresh": 8850,
+          "cache_read": 632282,
+          "cache_write": 0,
+          "output": 302,
+          "input": 641132,
+          "total": 641434,
+          "turns": 42,
+          "exact": 42,
+          "probes": 18,
+          "solved": 18,
+          "abstained": 0,
+          "independent_fresh": 126,
+          "independent_count": 4,
+          "return_fresh": 0,
+          "return_count": 0
+        },
+        "clean": {
+          "input_fresh": 26908,
+          "cache_read": 567208,
+          "cache_write": 0,
+          "output": 302,
+          "input": 594116,
+          "total": 594418,
+          "turns": 42,
+          "exact": 42,
+          "probes": 18,
+          "solved": 18,
+          "abstained": 0,
+          "independent_fresh": 1010,
+          "independent_count": 4,
+          "return_fresh": 0,
+          "return_count": 0
+        },
+        "change_percent": {
+          "input": -7.33,
+          "input_fresh": 204.05,
+          "total": -7.33
+        },
+        "by_order": [
+          {
+            "normal": {
+              "input_fresh": 4425,
+              "cache_read": 316141,
+              "cache_write": 0,
+              "output": 151,
+              "input": 320566,
+              "total": 320717,
+              "turns": 21,
+              "exact": 21,
+              "probes": 9,
+              "solved": 9,
+              "abstained": 0,
+              "independent_fresh": 63,
+              "independent_count": 2,
+              "return_fresh": 0,
+              "return_count": 0
+            },
+            "clean": {
+              "input_fresh": 15630,
+              "cache_read": 281428,
+              "cache_write": 0,
+              "output": 151,
+              "input": 297058,
+              "total": 297209,
+              "turns": 21,
+              "exact": 21,
+              "probes": 9,
+              "solved": 9,
+              "abstained": 0,
+              "independent_fresh": 825,
+              "independent_count": 2,
+              "return_fresh": 0,
+              "return_count": 0
+            },
+            "change_percent": {
+              "input": -7.33,
+              "input_fresh": 253.22,
+              "total": -7.33
+            }
+          },
+          {
+            "normal": {
+              "input_fresh": 4425,
+              "cache_read": 316141,
+              "cache_write": 0,
+              "output": 151,
+              "input": 320566,
+              "total": 320717,
+              "turns": 21,
+              "exact": 21,
+              "probes": 9,
+              "solved": 9,
+              "abstained": 0,
+              "independent_fresh": 63,
+              "independent_count": 2,
+              "return_fresh": 0,
+              "return_count": 0
+            },
+            "clean": {
+              "input_fresh": 11278,
+              "cache_read": 285780,
+              "cache_write": 0,
+              "output": 151,
+              "input": 297058,
+              "total": 297209,
+              "turns": 21,
+              "exact": 21,
+              "probes": 9,
+              "solved": 9,
+              "abstained": 0,
+              "independent_fresh": 185,
+              "independent_count": 2,
+              "return_fresh": 0,
+              "return_count": 0
+            },
+            "change_percent": {
+              "input": -7.33,
+              "input_fresh": 154.87,
+              "total": -7.33
+            }
+          }
+        ],
+        "checks": [
+          {
+            "scene": "freight",
+            "order": 1,
+            "gained": [],
+            "lost": [],
+            "both_wrong": [],
+            "unverified": [],
+            "changed": [],
+            "missing": [],
+            "extra_sources": 28,
+            "neighbors": 316,
+            "checked": 6,
+            "formats": []
+          },
+          {
+            "scene": "freight",
+            "order": 2,
+            "gained": [],
+            "lost": [],
+            "both_wrong": [],
+            "unverified": [],
+            "changed": [],
+            "missing": [],
+            "extra_sources": 28,
+            "neighbors": 316,
+            "checked": 6,
+            "formats": []
+          },
+          {
+            "scene": "venue",
+            "order": 1,
+            "gained": [],
+            "lost": [],
+            "both_wrong": [],
+            "unverified": [],
+            "changed": [],
+            "missing": [],
+            "extra_sources": 19,
+            "neighbors": 0,
+            "checked": 5,
+            "formats": []
+          },
+          {
+            "scene": "venue",
+            "order": 2,
+            "gained": [],
+            "lost": [],
+            "both_wrong": [],
+            "unverified": [],
+            "changed": [],
+            "missing": [],
+            "extra_sources": 19,
+            "neighbors": 0,
+            "checked": 5,
+            "formats": []
+          }
+        ],
+        "counts": {
+          "gained": 0,
+          "lost": 0,
+          "both_wrong": 0,
+          "unverified": 0,
+          "missing": 0,
+          "changed": 0,
+          "formats": 0,
+          "extra_sources": 94,
+          "neighbors": 632,
+          "checked": 22,
+          "skipped": 0
+        }
+      },
+      "overall": {
+        "normal": {
+          "input_fresh": 32517,
+          "cache_read": 2628378,
+          "cache_write": 0,
+          "output": 1177,
+          "input": 2660895,
+          "total": 2662072,
+          "turns": 172,
+          "exact": 172,
+          "probes": 78,
+          "solved": 78,
+          "abstained": 0,
+          "independent_fresh": 620,
+          "independent_count": 20,
+          "return_fresh": 180,
+          "return_count": 4
+        },
+        "clean": {
+          "input_fresh": 75527,
+          "cache_read": 2335316,
+          "cache_write": 0,
+          "output": 1140,
+          "input": 2410843,
+          "total": 2411983,
+          "turns": 172,
+          "exact": 172,
+          "probes": 78,
+          "solved": 78,
+          "abstained": 0,
+          "independent_fresh": 11610,
+          "independent_count": 20,
+          "return_fresh": 252,
+          "return_count": 4
+        },
+        "change_percent": {
+          "input": -9.4,
+          "input_fresh": 132.27,
+          "total": -9.39
+        },
+        "by_order": [
+          {
+            "normal": {
+              "input_fresh": 16537,
+              "cache_read": 1315259,
+              "cache_write": 0,
+              "output": 570,
+              "input": 1331796,
+              "total": 1332366,
+              "turns": 86,
+              "exact": 86,
+              "probes": 39,
+              "solved": 39,
+              "abstained": 0,
+              "independent_fresh": 310,
+              "independent_count": 10,
+              "return_fresh": 90,
+              "return_count": 2
+            },
+            "clean": {
+              "input_fresh": 38418,
+              "cache_read": 1161901,
+              "cache_write": 0,
+              "output": 570,
+              "input": 1200319,
+              "total": 1200889,
+              "turns": 86,
+              "exact": 86,
+              "probes": 39,
+              "solved": 39,
+              "abstained": 0,
+              "independent_fresh": 5878,
+              "independent_count": 10,
+              "return_fresh": 126,
+              "return_count": 2
+            },
+            "change_percent": {
+              "input": -9.87,
+              "input_fresh": 132.32,
+              "total": -9.87
+            }
+          },
+          {
+            "normal": {
+              "input_fresh": 15980,
+              "cache_read": 1313119,
+              "cache_write": 0,
+              "output": 607,
+              "input": 1329099,
+              "total": 1329706,
+              "turns": 86,
+              "exact": 86,
+              "probes": 39,
+              "solved": 39,
+              "abstained": 0,
+              "independent_fresh": 310,
+              "independent_count": 10,
+              "return_fresh": 90,
+              "return_count": 2
+            },
+            "clean": {
+              "input_fresh": 37109,
+              "cache_read": 1173415,
+              "cache_write": 0,
+              "output": 570,
+              "input": 1210524,
+              "total": 1211094,
+              "turns": 86,
+              "exact": 86,
+              "probes": 39,
+              "solved": 39,
+              "abstained": 0,
+              "independent_fresh": 5732,
+              "independent_count": 10,
+              "return_fresh": 126,
+              "return_count": 2
+            },
+            "change_percent": {
+              "input": -8.92,
+              "input_fresh": 132.22,
+              "total": -8.92
+            }
+          }
+        ],
+        "checks": [
+          {
+            "scene": "festival",
+            "order": 1,
+            "gained": [],
+            "lost": [],
+            "both_wrong": [],
+            "unverified": [],
+            "changed": [],
+            "missing": [],
+            "extra_sources": 60,
+            "neighbors": 0,
+            "checked": 9,
+            "formats": []
+          },
+          {
+            "scene": "festival",
+            "order": 2,
+            "gained": [],
+            "lost": [],
+            "both_wrong": [],
+            "unverified": [],
+            "changed": [],
+            "missing": [],
+            "extra_sources": 60,
+            "neighbors": 0,
+            "checked": 9,
+            "formats": []
+          },
+          {
+            "scene": "transfer",
+            "order": 1,
+            "gained": [],
+            "lost": [],
+            "both_wrong": [],
+            "unverified": [],
+            "changed": [],
+            "missing": [],
+            "extra_sources": 3,
+            "neighbors": 0,
+            "checked": 9,
+            "formats": []
+          },
+          {
+            "scene": "transfer",
+            "order": 2,
+            "gained": [],
+            "lost": [],
+            "both_wrong": [],
+            "unverified": [],
+            "changed": [],
+            "missing": [],
+            "extra_sources": 3,
+            "neighbors": 0,
+            "checked": 9,
+            "formats": []
+          },
+          {
+            "scene": "migration",
+            "order": 1,
+            "gained": [],
+            "lost": [],
+            "both_wrong": [],
+            "unverified": [],
+            "changed": [],
+            "missing": [],
+            "extra_sources": 0,
+            "neighbors": 0,
+            "checked": 9,
+            "formats": [
+              12
+            ]
+          },
+          {
+            "scene": "migration",
+            "order": 2,
+            "gained": [],
+            "lost": [],
+            "both_wrong": [],
+            "unverified": [
+              2
+            ],
+            "changed": [],
+            "missing": [],
+            "extra_sources": 0,
+            "neighbors": 0,
+            "checked": 9,
+            "formats": [
+              12
+            ]
+          },
+          {
+            "scene": "detour4",
+            "order": 1,
+            "gained": [],
+            "lost": [],
+            "both_wrong": [],
+            "unverified": [],
+            "changed": [],
+            "missing": [],
+            "extra_sources": 0,
+            "neighbors": 0,
+            "checked": 5,
+            "formats": []
+          },
+          {
+            "scene": "detour4",
+            "order": 2,
+            "gained": [],
+            "lost": [],
+            "both_wrong": [],
+            "unverified": [],
+            "changed": [],
+            "missing": [],
+            "extra_sources": 0,
+            "neighbors": 0,
+            "checked": 5,
+            "formats": []
+          },
+          {
+            "scene": "roster",
+            "order": 1,
+            "gained": [],
+            "lost": [],
+            "both_wrong": [],
+            "unverified": [],
+            "changed": [],
+            "missing": [],
+            "extra_sources": 30,
+            "neighbors": 0,
+            "checked": 6,
+            "formats": []
+          },
+          {
+            "scene": "roster",
+            "order": 2,
+            "gained": [],
+            "lost": [],
+            "both_wrong": [],
+            "unverified": [],
+            "changed": [],
+            "missing": [],
+            "extra_sources": 30,
+            "neighbors": 0,
+            "checked": 6,
+            "formats": []
+          },
+          {
+            "scene": "freight",
+            "order": 1,
+            "gained": [],
+            "lost": [],
+            "both_wrong": [],
+            "unverified": [],
+            "changed": [],
+            "missing": [],
+            "extra_sources": 28,
+            "neighbors": 316,
+            "checked": 6,
+            "formats": []
+          },
+          {
+            "scene": "freight",
+            "order": 2,
+            "gained": [],
+            "lost": [],
+            "both_wrong": [],
+            "unverified": [],
+            "changed": [],
+            "missing": [],
+            "extra_sources": 28,
+            "neighbors": 316,
+            "checked": 6,
+            "formats": []
+          },
+          {
+            "scene": "venue",
+            "order": 1,
+            "gained": [],
+            "lost": [],
+            "both_wrong": [],
+            "unverified": [],
+            "changed": [],
+            "missing": [],
+            "extra_sources": 19,
+            "neighbors": 0,
+            "checked": 5,
+            "formats": []
+          },
+          {
+            "scene": "venue",
+            "order": 2,
+            "gained": [],
+            "lost": [],
+            "both_wrong": [],
+            "unverified": [],
+            "changed": [],
+            "missing": [],
+            "extra_sources": 19,
+            "neighbors": 0,
+            "checked": 5,
+            "formats": []
+          }
+        ],
+        "counts": {
+          "gained": 0,
+          "lost": 0,
+          "both_wrong": 0,
+          "unverified": 1,
+          "missing": 0,
+          "changed": 0,
+          "formats": 2,
+          "extra_sources": 280,
+          "neighbors": 632,
+          "checked": 98,
+          "skipped": 0
+        }
+      }
+    },
+    "kimi-code": {
+      "client": {
+        "version": "2.10.0",
+        "model": "k3.1-pro"
+      },
+      "development": {
+        "normal": {
+          "input_fresh": 32381,
+          "cache_read": 1700998,
+          "cache_write": 0,
+          "output": 3882,
+          "input": 1733379,
+          "total": 1737261,
+          "turns": 106,
+          "exact": 106,
+          "probes": 50,
+          "solved": 50,
+          "abstained": 0,
+          "independent_fresh": 2466,
+          "independent_count": 14,
+          "return_fresh": 747,
+          "return_count": 4
+        },
+        "clean": {
+          "input_fresh": 48958,
+          "cache_read": 1431876,
+          "cache_write": 0,
+          "output": 4481,
+          "input": 1480834,
+          "total": 1485315,
+          "turns": 106,
+          "exact": 106,
+          "probes": 50,
+          "solved": 50,
+          "abstained": 0,
+          "independent_fresh": 5318,
+          "independent_count": 14,
+          "return_fresh": 1189,
+          "return_count": 4
+        },
+        "change_percent": {
+          "input": -14.57,
+          "input_fresh": 51.19,
+          "total": -14.5
+        },
+        "by_order": [
+          {
+            "normal": {
+              "input_fresh": 16341,
+              "cache_read": 851812,
+              "cache_write": 0,
+              "output": 2125,
+              "input": 868153,
+              "total": 870278,
+              "turns": 53,
+              "exact": 53,
+              "probes": 25,
+              "solved": 25,
+              "abstained": 0,
+              "independent_fresh": 1258,
+              "independent_count": 7,
+              "return_fresh": 381,
+              "return_count": 2
+            },
+            "clean": {
+              "input_fresh": 24147,
+              "cache_read": 716342,
+              "cache_write": 0,
+              "output": 2242,
+              "input": 740489,
+              "total": 742731,
+              "turns": 53,
+              "exact": 53,
+              "probes": 25,
+              "solved": 25,
+              "abstained": 0,
+              "independent_fresh": 2659,
+              "independent_count": 7,
+              "return_fresh": 567,
+              "return_count": 2
+            },
+            "change_percent": {
+              "input": -14.71,
+              "input_fresh": 47.77,
+              "total": -14.66
+            }
+          },
+          {
+            "normal": {
+              "input_fresh": 16040,
+              "cache_read": 849186,
+              "cache_write": 0,
+              "output": 1757,
+              "input": 865226,
+              "total": 866983,
+              "turns": 53,
+              "exact": 53,
+              "probes": 25,
+              "solved": 25,
+              "abstained": 0,
+              "independent_fresh": 1208,
+              "independent_count": 7,
+              "return_fresh": 366,
+              "return_count": 2
+            },
+            "clean": {
+              "input_fresh": 24811,
+              "cache_read": 715534,
+              "cache_write": 0,
+              "output": 2239,
+              "input": 740345,
+              "total": 742584,
+              "turns": 53,
+              "exact": 53,
+              "probes": 25,
+              "solved": 25,
+              "abstained": 0,
+              "independent_fresh": 2659,
+              "independent_count": 7,
+              "return_fresh": 622,
+              "return_count": 2
+            },
+            "change_percent": {
+              "input": -14.43,
+              "input_fresh": 54.68,
+              "total": -14.35
+            }
+          }
+        ],
+        "checks": [
+          {
+            "scene": "festival",
+            "order": 1,
+            "gained": [],
+            "lost": [],
+            "both_wrong": [],
+            "unverified": [],
+            "changed": [],
+            "missing": [],
+            "extra_sources": 60,
+            "neighbors": 0,
+            "checked": 9,
+            "formats": []
+          },
+          {
+            "scene": "festival",
+            "order": 2,
+            "gained": [],
+            "lost": [],
+            "both_wrong": [],
+            "unverified": [],
+            "changed": [],
+            "missing": [],
+            "extra_sources": 60,
+            "neighbors": 0,
+            "checked": 9,
+            "formats": []
+          },
+          {
+            "scene": "transfer",
+            "order": 1,
+            "gained": [],
+            "lost": [],
+            "both_wrong": [],
+            "unverified": [],
+            "changed": [],
+            "missing": [],
+            "extra_sources": 3,
+            "neighbors": 0,
+            "checked": 9,
+            "formats": []
+          },
+          {
+            "scene": "transfer",
+            "order": 2,
+            "gained": [],
+            "lost": [],
+            "both_wrong": [],
+            "unverified": [],
+            "changed": [],
+            "missing": [],
+            "extra_sources": 3,
+            "neighbors": 0,
+            "checked": 9,
+            "formats": []
+          },
+          {
+            "scene": "migration",
+            "order": 1,
+            "gained": [],
+            "lost": [],
+            "both_wrong": [],
+            "unverified": [
+              12
+            ],
+            "changed": [],
+            "missing": [],
+            "extra_sources": 0,
+            "neighbors": 0,
+            "checked": 8,
+            "formats": []
+          },
+          {
+            "scene": "migration",
+            "order": 2,
+            "gained": [],
+            "lost": [],
+            "both_wrong": [],
+            "unverified": [
+              12
+            ],
+            "changed": [],
+            "missing": [],
+            "extra_sources": 0,
+            "neighbors": 0,
+            "checked": 8,
+            "formats": []
+          },
+          {
+            "scene": "detour4",
+            "order": 1,
+            "gained": [],
+            "lost": [],
+            "both_wrong": [],
+            "unverified": [],
+            "changed": [],
+            "missing": [],
+            "extra_sources": 0,
+            "neighbors": 0,
+            "checked": 5,
+            "formats": []
+          },
+          {
+            "scene": "detour4",
+            "order": 2,
+            "gained": [],
+            "lost": [],
+            "both_wrong": [],
+            "unverified": [],
+            "changed": [],
+            "missing": [],
+            "extra_sources": 0,
+            "neighbors": 0,
+            "checked": 5,
+            "formats": []
+          }
+        ],
+        "counts": {
+          "gained": 0,
+          "lost": 0,
+          "both_wrong": 0,
+          "unverified": 2,
+          "missing": 0,
+          "changed": 0,
+          "formats": 0,
+          "extra_sources": 126,
+          "neighbors": 0,
+          "checked": 62,
+          "skipped": 0
+        }
+      },
+      "regression": {
+        "normal": {
+          "input_fresh": 11221,
+          "cache_read": 396804,
+          "cache_write": 0,
+          "output": 2303,
+          "input": 408025,
+          "total": 410328,
+          "turns": 24,
+          "exact": 22,
+          "probes": 10,
+          "solved": 9,
+          "abstained": 0,
+          "independent_fresh": 370,
+          "independent_count": 2,
+          "return_fresh": 0,
+          "return_count": 0
+        },
+        "clean": {
+          "input_fresh": 17244,
+          "cache_read": 327200,
+          "cache_write": 0,
+          "output": 2683,
+          "input": 344444,
+          "total": 347127,
+          "turns": 24,
+          "exact": 24,
+          "probes": 10,
+          "solved": 10,
+          "abstained": 0,
+          "independent_fresh": 758,
+          "independent_count": 2,
+          "return_fresh": 0,
+          "return_count": 0
+        },
+        "change_percent": {
+          "input": -15.58,
+          "input_fresh": 53.68,
+          "total": -15.4
+        },
+        "by_order": [
+          {
+            "normal": {
+              "input_fresh": 5847,
+              "cache_read": 199429,
+              "cache_write": 0,
+              "output": 1354,
+              "input": 205276,
+              "total": 206630,
+              "turns": 12,
+              "exact": 10,
+              "probes": 5,
+              "solved": 4,
+              "abstained": 0,
+              "independent_fresh": 184,
+              "independent_count": 1,
+              "return_fresh": 0,
+              "return_count": 0
+            },
+            "clean": {
+              "input_fresh": 8750,
+              "cache_read": 163984,
+              "cache_write": 0,
+              "output": 1371,
+              "input": 172734,
+              "total": 174105,
+              "turns": 12,
+              "exact": 12,
+              "probes": 5,
+              "solved": 5,
+              "abstained": 0,
+              "independent_fresh": 379,
+              "independent_count": 1,
+              "return_fresh": 0,
+              "return_count": 0
+            },
+            "change_percent": {
+              "input": -15.85,
+              "input_fresh": 49.65,
+              "total": -15.74
+            }
+          },
+          {
+            "normal": {
+              "input_fresh": 5374,
+              "cache_read": 197375,
+              "cache_write": 0,
+              "output": 949,
+              "input": 202749,
+              "total": 203698,
+              "turns": 12,
+              "exact": 12,
+              "probes": 5,
+              "solved": 5,
+              "abstained": 0,
+              "independent_fresh": 186,
+              "independent_count": 1,
+              "return_fresh": 0,
+              "return_count": 0
+            },
+            "clean": {
+              "input_fresh": 8494,
+              "cache_read": 163216,
+              "cache_write": 0,
+              "output": 1312,
+              "input": 171710,
+              "total": 173022,
+              "turns": 12,
+              "exact": 12,
+              "probes": 5,
+              "solved": 5,
+              "abstained": 0,
+              "independent_fresh": 379,
+              "independent_count": 1,
+              "return_fresh": 0,
+              "return_count": 0
+            },
+            "change_percent": {
+              "input": -15.31,
+              "input_fresh": 58.06,
+              "total": -15.06
+            }
+          }
+        ],
+        "checks": [
+          {
+            "scene": "roster",
+            "order": 1,
+            "gained": [
+              10
+            ],
+            "lost": [],
+            "both_wrong": [],
+            "unverified": [],
+            "changed": [],
+            "missing": [],
+            "extra_sources": 30,
+            "neighbors": 0,
+            "checked": 6,
+            "formats": []
+          },
+          {
+            "scene": "roster",
+            "order": 2,
+            "gained": [],
+            "lost": [],
+            "both_wrong": [],
+            "unverified": [],
+            "changed": [],
+            "missing": [],
+            "extra_sources": 30,
+            "neighbors": 0,
+            "checked": 6,
+            "formats": []
+          }
+        ],
+        "counts": {
+          "gained": 1,
+          "lost": 0,
+          "both_wrong": 0,
+          "unverified": 0,
+          "missing": 0,
+          "changed": 0,
+          "formats": 0,
+          "extra_sources": 60,
+          "neighbors": 0,
+          "checked": 12,
+          "skipped": 0
+        }
+      },
+      "holdout": {
+        "normal": {
+          "input_fresh": 15353,
+          "cache_read": 656273,
+          "cache_write": 0,
+          "output": 1647,
+          "input": 671626,
+          "total": 673273,
+          "turns": 42,
+          "exact": 42,
+          "probes": 18,
+          "solved": 18,
+          "abstained": 0,
+          "independent_fresh": 756,
+          "independent_count": 4,
+          "return_fresh": 0,
+          "return_count": 0
+        },
+        "clean": {
+          "input_fresh": 31102,
+          "cache_read": 568124,
+          "cache_write": 0,
+          "output": 1988,
+          "input": 599226,
+          "total": 601214,
+          "turns": 42,
+          "exact": 42,
+          "probes": 18,
+          "solved": 18,
+          "abstained": 0,
+          "independent_fresh": 1526,
+          "independent_count": 4,
+          "return_fresh": 0,
+          "return_count": 0
+        },
+        "change_percent": {
+          "input": -10.78,
+          "input_fresh": 102.58,
+          "total": -10.7
+        },
+        "by_order": [
+          {
+            "normal": {
+              "input_fresh": 7662,
+              "cache_read": 328101,
+              "cache_write": 0,
+              "output": 788,
+              "input": 335763,
+              "total": 336551,
+              "turns": 21,
+              "exact": 21,
+              "probes": 9,
+              "solved": 9,
+              "abstained": 0,
+              "independent_fresh": 351,
+              "independent_count": 2,
+              "return_fresh": 0,
+              "return_count": 0
+            },
+            "clean": {
+              "input_fresh": 15349,
+              "cache_read": 283934,
+              "cache_write": 0,
+              "output": 984,
+              "input": 299283,
+              "total": 300267,
+              "turns": 21,
+              "exact": 21,
+              "probes": 9,
+              "solved": 9,
+              "abstained": 0,
+              "independent_fresh": 763,
+              "independent_count": 2,
+              "return_fresh": 0,
+              "return_count": 0
+            },
+            "change_percent": {
+              "input": -10.86,
+              "input_fresh": 100.33,
+              "total": -10.78
+            }
+          },
+          {
+            "normal": {
+              "input_fresh": 7691,
+              "cache_read": 328172,
+              "cache_write": 0,
+              "output": 859,
+              "input": 335863,
+              "total": 336722,
+              "turns": 21,
+              "exact": 21,
+              "probes": 9,
+              "solved": 9,
+              "abstained": 0,
+              "independent_fresh": 405,
+              "independent_count": 2,
+              "return_fresh": 0,
+              "return_count": 0
+            },
+            "clean": {
+              "input_fresh": 15753,
+              "cache_read": 284190,
+              "cache_write": 0,
+              "output": 1004,
+              "input": 299943,
+              "total": 300947,
+              "turns": 21,
+              "exact": 21,
+              "probes": 9,
+              "solved": 9,
+              "abstained": 0,
+              "independent_fresh": 763,
+              "independent_count": 2,
+              "return_fresh": 0,
+              "return_count": 0
+            },
+            "change_percent": {
+              "input": -10.69,
+              "input_fresh": 104.82,
+              "total": -10.62
+            }
+          }
+        ],
+        "checks": [
+          {
+            "scene": "freight",
+            "order": 1,
+            "gained": [],
+            "lost": [],
+            "both_wrong": [],
+            "unverified": [],
+            "changed": [],
+            "missing": [],
+            "extra_sources": 28,
+            "neighbors": 316,
+            "checked": 6,
+            "formats": []
+          },
+          {
+            "scene": "freight",
+            "order": 2,
+            "gained": [],
+            "lost": [],
+            "both_wrong": [],
+            "unverified": [],
+            "changed": [],
+            "missing": [],
+            "extra_sources": 28,
+            "neighbors": 316,
+            "checked": 6,
+            "formats": []
+          },
+          {
+            "scene": "venue",
+            "order": 1,
+            "gained": [],
+            "lost": [],
+            "both_wrong": [],
+            "unverified": [],
+            "changed": [],
+            "missing": [],
+            "extra_sources": 19,
+            "neighbors": 0,
+            "checked": 5,
+            "formats": []
+          },
+          {
+            "scene": "venue",
+            "order": 2,
+            "gained": [],
+            "lost": [],
+            "both_wrong": [],
+            "unverified": [],
+            "changed": [],
+            "missing": [],
+            "extra_sources": 19,
+            "neighbors": 0,
+            "checked": 5,
+            "formats": []
+          }
+        ],
+        "counts": {
+          "gained": 0,
+          "lost": 0,
+          "both_wrong": 0,
+          "unverified": 0,
+          "missing": 0,
+          "changed": 0,
+          "formats": 0,
+          "extra_sources": 94,
+          "neighbors": 632,
+          "checked": 22,
+          "skipped": 0
+        }
+      },
+      "overall": {
+        "normal": {
+          "input_fresh": 58955,
+          "cache_read": 2754075,
+          "cache_write": 0,
+          "output": 7832,
+          "input": 2813030,
+          "total": 2820862,
+          "turns": 172,
+          "exact": 170,
+          "probes": 78,
+          "solved": 77,
+          "abstained": 0,
+          "independent_fresh": 3592,
+          "independent_count": 20,
+          "return_fresh": 747,
+          "return_count": 4
+        },
+        "clean": {
+          "input_fresh": 97304,
+          "cache_read": 2327200,
+          "cache_write": 0,
+          "output": 9152,
+          "input": 2424504,
+          "total": 2433656,
+          "turns": 172,
+          "exact": 172,
+          "probes": 78,
+          "solved": 78,
+          "abstained": 0,
+          "independent_fresh": 7602,
+          "independent_count": 20,
+          "return_fresh": 1189,
+          "return_count": 4
+        },
+        "change_percent": {
+          "input": -13.81,
+          "input_fresh": 65.05,
+          "total": -13.73
+        },
+        "by_order": [
+          {
+            "normal": {
+              "input_fresh": 29850,
+              "cache_read": 1379342,
+              "cache_write": 0,
+              "output": 4267,
+              "input": 1409192,
+              "total": 1413459,
+              "turns": 86,
+              "exact": 84,
+              "probes": 39,
+              "solved": 38,
+              "abstained": 0,
+              "independent_fresh": 1793,
+              "independent_count": 10,
+              "return_fresh": 381,
+              "return_count": 2
+            },
+            "clean": {
+              "input_fresh": 48246,
+              "cache_read": 1164260,
+              "cache_write": 0,
+              "output": 4597,
+              "input": 1212506,
+              "total": 1217103,
+              "turns": 86,
+              "exact": 86,
+              "probes": 39,
+              "solved": 39,
+              "abstained": 0,
+              "independent_fresh": 3801,
+              "independent_count": 10,
+              "return_fresh": 567,
+              "return_count": 2
+            },
+            "change_percent": {
+              "input": -13.96,
+              "input_fresh": 61.63,
+              "total": -13.89
+            }
+          },
+          {
+            "normal": {
+              "input_fresh": 29105,
+              "cache_read": 1374733,
+              "cache_write": 0,
+              "output": 3565,
+              "input": 1403838,
+              "total": 1407403,
+              "turns": 86,
+              "exact": 86,
+              "probes": 39,
+              "solved": 39,
+              "abstained": 0,
+              "independent_fresh": 1799,
+              "independent_count": 10,
+              "return_fresh": 366,
+              "return_count": 2
+            },
+            "clean": {
+              "input_fresh": 49058,
+              "cache_read": 1162940,
+              "cache_write": 0,
+              "output": 4555,
+              "input": 1211998,
+              "total": 1216553,
+              "turns": 86,
+              "exact": 86,
+              "probes": 39,
+              "solved": 39,
+              "abstained": 0,
+              "independent_fresh": 3801,
+              "independent_count": 10,
+              "return_fresh": 622,
+              "return_count": 2
+            },
+            "change_percent": {
+              "input": -13.67,
+              "input_fresh": 68.56,
+              "total": -13.56
+            }
+          }
+        ],
+        "checks": [
+          {
+            "scene": "festival",
+            "order": 1,
+            "gained": [],
+            "lost": [],
+            "both_wrong": [],
+            "unverified": [],
+            "changed": [],
+            "missing": [],
+            "extra_sources": 60,
+            "neighbors": 0,
+            "checked": 9,
+            "formats": []
+          },
+          {
+            "scene": "festival",
+            "order": 2,
+            "gained": [],
+            "lost": [],
+            "both_wrong": [],
+            "unverified": [],
+            "changed": [],
+            "missing": [],
+            "extra_sources": 60,
+            "neighbors": 0,
+            "checked": 9,
+            "formats": []
+          },
+          {
+            "scene": "transfer",
+            "order": 1,
+            "gained": [],
+            "lost": [],
+            "both_wrong": [],
+            "unverified": [],
+            "changed": [],
+            "missing": [],
+            "extra_sources": 3,
+            "neighbors": 0,
+            "checked": 9,
+            "formats": []
+          },
+          {
+            "scene": "transfer",
+            "order": 2,
+            "gained": [],
+            "lost": [],
+            "both_wrong": [],
+            "unverified": [],
+            "changed": [],
+            "missing": [],
+            "extra_sources": 3,
+            "neighbors": 0,
+            "checked": 9,
+            "formats": []
+          },
+          {
+            "scene": "migration",
+            "order": 1,
+            "gained": [],
+            "lost": [],
+            "both_wrong": [],
+            "unverified": [
+              12
+            ],
+            "changed": [],
+            "missing": [],
+            "extra_sources": 0,
+            "neighbors": 0,
+            "checked": 8,
+            "formats": []
+          },
+          {
+            "scene": "migration",
+            "order": 2,
+            "gained": [],
+            "lost": [],
+            "both_wrong": [],
+            "unverified": [
+              12
+            ],
+            "changed": [],
+            "missing": [],
+            "extra_sources": 0,
+            "neighbors": 0,
+            "checked": 8,
+            "formats": []
+          },
+          {
+            "scene": "detour4",
+            "order": 1,
+            "gained": [],
+            "lost": [],
+            "both_wrong": [],
+            "unverified": [],
+            "changed": [],
+            "missing": [],
+            "extra_sources": 0,
+            "neighbors": 0,
+            "checked": 5,
+            "formats": []
+          },
+          {
+            "scene": "detour4",
+            "order": 2,
+            "gained": [],
+            "lost": [],
+            "both_wrong": [],
+            "unverified": [],
+            "changed": [],
+            "missing": [],
+            "extra_sources": 0,
+            "neighbors": 0,
+            "checked": 5,
+            "formats": []
+          },
+          {
+            "scene": "roster",
+            "order": 1,
+            "gained": [
+              10
+            ],
+            "lost": [],
+            "both_wrong": [],
+            "unverified": [],
+            "changed": [],
+            "missing": [],
+            "extra_sources": 30,
+            "neighbors": 0,
+            "checked": 6,
+            "formats": []
+          },
+          {
+            "scene": "roster",
+            "order": 2,
+            "gained": [],
+            "lost": [],
+            "both_wrong": [],
+            "unverified": [],
+            "changed": [],
+            "missing": [],
+            "extra_sources": 30,
+            "neighbors": 0,
+            "checked": 6,
+            "formats": []
+          },
+          {
+            "scene": "freight",
+            "order": 1,
+            "gained": [],
+            "lost": [],
+            "both_wrong": [],
+            "unverified": [],
+            "changed": [],
+            "missing": [],
+            "extra_sources": 28,
+            "neighbors": 316,
+            "checked": 6,
+            "formats": []
+          },
+          {
+            "scene": "freight",
+            "order": 2,
+            "gained": [],
+            "lost": [],
+            "both_wrong": [],
+            "unverified": [],
+            "changed": [],
+            "missing": [],
+            "extra_sources": 28,
+            "neighbors": 316,
+            "checked": 6,
+            "formats": []
+          },
+          {
+            "scene": "venue",
+            "order": 1,
+            "gained": [],
+            "lost": [],
+            "both_wrong": [],
+            "unverified": [],
+            "changed": [],
+            "missing": [],
+            "extra_sources": 19,
+            "neighbors": 0,
+            "checked": 5,
+            "formats": []
+          },
+          {
+            "scene": "venue",
+            "order": 2,
+            "gained": [],
+            "lost": [],
+            "both_wrong": [],
+            "unverified": [],
+            "changed": [],
+            "missing": [],
+            "extra_sources": 19,
+            "neighbors": 0,
+            "checked": 5,
+            "formats": []
+          }
+        ],
+        "counts": {
+          "gained": 1,
+          "lost": 0,
+          "both_wrong": 0,
+          "unverified": 2,
+          "missing": 0,
+          "changed": 0,
+          "formats": 0,
+          "extra_sources": 280,
+          "neighbors": 632,
+          "checked": 96,
+          "skipped": 0
+        }
+      }
+    }
+  }
+}

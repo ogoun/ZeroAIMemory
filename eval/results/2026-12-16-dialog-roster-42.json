@@ -1,0 +1,2080 @@
+{
+  "synthetic": true,
+  "held_out": true,
+  "roster_sha256": "5ac37012aaac494264f546b3cfa17c1055d2227981717869931526343994c4e6",
+  "workflow": "df3c2748fee8c4bd6b0b13a9d0058ed01efc6794123d41fceea738ec54a6559a",
+  "agents": {
+    "codex": {
+      "source_sha256": "7c947c4e233f8c014f8e512ca6562f823b52de1458992803a0c3e8fd07d4565d",
+      "pairs": [
+        {
+          "normal": {
+            "input_fresh": 3383,
+            "cache_read": 187752,
+            "cache_write": 0,
+            "output": 83,
+            "input": 191135,
+            "total": 191218,
+            "turns": 12,
+            "exact": 12,
+            "probes": 5,
+            "solved": 5,
+            "abstained": 0,
+            "independent_count": 1,
+            "independent_fresh": 29,
+            "return_count": 0,
+            "return_fresh": 0,
+            "fresh_by_turn": [
+              1721,
+              54,
+              29,
+              1127,
+              69,
+              46,
+              74,
+              40,
+              64,
+              55,
+              51,
+              53
+            ],
+            "missed": [],
+            "passed": true
+          },
+          "clean": {
+            "input_fresh": 5076,
+            "cache_read": 163003,
+            "cache_write": 0,
+            "output": 83,
+            "input": 168079,
+            "total": 168162,
+            "turns": 12,
+            "exact": 12,
+            "probes": 5,
+            "solved": 5,
+            "abstained": 0,
+            "independent_count": 1,
+            "independent_fresh": 88,
+            "return_count": 0,
+            "return_fresh": 0,
+            "fresh_by_turn": [
+              1127,
+              90,
+              88,
+              1260,
+              233,
+              235,
+              74,
+              353,
+              410,
+              459,
+              496,
+              251
+            ],
+            "missed": [],
+            "passed": true,
+            "receipts": 12,
+            "skipped": [],
+            "retained": [
+              1,
+              2,
+              0,
+              3,
+              3,
+              5,
+              6,
+              5,
+              5,
+              3,
+              5,
+              11
+            ],
+            "packet_bytes": [
+              0,
+              0,
+              0,
+              279,
+              388,
+              0,
+              0,
+              784,
+              885,
+              1631,
+              1370,
+              0
+            ],
+            "independent_empty": true,
+            "table_lines": [
+              [],
+              [
+                3
+              ],
+              [],
+              [
+                3
+              ],
+              [
+                3
+              ],
+              [
+                3,
+                3
+              ],
+              [
+                3,
+                3
+              ],
+              [
+                3,
+                3
+              ],
+              [
+                3,
+                3
+              ],
+              [
+                3
+              ],
+              [
+                3,
+                3
+              ],
+              [
+                3,
+                3
+              ]
+            ],
+            "packed_rows": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ],
+            "prefix_bytes": [
+              67075,
+              67075,
+              67075,
+              67075,
+              67075,
+              67075,
+              67075,
+              67075,
+              67075,
+              67075,
+              67075,
+              67075
+            ],
+            "history_bytes": [
+              943,
+              5134,
+              6059,
+              6878,
+              11068,
+              12073,
+              13036,
+              14132,
+              14951,
+              15934,
+              16883,
+              17801
+            ],
+            "kept_bytes": [
+              942,
+              1774,
+              0,
+              2699,
+              2699,
+              4535,
+              5498,
+              4535,
+              4535,
+              2699,
+              4535,
+              10263
+            ],
+            "ms": [
+              27,
+              18,
+              15,
+              28,
+              27,
+              26,
+              32,
+              29,
+              29,
+              32,
+              32,
+              32
+            ]
+          },
+          "change_percent": {
+            "input": -12.06,
+            "input_fresh": 50.04,
+            "total": -12.06
+          },
+          "evidence": [
+            {
+              "turn": 1,
+              "proven": true,
+              "unchanged": true,
+              "sources": {
+                "0": []
+              }
+            },
+            {
+              "turn": 2,
+              "proven": true,
+              "unchanged": true,
+              "sources": {
+                "0": [],
+                "1": [
+                  0,
+                  26,
+                  101
+                ]
+              }
+            },
+            {
+              "turn": 3,
+              "proven": true,
+              "unchanged": true,
+              "sources": {},
+              "missing": [],
+              "extra": [],
+              "neighbors": 0
+            },
+            {
+              "turn": 4,
+              "proven": true,
+              "unchanged": true,
+              "sources": {
+                "0": [],
+                "1": [
+                  0,
+                  62,
+                  101
+                ],
+                "2": [],
+                "3": []
+              }
+            },
+            {
+              "turn": 5,
+              "proven": true,
+              "unchanged": true,
+              "sources": {
+                "0": [],
+                "1": [
+                  0,
+                  62,
+                  101
+                ],
+                "2": [],
+                "3": [],
+                "4": [
+                  0,
+                  62,
+                  101
+                ]
+              }
+            },
+            {
+              "turn": 6,
+              "proven": true,
+              "unchanged": true,
+              "sources": {
+                "0": [],
+                "1": [
+                  0,
+                  62,
+                  101
+                ],
+                "2": [],
+                "4": [
+                  0,
+                  62,
+                  101
+                ],
+                "5": []
+              },
+              "missing": [],
+              "extra": [
+                1,
+                2,
+                4
+              ],
+              "neighbors": 0
+            },
+            {
+              "turn": 7,
+              "proven": true,
+              "unchanged": true,
+              "sources": {
+                "0": [],
+                "1": [
+                  0,
+                  62,
+                  101
+                ],
+                "2": [],
+                "4": [
+                  0,
+                  62,
+                  101
+                ],
+                "5": [],
+                "6": []
+              }
+            },
+            {
+              "turn": 8,
+              "proven": true,
+              "unchanged": true,
+              "sources": {
+                "0": [],
+                "1": [
+                  0,
+                  62,
+                  101
+                ],
+                "2": [],
+                "4": [
+                  0,
+                  62,
+                  101
+                ],
+                "5": [],
+                "6": [],
+                "7": []
+              },
+              "missing": [],
+              "extra": [
+                0,
+                2,
+                5,
+                6
+              ],
+              "neighbors": 0
+            },
+            {
+              "turn": 9,
+              "proven": true,
+              "unchanged": true,
+              "sources": {
+                "0": [],
+                "1": [
+                  0,
+                  62,
+                  101
+                ],
+                "2": [],
+                "4": [
+                  0,
+                  62,
+                  101
+                ],
+                "5": [],
+                "6": [],
+                "7": [],
+                "8": []
+              }
+            },
+            {
+              "turn": 10,
+              "proven": true,
+              "unchanged": true,
+              "sources": {
+                "0": [],
+                "1": [
+                  0,
+                  62,
+                  101
+                ],
+                "2": [],
+                "3": [],
+                "4": [
+                  0,
+                  62,
+                  101
+                ],
+                "5": [],
+                "6": [],
+                "7": [],
+                "8": [],
+                "9": []
+              },
+              "missing": [],
+              "extra": [
+                1,
+                2,
+                3,
+                5,
+                6,
+                8
+              ],
+              "neighbors": 0
+            },
+            {
+              "turn": 11,
+              "proven": true,
+              "unchanged": true,
+              "sources": {
+                "0": [],
+                "1": [
+                  0,
+                  62,
+                  101
+                ],
+                "2": [],
+                "4": [
+                  0,
+                  62,
+                  101
+                ],
+                "5": [],
+                "6": [],
+                "7": [],
+                "8": [],
+                "9": [],
+                "10": []
+              },
+              "missing": [],
+              "extra": [
+                0,
+                1,
+                2,
+                4,
+                6,
+                7,
+                8,
+                9,
+                10
+              ],
+              "neighbors": 0
+            },
+            {
+              "turn": 12,
+              "proven": true,
+              "unchanged": true,
+              "sources": {
+                "0": [],
+                "1": [
+                  0,
+                  62,
+                  101
+                ],
+                "2": [],
+                "4": [
+                  0,
+                  62,
+                  101
+                ],
+                "5": [],
+                "6": [],
+                "7": [],
+                "8": [],
+                "9": [],
+                "10": [],
+                "11": []
+              },
+              "missing": [],
+              "extra": [
+                1,
+                2,
+                5,
+                6,
+                8,
+                9,
+                10,
+                11
+              ],
+              "neighbors": 0
+            }
+          ]
+        },
+        {
+          "normal": {
+            "input_fresh": 3559,
+            "cache_read": 194110,
+            "cache_write": 0,
+            "output": 83,
+            "input": 197669,
+            "total": 197752,
+            "turns": 12,
+            "exact": 12,
+            "probes": 5,
+            "solved": 5,
+            "abstained": 0,
+            "independent_count": 1,
+            "independent_fresh": 29,
+            "return_count": 0,
+            "return_fresh": 0,
+            "fresh_by_turn": [
+              1303,
+              648,
+              29,
+              1127,
+              69,
+              46,
+              74,
+              40,
+              64,
+              55,
+              51,
+              53
+            ],
+            "missed": [],
+            "passed": true
+          },
+          "clean": {
+            "input_fresh": 10382,
+            "cache_read": 169701,
+            "cache_write": 0,
+            "output": 83,
+            "input": 180083,
+            "total": 180166,
+            "turns": 12,
+            "exact": 12,
+            "probes": 5,
+            "solved": 5,
+            "abstained": 0,
+            "independent_count": 1,
+            "independent_fresh": 1222,
+            "return_count": 0,
+            "return_fresh": 0,
+            "fresh_by_turn": [
+              1127,
+              630,
+              1222,
+              2398,
+              1376,
+              1369,
+              74,
+              1501,
+              64,
+              267,
+              103,
+              251
+            ],
+            "missed": [],
+            "passed": true,
+            "receipts": 12,
+            "skipped": [],
+            "retained": [
+              1,
+              2,
+              0,
+              4,
+              5,
+              5,
+              6,
+              7,
+              8,
+              10,
+              10,
+              11
+            ],
+            "packet_bytes": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ],
+            "independent_empty": true,
+            "table_lines": [
+              [],
+              [
+                3
+              ],
+              [],
+              [
+                3
+              ],
+              [
+                3,
+                3
+              ],
+              [
+                3,
+                3
+              ],
+              [
+                3,
+                3
+              ],
+              [
+                3,
+                3
+              ],
+              [
+                3,
+                3
+              ],
+              [
+                3,
+                3
+              ],
+              [
+                3,
+                3
+              ],
+              [
+                3,
+                3
+              ]
+            ],
+            "packed_rows": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ],
+            "prefix_bytes": [
+              67071,
+              67071,
+              67071,
+              67071,
+              67071,
+              67071,
+              67071,
+              67071,
+              67071,
+              67071,
+              67071,
+              67071
+            ],
+            "history_bytes": [
+              943,
+              5134,
+              8055,
+              11018,
+              15209,
+              16215,
+              17177,
+              18274,
+              19095,
+              20078,
+              21029,
+              21945
+            ],
+            "kept_bytes": [
+              942,
+              1774,
+              1994,
+              7467,
+              8299,
+              8676,
+              9638,
+              10540,
+              11361,
+              13168,
+              13295,
+              14406
+            ],
+            "ms": [
+              26,
+              19,
+              15,
+              29,
+              27,
+              26,
+              29,
+              29,
+              63,
+              31,
+              31,
+              31
+            ]
+          },
+          "change_percent": {
+            "input": -8.9,
+            "input_fresh": 191.71,
+            "total": -8.89
+          },
+          "evidence": [
+            {
+              "turn": 1,
+              "proven": true,
+              "unchanged": true,
+              "sources": {
+                "0": []
+              }
+            },
+            {
+              "turn": 2,
+              "proven": true,
+              "unchanged": true,
+              "sources": {
+                "0": [],
+                "1": [
+                  0,
+                  26,
+                  101
+                ]
+              }
+            },
+            {
+              "turn": 3,
+              "proven": true,
+              "unchanged": true,
+              "sources": {},
+              "missing": [],
+              "extra": [],
+              "neighbors": 0
+            },
+            {
+              "turn": 4,
+              "proven": true,
+              "unchanged": true,
+              "sources": {
+                "0": [],
+                "1": [
+                  0,
+                  62,
+                  101
+                ],
+                "2": [],
+                "3": []
+              }
+            },
+            {
+              "turn": 5,
+              "proven": true,
+              "unchanged": true,
+              "sources": {
+                "0": [],
+                "1": [
+                  0,
+                  62,
+                  101
+                ],
+                "2": [],
+                "3": [],
+                "4": [
+                  0,
+                  62,
+                  101
+                ]
+              }
+            },
+            {
+              "turn": 6,
+              "proven": true,
+              "unchanged": true,
+              "sources": {
+                "0": [],
+                "1": [
+                  0,
+                  62,
+                  101
+                ],
+                "2": [],
+                "4": [
+                  0,
+                  62,
+                  101
+                ],
+                "5": []
+              },
+              "missing": [],
+              "extra": [
+                1,
+                2,
+                4
+              ],
+              "neighbors": 0
+            },
+            {
+              "turn": 7,
+              "proven": true,
+              "unchanged": true,
+              "sources": {
+                "0": [],
+                "1": [
+                  0,
+                  62,
+                  101
+                ],
+                "2": [],
+                "4": [
+                  0,
+                  62,
+                  101
+                ],
+                "5": [],
+                "6": []
+              }
+            },
+            {
+              "turn": 8,
+              "proven": true,
+              "unchanged": true,
+              "sources": {
+                "0": [],
+                "1": [
+                  0,
+                  62,
+                  101
+                ],
+                "2": [],
+                "4": [
+                  0,
+                  62,
+                  101
+                ],
+                "5": [],
+                "6": [],
+                "7": []
+              },
+              "missing": [],
+              "extra": [
+                0,
+                2,
+                5,
+                6
+              ],
+              "neighbors": 0
+            },
+            {
+              "turn": 9,
+              "proven": true,
+              "unchanged": true,
+              "sources": {
+                "0": [],
+                "1": [
+                  0,
+                  62,
+                  101
+                ],
+                "2": [],
+                "4": [
+                  0,
+                  62,
+                  101
+                ],
+                "5": [],
+                "6": [],
+                "7": [],
+                "8": []
+              }
+            },
+            {
+              "turn": 10,
+              "proven": true,
+              "unchanged": true,
+              "sources": {
+                "0": [],
+                "1": [
+                  0,
+                  62,
+                  101
+                ],
+                "2": [],
+                "3": [],
+                "4": [
+                  0,
+                  62,
+                  101
+                ],
+                "5": [],
+                "6": [],
+                "7": [],
+                "8": [],
+                "9": []
+              },
+              "missing": [],
+              "extra": [
+                1,
+                2,
+                3,
+                5,
+                6,
+                8
+              ],
+              "neighbors": 0
+            },
+            {
+              "turn": 11,
+              "proven": true,
+              "unchanged": true,
+              "sources": {
+                "0": [],
+                "1": [
+                  0,
+                  62,
+                  101
+                ],
+                "2": [],
+                "4": [
+                  0,
+                  62,
+                  101
+                ],
+                "5": [],
+                "6": [],
+                "7": [],
+                "8": [],
+                "9": [],
+                "10": []
+              },
+              "missing": [],
+              "extra": [
+                0,
+                1,
+                2,
+                4,
+                6,
+                7,
+                8,
+                9,
+                10
+              ],
+              "neighbors": 0
+            },
+            {
+              "turn": 12,
+              "proven": true,
+              "unchanged": true,
+              "sources": {
+                "0": [],
+                "1": [
+                  0,
+                  62,
+                  101
+                ],
+                "2": [],
+                "4": [
+                  0,
+                  62,
+                  101
+                ],
+                "5": [],
+                "6": [],
+                "7": [],
+                "8": [],
+                "9": [],
+                "10": [],
+                "11": []
+              },
+              "missing": [],
+              "extra": [
+                1,
+                2,
+                5,
+                6,
+                8,
+                9,
+                10,
+                11
+              ],
+              "neighbors": 0
+            }
+          ]
+        }
+      ],
+      "client": {
+        "version": "codex-cli 0.177.3",
+        "model": "gpt-6.3-astra"
+      },
+      "totals": {
+        "normal": {
+          "input_fresh": 6942,
+          "cache_read": 381862,
+          "cache_write": 0,
+          "output": 166,
+          "input": 388804,
+          "total": 388970,
+          "turns": 24,
+          "exact": 24,
+          "probes": 10,
+          "solved": 10,
+          "abstained": 0,
+          "independent_fresh": 58,
+          "independent_count": 2,
+          "return_fresh": 0,
+          "return_count": 0
+        },
+        "clean": {
+          "input_fresh": 15458,
+          "cache_read": 332704,
+          "cache_write": 0,
+          "output": 166,
+          "input": 348162,
+          "total": 348328,
+          "turns": 24,
+          "exact": 24,
+          "probes": 10,
+          "solved": 10,
+          "abstained": 0,
+          "independent_fresh": 1310,
+          "independent_count": 2,
+          "return_fresh": 0,
+          "return_count": 0
+        }
+      }
+    },
+    "kimi-code": {
+      "source_sha256": "bec9e10f5e3c6415e65a4a12f5cfe7eb68067175d8e4e1efbee60560e3543d8d",
+      "pairs": [
+        {
+          "normal": {
+            "input_fresh": 5847,
+            "cache_read": 199429,
+            "cache_write": 0,
+            "output": 1354,
+            "input": 205276,
+            "total": 206630,
+            "turns": 12,
+            "exact": 10,
+            "probes": 5,
+            "solved": 4,
+            "abstained": 0,
+            "independent_count": 1,
+            "independent_fresh": 184,
+            "return_count": 0,
+            "return_fresh": 0,
+            "fresh_by_turn": [
+              1453,
+              239,
+              184,
+              1361,
+              217,
+              197,
+              419,
+              214,
+              242,
+              716,
+              382,
+              223
+            ],
+            "missed": [
+              9,
+              10
+            ],
+            "passed": false
+          },
+          "clean": {
+            "input_fresh": 8750,
+            "cache_read": 163984,
+            "cache_write": 0,
+            "output": 1371,
+            "input": 172734,
+            "total": 174105,
+            "turns": 12,
+            "exact": 12,
+            "probes": 5,
+            "solved": 5,
+            "abstained": 0,
+            "independent_count": 1,
+            "independent_fresh": 379,
+            "return_count": 0,
+            "return_fresh": 0,
+            "fresh_by_turn": [
+              1450,
+              383,
+              379,
+              1779,
+              461,
+              594,
+              495,
+              494,
+              311,
+              492,
+              418,
+              1494
+            ],
+            "missed": [],
+            "passed": true,
+            "receipts": 12,
+            "skipped": [],
+            "retained": [
+              1,
+              2,
+              0,
+              3,
+              3,
+              5,
+              6,
+              5,
+              5,
+              3,
+              5,
+              11
+            ],
+            "packet_bytes": [
+              0,
+              0,
+              0,
+              279,
+              388,
+              0,
+              0,
+              784,
+              885,
+              1631,
+              1370,
+              0
+            ],
+            "independent_empty": true,
+            "table_lines": [
+              [],
+              [
+                3
+              ],
+              [],
+              [
+                3
+              ],
+              [
+                3
+              ],
+              [
+                3,
+                3
+              ],
+              [
+                3,
+                3
+              ],
+              [
+                3,
+                3
+              ],
+              [
+                3,
+                3
+              ],
+              [
+                3
+              ],
+              [
+                3,
+                3
+              ],
+              [
+                3,
+                3
+              ]
+            ],
+            "packed_rows": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ],
+            "prefix_bytes": [
+              11759,
+              11759,
+              11759,
+              11759,
+              11759,
+              11759,
+              11759,
+              11759,
+              11759,
+              11759,
+              11759,
+              11759
+            ],
+            "history_bytes": [
+              1560,
+              5759,
+              6883,
+              7631,
+              11880,
+              12890,
+              13953,
+              15087,
+              16021,
+              19037,
+              20553,
+              21478
+            ],
+            "kept_bytes": [
+              1559,
+              1913,
+              800,
+              2551,
+              2551,
+              3479,
+              4056,
+              3479,
+              3479,
+              2551,
+              3479,
+              9151
+            ],
+            "ms": [
+              23,
+              20,
+              11,
+              27,
+              26,
+              22,
+              25,
+              27,
+              27,
+              28,
+              29,
+              29
+            ]
+          },
+          "change_percent": {
+            "input": -15.85,
+            "input_fresh": 49.65,
+            "total": -15.74
+          },
+          "evidence": [
+            {
+              "turn": 1,
+              "proven": true,
+              "unchanged": true,
+              "sources": {
+                "0": []
+              }
+            },
+            {
+              "turn": 2,
+              "proven": true,
+              "unchanged": true,
+              "sources": {
+                "0": [],
+                "1": [
+                  0,
+                  26,
+                  101
+                ]
+              }
+            },
+            {
+              "turn": 3,
+              "proven": true,
+              "unchanged": true,
+              "sources": {},
+              "missing": [],
+              "extra": [],
+              "neighbors": 0
+            },
+            {
+              "turn": 4,
+              "proven": true,
+              "unchanged": true,
+              "sources": {
+                "0": [],
+                "1": [
+                  0,
+                  62,
+                  101
+                ],
+                "2": [],
+                "3": []
+              }
+            },
+            {
+              "turn": 5,
+              "proven": true,
+              "unchanged": true,
+              "sources": {
+                "0": [],
+                "1": [
+                  0,
+                  62,
+                  101
+                ],
+                "2": [],
+                "3": [],
+                "4": [
+                  0,
+                  62,
+                  101
+                ]
+              }
+            },
+            {
+              "turn": 6,
+              "proven": true,
+              "unchanged": true,
+              "sources": {
+                "0": [],
+                "1": [
+                  0,
+                  62,
+                  101
+                ],
+                "2": [],
+                "4": [
+                  0,
+                  62,
+                  101
+                ],
+                "5": []
+              },
+              "missing": [],
+              "extra": [
+                1,
+                2,
+                4
+              ],
+              "neighbors": 0
+            },
+            {
+              "turn": 7,
+              "proven": true,
+              "unchanged": true,
+              "sources": {
+                "0": [],
+                "1": [
+                  0,
+                  62,
+                  101
+                ],
+                "2": [],
+                "4": [
+                  0,
+                  62,
+                  101
+                ],
+                "5": [],
+                "6": []
+              }
+            },
+            {
+              "turn": 8,
+              "proven": true,
+              "unchanged": true,
+              "sources": {
+                "0": [],
+                "1": [
+                  0,
+                  62,
+                  101
+                ],
+                "2": [],
+                "4": [
+                  0,
+                  62,
+                  101
+                ],
+                "5": [],
+                "6": [],
+                "7": []
+              },
+              "missing": [],
+              "extra": [
+                0,
+                2,
+                5,
+                6
+              ],
+              "neighbors": 0
+            },
+            {
+              "turn": 9,
+              "proven": true,
+              "unchanged": true,
+              "sources": {
+                "0": [],
+                "1": [
+                  0,
+                  62,
+                  101
+                ],
+                "2": [],
+                "4": [
+                  0,
+                  62,
+                  101
+                ],
+                "5": [],
+                "6": [],
+                "7": [],
+                "8": []
+              }
+            },
+            {
+              "turn": 10,
+              "proven": true,
+              "unchanged": true,
+              "sources": {
+                "0": [],
+                "1": [
+                  0,
+                  62,
+                  101
+                ],
+                "2": [],
+                "3": [],
+                "4": [
+                  0,
+                  62,
+                  101
+                ],
+                "5": [],
+                "6": [],
+                "7": [],
+                "8": [],
+                "9": []
+              },
+              "missing": [],
+              "extra": [
+                1,
+                2,
+                3,
+                5,
+                6,
+                8
+              ],
+              "neighbors": 0
+            },
+            {
+              "turn": 11,
+              "proven": true,
+              "unchanged": true,
+              "sources": {
+                "0": [],
+                "1": [
+                  0,
+                  62,
+                  101
+                ],
+                "2": [],
+                "4": [
+                  0,
+                  62,
+                  101
+                ],
+                "5": [],
+                "6": [],
+                "7": [],
+                "8": [],
+                "9": [],
+                "10": []
+              },
+              "missing": [],
+              "extra": [
+                0,
+                1,
+                2,
+                4,
+                6,
+                7,
+                8,
+                9,
+                10
+              ],
+              "neighbors": 0
+            },
+            {
+              "turn": 12,
+              "proven": true,
+              "unchanged": true,
+              "sources": {
+                "0": [],
+                "1": [
+                  0,
+                  62,
+                  101
+                ],
+                "2": [],
+                "4": [
+                  0,
+                  62,
+                  101
+                ],
+                "5": [],
+                "6": [],
+                "7": [],
+                "8": [],
+                "9": [],
+                "10": [],
+                "11": []
+              },
+              "missing": [],
+              "extra": [
+                1,
+                2,
+                5,
+                6,
+                8,
+                9,
+                10,
+                11
+              ],
+              "neighbors": 0
+            }
+          ]
+        },
+        {
+          "normal": {
+            "input_fresh": 5374,
+            "cache_read": 197375,
+            "cache_write": 0,
+            "output": 949,
+            "input": 202749,
+            "total": 203698,
+            "turns": 12,
+            "exact": 12,
+            "probes": 5,
+            "solved": 5,
+            "abstained": 0,
+            "independent_count": 1,
+            "independent_fresh": 186,
+            "return_count": 0,
+            "return_fresh": 0,
+            "fresh_by_turn": [
+              1384,
+              200,
+              186,
+              1364,
+              215,
+              193,
+              298,
+              215,
+              246,
+              627,
+              231,
+              215
+            ],
+            "missed": [],
+            "passed": true
+          },
+          "clean": {
+            "input_fresh": 8494,
+            "cache_read": 163216,
+            "cache_write": 0,
+            "output": 1312,
+            "input": 171710,
+            "total": 173022,
+            "turns": 12,
+            "exact": 12,
+            "probes": 5,
+            "solved": 5,
+            "abstained": 0,
+            "independent_count": 1,
+            "independent_fresh": 379,
+            "return_count": 0,
+            "return_fresh": 0,
+            "fresh_by_turn": [
+              1427,
+              343,
+              379,
+              1683,
+              365,
+              446,
+              467,
+              346,
+              419,
+              652,
+              526,
+              1441
+            ],
+            "missed": [],
+            "passed": true,
+            "receipts": 12,
+            "skipped": [],
+            "retained": [
+              1,
+              2,
+              0,
+              3,
+              3,
+              5,
+              6,
+              5,
+              5,
+              3,
+              5,
+              11
+            ],
+            "packet_bytes": [
+              0,
+              0,
+              0,
+              279,
+              388,
+              0,
+              0,
+              784,
+              885,
+              1631,
+              1370,
+              0
+            ],
+            "independent_empty": true,
+            "table_lines": [
+              [],
+              [
+                3
+              ],
+              [],
+              [
+                3
+              ],
+              [
+                3
+              ],
+              [
+                3,
+                3
+              ],
+              [
+                3,
+                3
+              ],
+              [
+                3,
+                3
+              ],
+              [
+                3,
+                3
+              ],
+              [
+                3
+              ],
+              [
+                3,
+                3
+              ],
+              [
+                3,
+                3
+              ]
+            ],
+            "packed_rows": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ],
+            "prefix_bytes": [
+              11759,
+              11759,
+              11759,
+              11759,
+              11759,
+              11759,
+              11759,
+              11759,
+              11759,
+              11759,
+              11759,
+              11759
+            ],
+            "history_bytes": [
+              1419,
+              5555,
+              6429,
+              7179,
+              11374,
+              12260,
+              13818,
+              14826,
+              15564,
+              18460,
+              20582,
+              21394
+            ],
+            "kept_bytes": [
+              1418,
+              1709,
+              800,
+              2097,
+              2097,
+              2847,
+              3919,
+              2847,
+              2847,
+              2097,
+              2847,
+              9065
+            ],
+            "ms": [
+              26,
+              19,
+              11,
+              26,
+              26,
+              23,
+              26,
+              86,
+              27,
+              29,
+              30,
+              95
+            ]
+          },
+          "change_percent": {
+            "input": -15.31,
+            "input_fresh": 58.06,
+            "total": -15.06
+          },
+          "evidence": [
+            {
+              "turn": 1,
+              "proven": true,
+              "unchanged": true,
+              "sources": {
+                "0": []
+              }
+            },
+            {
+              "turn": 2,
+              "proven": true,
+              "unchanged": true,
+              "sources": {
+                "0": [],
+                "1": [
+                  0,
+                  26,
+                  101
+                ]
+              }
+            },
+            {
+              "turn": 3,
+              "proven": true,
+              "unchanged": true,
+              "sources": {},
+              "missing": [],
+              "extra": [],
+              "neighbors": 0
+            },
+            {
+              "turn": 4,
+              "proven": true,
+              "unchanged": true,
+              "sources": {
+                "0": [],
+                "1": [
+                  0,
+                  62,
+                  101
+                ],
+                "2": [],
+                "3": []
+              }
+            },
+            {
+              "turn": 5,
+              "proven": true,
+              "unchanged": true,
+              "sources": {
+                "0": [],
+                "1": [
+                  0,
+                  62,
+                  101
+                ],
+                "2": [],
+                "3": [],
+                "4": [
+                  0,
+                  62,
+                  101
+                ]
+              }
+            },
+            {
+              "turn": 6,
+              "proven": true,
+              "unchanged": true,
+              "sources": {
+                "0": [],
+                "1": [
+                  0,
+                  62,
+                  101
+                ],
+                "2": [],
+                "4": [
+                  0,
+                  62,
+                  101
+                ],
+                "5": []
+              },
+              "missing": [],
+              "extra": [
+                1,
+                2,
+                4
+              ],
+              "neighbors": 0
+            },
+            {
+              "turn": 7,
+              "proven": true,
+              "unchanged": true,
+              "sources": {
+                "0": [],
+                "1": [
+                  0,
+                  62,
+                  101
+                ],
+                "2": [],
+                "4": [
+                  0,
+                  62,
+                  101
+                ],
+                "5": [],
+                "6": []
+              }
+            },
+            {
+              "turn": 8,
+              "proven": true,
+              "unchanged": true,
+              "sources": {
+                "0": [],
+                "1": [
+                  0,
+                  62,
+                  101
+                ],
+                "2": [],
+                "4": [
+                  0,
+                  62,
+                  101
+                ],
+                "5": [],
+                "6": [],
+                "7": []
+              },
+              "missing": [],
+              "extra": [
+                0,
+                2,
+                5,
+                6
+              ],
+              "neighbors": 0
+            },
+            {
+              "turn": 9,
+              "proven": true,
+              "unchanged": true,
+              "sources": {
+                "0": [],
+                "1": [
+                  0,
+                  62,
+                  101
+                ],
+                "2": [],
+                "4": [
+                  0,
+                  62,
+                  101
+                ],
+                "5": [],
+                "6": [],
+                "7": [],
+                "8": []
+              }
+            },
+            {
+              "turn": 10,
+              "proven": true,
+              "unchanged": true,
+              "sources": {
+                "0": [],
+                "1": [
+                  0,
+                  62,
+                  101
+                ],
+                "2": [],
+                "3": [],
+                "4": [
+                  0,
+                  62,
+                  101
+                ],
+                "5": [],
+                "6": [],
+                "7": [],
+                "8": [],
+                "9": []
+              },
+              "missing": [],
+              "extra": [
+                1,
+                2,
+                3,
+                5,
+                6,
+                8
+              ],
+              "neighbors": 0
+            },
+            {
+              "turn": 11,
+              "proven": true,
+              "unchanged": true,
+              "sources": {
+                "0": [],
+                "1": [
+                  0,
+                  62,
+                  101
+                ],
+                "2": [],
+                "4": [
+                  0,
+                  62,
+                  101
+                ],
+                "5": [],
+                "6": [],
+                "7": [],
+                "8": [],
+                "9": [],
+                "10": []
+              },
+              "missing": [],
+              "extra": [
+                0,
+                1,
+                2,
+                4,
+                6,
+                7,
+                8,
+                9,
+                10
+              ],
+              "neighbors": 0
+            },
+            {
+              "turn": 12,
+              "proven": true,
+              "unchanged": true,
+              "sources": {
+                "0": [],
+                "1": [
+                  0,
+                  62,
+                  101
+                ],
+                "2": [],
+                "4": [
+                  0,
+                  62,
+                  101
+                ],
+                "5": [],
+                "6": [],
+                "7": [],
+                "8": [],
+                "9": [],
+                "10": [],
+                "11": []
+              },
+              "missing": [],
+              "extra": [
+                1,
+                2,
+                5,
+                6,
+                8,
+                9,
+                10,
+                11
+              ],
+              "neighbors": 0
+            }
+          ]
+        }
+      ],
+      "client": {
+        "version": "2.10.0",
+        "model": "k3.1-pro"
+      },
+      "totals": {
+        "normal": {
+          "input_fresh": 11221,
+          "cache_read": 396804,
+          "cache_write": 0,
+          "output": 2303,
+          "input": 408025,
+          "total": 410328,
+          "turns": 24,
+          "exact": 22,
+          "probes": 10,
+          "solved": 9,
+          "abstained": 0,
+          "independent_fresh": 370,
+          "independent_count": 2,
+          "return_fresh": 0,
+          "return_count": 0
+        },
+        "clean": {
+          "input_fresh": 17244,
+          "cache_read": 327200,
+          "cache_write": 0,
+          "output": 2683,
+          "input": 344444,
+          "total": 347127,
+          "turns": 24,
+          "exact": 24,
+          "probes": 10,
+          "solved": 10,
+          "abstained": 0,
+          "independent_fresh": 758,
+          "independent_count": 2,
+          "return_fresh": 0,
+          "return_count": 0
+        }
+      }
+    }
+  },
+  "build": {
+    "driver": "0e41edac7a2ca8cfcad347cb3cbd8bc691bbbc4b678486294bf65b3b794e5873",
+    "cli": "46c82146d018733e94780847d5104d23cc4f70a25d152d7cd5694342d021d314",
+    "server": "4a89153788af141bee15f660fa64df9f1562d00ac8947ebee9e37ed49d8dc1d4"
+  }
+}

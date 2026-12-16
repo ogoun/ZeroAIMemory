@@ -369,20 +369,205 @@ pub fn mode_at_turn(st: &mut SessionState, info: &ReqInfo, modes: &ProjectModes)
 
 /// Пакет памяти сессии для новой эпохи. Сеть выполняет вызывающий вне замка состояния;
 /// сбой сервера обрабатывается локальной выжимкой запроса.
+pub struct ServerBlocks {
+    pub blocks: Vec<zam_core::dialogue::Block>,
+    pub revoked_pairs: Vec<String>,
+    pub projection_sha256: Option<String>,
+    pub through_seq: u64,
+    pub overflow: bool,
+    pub path: &'static str,
+    pub receipt: Option<(String, usize)>,
+    pub shadow: Option<(usize, usize, u64)>,
+}
+
+// The proxy cannot clarify or fetch additional evidence. Only a diagnostic
+// about the v1 page boundary is compatible with replacing the original history.
+fn needs_original(missing: &[String]) -> bool {
+    missing.iter().any(|reason| reason != "earlier_page")
+}
+
+fn fresh_files(root: &Path, block: &zam_core::dialogue::Block, left: &mut u64) -> bool {
+    if block.files.is_empty() {
+        return true;
+    }
+    let Ok(root) = root.canonicalize() else {
+        return false;
+    };
+    block.files.iter().all(|(rel, hash)| {
+        let Some(expected) = hash else {
+            return false;
+        };
+        if rel.is_empty()
+            || rel.contains(':')
+            || !Path::new(rel)
+                .components()
+                .all(|c| matches!(c, std::path::Component::Normal(_)))
+        {
+            return false;
+        }
+        let Ok(file) = root.join(rel).canonicalize() else {
+            return false;
+        };
+        if !file.starts_with(&root) {
+            return false;
+        }
+        let Ok(meta) = file.metadata() else {
+            return false;
+        };
+        if !meta.is_file() || meta.len() > *left {
+            return false;
+        }
+        *left -= meta.len();
+        crate::cmd::refs::hash_file(&file)
+            .as_ref()
+            .is_ok_and(|hash| hash == expected)
+    })
+}
+
+pub(super) fn context_variant(reg: &Registration) -> Option<&'static str> {
+    let choice = std::env::var("ZAM_CONTEXT_V2").ok()?;
+    let scope = format!("{}/{}", reg.solution.as_deref()?, reg.agent);
+    if choice == format!("clean/{scope}") && matches!(reg.agent.as_str(), "codex" | "kimi-code") {
+        Some("clean")
+    } else if choice == scope {
+        Some("v2")
+    } else if choice == format!("shadow/{scope}") {
+        Some("shadow")
+    } else {
+        None
+    }
+}
+
 pub fn fetch_context(
     reg: &Registration,
     session_id: &str,
     env: &[(String, String)],
     home: &Path,
-) -> Result<SessionContext, String> {
+    turn: &str,
+    query: &str,
+    epoch: u64,
+) -> Result<ServerBlocks, String> {
+    use zam_core::dialogue::{ContextResponse, FEATURE as BLOCKS, MAX_INSERT};
     let (mut client, _) = record::session_client(reg, env, home)?;
     client.set_timeouts(Timeouts::Deadline(Instant::now() + CONTEXT_DEADLINE));
     client.set_retry(Retry::Off);
-    let value = client
-        .get(&format!("/sessions/{session_id}/context"), &[])
-        .and_then(read_json)
-        .map_err(|e| record::clean(&e.msg))?;
-    serde_json::from_value(value).map_err(|e| format!("неверный пакет памяти сервера: {e}"))
+    let path = format!("/sessions/{session_id}/context");
+    let clean = |e: CliError| record::clean(&e.msg);
+    let variant = context_variant(reg);
+    let load_v1 = |client: &mut crate::client::Client| -> Result<SessionContext, String> {
+        let value = client.get(&path, &[]).and_then(read_json).map_err(clean)?;
+        let pack: SessionContext =
+            serde_json::from_value(value).map_err(|_| "неверный пакет v1")?;
+        if pack.version != 1 {
+            return Err("неизвестная версия".into());
+        }
+        Ok(pack)
+    };
+    // A shadow failure must never remove the v1 response.
+    let baseline = if variant == Some("shadow") {
+        Some(load_v1(&mut client)?)
+    } else {
+        None
+    };
+    let mut shadow = None;
+    if let Some(variant) = variant
+        && !turn.is_empty()
+        && client
+            .get("/health", &[])
+            .and_then(read_json)
+            .is_ok_and(|v| {
+                v["features"].as_array().is_some_and(|f| {
+                    f.iter().any(|k| k == BLOCKS)
+                        && (variant != "clean"
+                            || f.iter().any(|k| k == zam_core::dialogue::clean::FEATURE))
+                })
+            })
+    {
+        let mut req = json!({"version":2,"turn":turn,"agent":reg.agent,"epoch":epoch,
+            "query":query,"budget_tokens":MAX_INSERT,"timeout_ms":1500});
+        if variant == "clean" {
+            req["clean"] = json!(true);
+            req["known"] = json!([zam_core::dialogue::clean::PROJECTION_V1]);
+        }
+        let result = client
+            .post_json(&path, &req)
+            .and_then(read_json)
+            .ok()
+            .and_then(|v| serde_json::from_value::<ContextResponse>(v).ok())
+            .filter(|r| r.version == 2 && r.epoch == epoch);
+        if let Some(mut result) = result {
+            if matches!(variant, "v2" | "clean") {
+                let mut left = 4 * 1024 * 1024;
+                let mut unsafe_required = false;
+                result.blocks.retain(|b| {
+                    let valid = !b.stale && fresh_files(Path::new(&reg.root), b, &mut left);
+                    unsafe_required |= b.required && !valid;
+                    valid
+                });
+                return Ok(ServerBlocks {
+                    blocks: result.blocks,
+                    revoked_pairs: result.revoked_pairs,
+                    projection_sha256: result.projection_sha256,
+                    through_seq: result.coverage.latest,
+                    overflow: unsafe_required
+                        || result.cost.required_overflow
+                        || needs_original(&result.missing),
+                    path: variant,
+                    receipt: Some((result.receipt, result.coverage.gaps.len())),
+                    shadow: None,
+                });
+            }
+            shadow = Some((
+                result.cost.total,
+                result.coverage.gaps.len(),
+                result.elapsed_ms,
+            ));
+        }
+    }
+    if variant == Some("clean") {
+        return Err("clean context unavailable".into());
+    }
+    let strategy = if baseline.is_some() { "shadow" } else { "v1" };
+    let pack = match baseline {
+        Some(pack) => pack,
+        None => load_v1(&mut client)?,
+    };
+    let block = super::context::opaque(&pack.pack).ok_or("повреждённая обёртка")?;
+    Ok(ServerBlocks {
+        blocks: vec![block],
+        revoked_pairs: Vec::new(),
+        projection_sha256: None,
+        through_seq: pack.through_seq,
+        overflow: false,
+        path: strategy,
+        receipt: None,
+        shadow,
+    })
+}
+
+/// Best effort only. Never delays forwarding and never stores source text on the server.
+pub fn send_receipt(reg: &Registration, env: &[(String, String)], home: &Path, receipt: Value) {
+    type Delivery = (Registration, Vec<(String, String)>, PathBuf, Value);
+    static QUEUE: std::sync::OnceLock<SyncSender<Delivery>> = std::sync::OnceLock::new();
+    let tx = QUEUE.get_or_init(|| {
+        let (tx, rx) = sync_channel::<Delivery>(32);
+        let _ = std::thread::Builder::new()
+            .name("context-receipts".into())
+            .spawn(move || {
+                for (reg, env, home, receipt) in rx {
+                    if let Ok((mut client, _)) = record::session_client(&reg, &env, &home) {
+                        client.set_timeouts(Timeouts::Deadline(Instant::now() + CONTEXT_DEADLINE));
+                        client.set_retry(Retry::Off);
+                        let _ = client.post_json(
+                            &format!("/sessions/{}/context/receipts", reg.session_id),
+                            &receipt,
+                        );
+                    }
+                }
+            });
+        tx
+    });
+    let _ = tx.try_send((reg.clone(), env.to_vec(), home.to_owned(), receipt));
 }
 
 /// Строка журнала о режиме `m` вне [`AVAILABLE`] у сессии `hex` (§6.1).
@@ -547,6 +732,38 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn unresolved_read_and_unknown_omissions_keep_original_messages() {
+        assert!(!needs_original(&[]));
+        assert!(!needs_original(&["earlier_page".into()]));
+        for reason in [
+            "state_changed",
+            "read_required",
+            "ambiguous_target",
+            "unknown",
+        ] {
+            assert!(needs_original(&["earlier_page".into(), reason.into()]));
+        }
+    }
+
+    #[test]
+    fn working_copy_must_match_evidence_before_insertion() {
+        use zam_core::dialogue::{Block, Kind};
+        let dir = tmp("context-proof");
+        let file = dir.join("schema.rs");
+        std::fs::write(&file, b"one").unwrap();
+        let mut b = Block::new("s".into(), Kind::Decision, "ok".into());
+        let digest = Some(crate::cmd::refs::hash_file(&file).unwrap());
+        b.files.insert("schema.rs".into(), digest.clone());
+        assert!(fresh_files(&dir, &b, &mut 3));
+        assert!(!fresh_files(&dir, &b, &mut 2));
+        std::fs::write(&file, b"two").unwrap();
+        assert!(!fresh_files(&dir, &b, &mut 10));
+        b.files.clear();
+        b.files.insert("../schema.rs".into(), digest);
+        assert!(!fresh_files(&dir, &b, &mut 10));
     }
 
     /// Регистрация сессии Codex корня `root` с режимами `modes`.

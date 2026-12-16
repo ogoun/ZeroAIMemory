@@ -125,7 +125,10 @@ pub(crate) async fn execute(
     let db = st.users.get(user).await?;
     super::ensure_marked(st, user, &db).await?;
     zam_store::check::start_run(&db, id, trigger, night, zam_store::time::now()).await?;
-    let end = body(ctx, &db, user, trigger, id).await;
+    // В состоянии прогона живут futures поиска и подбора подсказок. Держим
+    // их в одной аллокации на прогон, чтобы на Windows не переполнять стек
+    // вызывающей задачи при повторном запуске без векторной модели.
+    let end = Box::pin(body(ctx, &db, user, trigger, id)).await;
     let error = match &end {
         Ok(End::Done) => return Ok(id),
         Ok(End::Stopped) => zam_store::check::ERROR_INTERRUPTED.to_string(),
@@ -367,7 +370,7 @@ async fn search(
         h,
         None,
         Ok(Bytes::from(body.to_string())),
-        None,
+        crate::api::search::SearchPath::Standard,
         Accounting::Off,
         None,
     )

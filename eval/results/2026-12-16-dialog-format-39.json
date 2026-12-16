@@ -1,0 +1,111 @@
+{
+  "posthoc": true,
+  "synthetic": true,
+  "mode": "normal",
+  "clients": {
+    "codex": {
+      "client": "codex",
+      "model": "gpt-6.3-astra",
+      "version": "codex-cli 0.177.3",
+      "workflow": "6faeb4442395eebfceb8a305a23dc5e0cf7d93bd367d8b6b8124e0930892ae7c",
+      "fixture": "9759d51701a472d42fed9af184419bccaf99f2eaf40bde23dd1f7b3e6a44b89c",
+      "driver": "0e41edac7a2ca8cfcad347cb3cbd8bc691bbbc4b678486294bf65b3b794e5873",
+      "cli": "900ca6c3b30b30e1f871ed9f74516d4a89cbfae8272c86004fefa7a82edfb4a7",
+      "server": "ee264edfa6333566c9f42f2caa33cdc91b05f769cf06317f453c68cc99f5b4b3",
+      "trials": [
+        {
+          "shape": false,
+          "exact": true,
+          "usage": {
+            "input_fresh": 39,
+            "cache_read": 13626,
+            "cache_write": 0,
+            "output": 9
+          }
+        },
+        {
+          "shape": true,
+          "exact": true,
+          "usage": {
+            "input_fresh": 39,
+            "cache_read": 13642,
+            "cache_write": 0,
+            "output": 9
+          }
+        },
+        {
+          "shape": true,
+          "exact": true,
+          "usage": {
+            "input_fresh": 39,
+            "cache_read": 13642,
+            "cache_write": 0,
+            "output": 9
+          }
+        },
+        {
+          "shape": false,
+          "exact": true,
+          "usage": {
+            "input_fresh": 633,
+            "cache_read": 13802,
+            "cache_write": 0,
+            "output": 9
+          }
+        }
+      ]
+    },
+    "kimi-code": {
+      "client": "kimi-code",
+      "model": "k3.1-pro",
+      "version": "2.10.0",
+      "workflow": "6faeb4442395eebfceb8a305a23dc5e0cf7d93bd367d8b6b8124e0930892ae7c",
+      "fixture": "9759d51701a472d42fed9af184419bccaf99f2eaf40bde23dd1f7b3e6a44b89c",
+      "driver": "0e41edac7a2ca8cfcad347cb3cbd8bc691bbbc4b678486294bf65b3b794e5873",
+      "cli": "900ca6c3b30b30e1f871ed9f74516d4a89cbfae8272c86004fefa7a82edfb4a7",
+      "server": "ee264edfa6333566c9f42f2caa33cdc91b05f769cf06317f453c68cc99f5b4b3",
+      "trials": [
+        {
+          "shape": false,
+          "exact": false,
+          "usage": {
+            "input_fresh": 189,
+            "cache_read": 13767,
+            "cache_write": 0,
+            "output": 55
+          }
+        },
+        {
+          "shape": true,
+          "exact": true,
+          "usage": {
+            "input_fresh": 198,
+            "cache_read": 13788,
+            "cache_write": 0,
+            "output": 134
+          }
+        },
+        {
+          "shape": true,
+          "exact": true,
+          "usage": {
+            "input_fresh": 178,
+            "cache_read": 13781,
+            "cache_write": 0,
+            "output": 81
+          }
+        },
+        {
+          "shape": false,
+          "exact": false,
+          "usage": {
+            "input_fresh": 176,
+            "cache_read": 13790,
+            "cache_write": 0,
+            "output": 98
+          }
+        }
+      ]
+    }
+  }
+}

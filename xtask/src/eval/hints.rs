@@ -885,6 +885,9 @@ impl Hooks {
         if let Some(agent) = self.agent {
             c.args(["--agent", agent]);
         }
+        if self.agent == Some("kimi") {
+            c.env("KIMI_CODE_HOME", self.home.join(".kimi-code"));
+        }
         c.current_dir(&self.project)
             .env("ZAM_URL", &self.base)
             .env("ZAM_TOKEN", &self.token)

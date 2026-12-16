@@ -187,6 +187,13 @@ impl ApiTools {
             None => kind.to_string(),
         };
         let mut e = Evidence::new(id, shown_kind, masked(&title));
+        e.stale_refs = it["stale_refs"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|s| s.as_str().map(masked))
+            .collect();
+        e.status = it["status"].as_str().map(masked);
         e.cert = it["certainty"].as_str().and_then(cert_short);
         let snip = it["snippet"]
             .as_str()
@@ -274,7 +281,7 @@ impl ApiTools {
             self.headers.clone(),
             None,
             Ok(Bytes::from(body.to_string())),
-            None,
+            crate::api::search::SearchPath::Standard,
             Accounting::Normal,
             Some(until),
         );
@@ -392,6 +399,13 @@ impl ApiTools {
             if kind == "node" { "note" } else { kind },
             masked(&title),
         );
+        e.stale_refs = it["stale_refs"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|s| s.as_str().map(masked))
+            .collect();
+        e.status = it["status"].as_str().map(masked);
         e.cert = it["certainty"].as_str().and_then(cert_short);
         e.tokens = it["tokens"].as_u64().unwrap_or(0) as usize;
         e.full_tokens = e.tokens;
@@ -402,6 +416,18 @@ impl ApiTools {
         if let Some((target, rev, rules)) = self.locate(tref).await {
             e.loc = Some(Loc { target, tref, rev });
             e.is_rules = rules;
+            if e.stale_refs.is_empty() {
+                e.stale_refs =
+                    match zam_store::stale_refs_of(&self.targets[target].db, &[tref]).await {
+                        Ok(mut refs) => refs
+                            .remove(&tref)
+                            .unwrap_or_default()
+                            .into_iter()
+                            .map(|p| masked(&p))
+                            .collect(),
+                        Err(_) => vec!["проверка недоступна".into()],
+                    };
+            }
         }
         e.text.is_some().then_some(e)
     }
@@ -522,10 +548,7 @@ impl ApiTools {
         rerank_until: Instant,
         profile: ProfileParams,
     ) -> Seed {
-        let head: String = prompt
-            .chars()
-            .take(zam_store::search::QUERY_MAX_CHARS)
-            .collect();
+        let head = zam_core::dialogue::search_text(prompt, zam_store::search::QUERY_MAX_CHARS);
         // 1) запрос целиком (гибрид), он же с реранком, чтения по id, символы карты — сразу
         let plain = self.search_chunks_budget(
             &head,

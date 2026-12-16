@@ -45,6 +45,10 @@ pub fn user_message_with_preview(
     user_message_with_limits(task, shown, preview_tokens, preview_tokens)
 }
 
+pub(crate) fn preview(text: &str, i: usize, first: usize, other: usize) -> String {
+    cut(&one_line(text), if i < 4 { first } else { other })
+}
+
 pub fn user_message_with_limits(
     task: &str,
     shown: &[(String, String)],
@@ -55,16 +59,11 @@ pub fn user_message_with_limits(
     out.push_str(&cut(task.trim(), TASK_TOKENS));
     out.push_str("\n\nEXCERPTS:\n");
     for (i, (head, text)) in shown.iter().enumerate() {
-        let limit = if i < 4 {
-            first_four_tokens
-        } else {
-            other_tokens
-        };
         out.push_str(&format!(
             "[{}] {}: {}\n",
             i + 1,
             one_line(head),
-            cut(&one_line(text), limit)
+            preview(text, i, first_four_tokens, other_tokens)
         ));
     }
     out.push_str("\nReply now.");

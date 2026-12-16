@@ -503,6 +503,11 @@ pub struct ClaimedTask {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SessionTask {
     pub id: Id,
+    /// Read together with the task. Existing session-list payloads are unchanged.
+    #[serde(skip)]
+    pub rev: i64,
+    #[serde(skip)]
+    pub blocked_by: Option<String>,
     pub title: String,
     /// `in_progress` или `blocked`.
     pub status: EntryStatus,
@@ -542,7 +547,9 @@ pub async fn session_tasks(
     let sql = format!(
         "SELECT e.id, e.title, e.status, json_extract(e.data, '$.next_step'), e.updated_at,
                 coalesce(json_extract(e.data, '$.claimed_by.session') = ?{s}
-                         AND json_extract(e.data, '$.claimed_by.until') > ?{now}, 0)
+                         AND json_extract(e.data, '$.claimed_by.until') > ?{now}, 0),
+                coalesce((SELECT max(r.rev) FROM entry_revisions r WHERE r.entry_id = e.id), 0),
+                json_extract(e.data, '$.blocked_by')
          FROM entries e INDEXED BY entries_feed
          WHERE e.space_id IN ({list}) AND e.kind = 'task' AND e.deleted_at IS NULL
            AND e.status IN ('in_progress', 'blocked')
@@ -565,6 +572,8 @@ pub async fn session_tasks(
         let rows = st.query_map(params_from_iter(args), |r| {
             Ok(SessionTask {
                 id: r.get(0)?,
+                rev: r.get(6)?,
+                blocked_by: r.get(7)?,
                 title: r.get(1)?,
                 status: r.get(2)?,
                 next_step: r
