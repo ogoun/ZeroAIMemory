@@ -7,7 +7,7 @@ import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { loginChangingPassword } from './login';
 import { pageCtx } from './mobile-pages';
-import { ADMIN_STATE } from './session';
+import { ADMIN_STATE, GUEST_STATE } from './session';
 import { SOLUTION_GUID, SOLUTION_NAME, VAULT_SECRET } from './seed';
 
 const env = (k: string) => {
@@ -925,7 +925,7 @@ async function member(browser: Browser, page: Page, guid: string, access: 'ro' |
   const pass = ['e2e', 'trash', 'pass', '1'].join('-');
   const pass2 = ['e2e', 'trash', 'pass', '2'].join('-');
   const u = await admin<{ user: { id: string }; token: { plaintext: string } }>('POST', 'admin/users', { name });
-  const ctx = await browser.newContext({ storageState: { cookies: [], origins: [] } });
+  const ctx = await browser.newContext({ storageState: GUEST_STATE });
   const req = await ctx.request.post(`${base()}api/v1/solutions`, {
     headers: { Authorization: `Bearer ${u.token.plaintext}` },
     data: { agent_solution_id: guid, name: 'Журналы E2E: доступ' },

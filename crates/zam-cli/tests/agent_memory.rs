@@ -337,6 +337,23 @@ fn import_dry_run_registry_and_status() {
     let v: Value = serde_json::from_slice(&o.stdout).unwrap();
     assert_eq!(v["agents"][0]["state"], "on");
     assert_eq!(v["agents"][0]["memory"]["transferred"], 3);
+    let status = |json: bool| {
+        let mut c = p.cmd();
+        c.env_remove("ZAM_LANG")
+            .args(["agent-memory", "status", "--agent", "claude"]);
+        if json {
+            c.arg("--json");
+        }
+        let result = c.output().unwrap();
+        assert!(result.status.success());
+        result
+    };
+    assert_eq!(status(true).stdout, o.stdout);
+    let en = String::from_utf8(status(false).stdout).unwrap();
+    assert!(
+        en.contains("3 imported") && en.contains("Disable via zam init"),
+        "{en}"
+    );
 }
 
 /// §7.2, §9: 409 дубля insight сервера — дубль со ссылкой на кандидата, хэш в реестре.

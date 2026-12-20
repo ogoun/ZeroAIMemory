@@ -8,13 +8,17 @@ import { checkStart } from './start-budget.ts';
 
 /** @returns {import('vite').Plugin} */
 export function startBudget() {
+  let outDir;
   return {
     name: 'zam-start-budget',
     apply: 'build',
+    configResolved(config) {
+      outDir = config.build.outDir;
+    },
     closeBundle() {
-      const files = readdirSync('dist/assets').map((f) => `dist/assets/${f}`);
+      const files = readdirSync(outDir + '/assets').map((f) => `dist/assets/${f}`);
       const lines = JSON.parse(readFileSync('.size-limit.json', 'utf8'));
-      const errors = checkStart(readFileSync('dist/index.html', 'utf8'), lines, files);
+      const errors = checkStart(readFileSync(outDir + '/index.html', 'utf8'), lines, files);
       if (errors.length) {
         throw new Error(`стартовая загрузка: строки .size-limit.json не сходятся с dist/index.html:\n${errors.join('\n')}`);
       }

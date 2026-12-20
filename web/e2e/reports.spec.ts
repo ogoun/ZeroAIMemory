@@ -8,7 +8,7 @@ import { expect, test, type Browser, type Page } from '@playwright/test';
 import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { loginChangingPassword } from './login';
-import { ADMIN_STATE } from './session';
+import { ADMIN_STATE, GUEST_STATE } from './session';
 import {
   LINK_FILE,
   LINK_FILE_AUTO,
@@ -609,7 +609,7 @@ async function member(browser: Browser, page: Page, access: 'rw' | 'ro') {
   const name = `e2e-report-${access}-${Date.now()}`;
   const u = await call<{ user: { id: string }; token: { plaintext: string } }>('POST', 'admin/users', { name });
   // свой контекст без cookie администратора: запрос доступа — токеном участника
-  const ctx = await browser.newContext({ storageState: { cookies: [], origins: [] } });
+  const ctx = await browser.newContext({ storageState: GUEST_STATE });
   const req = await ctx.request.post(`${base()}api/v1/solutions`, {
     headers: { Authorization: `Bearer ${u.token.plaintext}` },
     data: { agent_solution_id: SOLUTION_GUID, name: SOLUTION_NAME },

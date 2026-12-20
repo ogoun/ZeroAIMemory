@@ -14,7 +14,7 @@ let queue: Promise<void> = Promise.resolve();
 
 /** Тема страницы — по теме ОС, как токены цвета WebUI (app.css). */
 function pageTheme(): Theme {
-  return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'default';
+  return document.documentElement.dataset.theme === 'dark' ? 'dark' : 'default';
 }
 
 function init(want: Theme): void {

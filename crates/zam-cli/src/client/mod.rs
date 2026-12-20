@@ -1048,14 +1048,19 @@ impl Client {
 }
 
 /// Ответ с ошибкой → [`CliError`]: текст из `detail` problem+json.
-fn problem(mut resp: Response<Body>) -> CliError {
+fn problem(resp: Response<Body>) -> CliError {
+    problem_in(resp, crate::cli_help::russian())
+}
+
+// Keep server-owned fields and status codes independent of the display language.
+fn problem_in(mut resp: Response<Body>, ru: bool) -> CliError {
     let status = resp.status().as_u16();
     // занято, слишком велико, мало места: когда повторить — из `Retry-After`
     let retry = resp
         .headers()
         .get("retry-after")
         .and_then(|v| v.to_str().ok())
-        .map(|v| format!("; повторите через {} с", v.trim()))
+        .map(|v| crate::cmd::localized!(ru, ", retry in {} s", "; повторите через {} с", v.trim()))
         .unwrap_or_default();
     // ответ сервера памяти — problem+json (RFC 9457); иной 401 — от промежуточного узла
     let problem_json = resp
@@ -1093,9 +1098,13 @@ fn problem(mut resp: Response<Body>) -> CliError {
             .and_then(Value::as_str)
             == Some(TOKEN_SCOPE_PROBLEM);
     let msg = match status {
-        401 => unauthorized_text(problem_json, v.as_ref()),
+        401 => unauthorized_text(ru, problem_json, v.as_ref()),
         // область токена (M8.2 §1.4): что не так — `detail` сервера, что делать — совет
-        403 if scope => format!("{detail}; {TOKEN_SCOPE_ADVICE} (HTTP 403)"),
+        403 if scope => crate::cmd::localized!(
+            ru,
+            "{detail}. Connect a token for this project with zam init --token <token> (HTTP 403)",
+            "{detail}; {TOKEN_SCOPE_ADVICE} (HTTP 403)"
+        ),
         _ => format!("{detail} (HTTP {status}{retry})"),
     };
     // статус — всегда в `problem` ([`CliError::http_status`]): у тела не problem+json тоже
@@ -1113,16 +1122,23 @@ fn problem(mut resp: Response<Body>) -> CliError {
 /// адрес. Текст сервера — `detail` problem, без него — `title`: у 401 сервера `title` — фраза
 /// статуса «Unauthorized», пояснение — в `detail`, как у прочих отказов **[решение исполнителя
 /// M8.10]**.
-fn unauthorized_text(problem_json: bool, p: Option<&Value>) -> String {
+fn unauthorized_text(ru: bool, problem_json: bool, p: Option<&Value>) -> String {
     if !problem_json {
-        return "ответ 401 не от сервера памяти (промежуточный узел?) — проверьте адрес сервера"
-            .into();
+        return crate::cmd::localized!(
+            ru,
+            "The 401 response may have come from an intermediary. Check the memory server address.",
+            "ответ 401 не от сервера памяти (промежуточный узел?) — проверьте адрес сервера"
+        );
     }
     let field = |k: &str| p.and_then(|p| p.get(k)).and_then(Value::as_str);
     let said = field("detail")
         .or_else(|| field("title"))
         .unwrap_or("Unauthorized");
-    format!("сервер памяти не принял токен: {said}; проверьте токен — zam status")
+    crate::cmd::localized!(
+        ru,
+        "Memory server rejected the token: {said}. Check the token with zam status.",
+        "сервер памяти не принял токен: {said}; проверьте токен — zam status"
+    )
 }
 
 /// Сетевая ошибка запроса к серверу `base` (ответа нет) мимо [`Client`]: этап попытки неизвестен
@@ -1138,7 +1154,11 @@ pub fn net_error(base: &str, e: ureq::Error) -> CliError {
 fn net_error_at(base: &str, e: ureq::Error, stage: Option<wire::Stage>) -> CliError {
     CliError {
         code: EXIT_UNREACHABLE,
-        msg: format!("сервер {base} недоступен: {e}"),
+        msg: crate::cmd::localized!(
+            crate::cli_help::russian(),
+            "Server {base} unavailable: {e}",
+            "сервер {base} недоступен: {e}"
+        ),
         problem: None,
         timeout: timed_out(&e),
         network: true,
@@ -1154,7 +1174,14 @@ fn body_error(e: ureq::Error) -> CliError {
     CliError {
         network: timeout || matches!(e, ureq::Error::Io(_)),
         timeout,
-        ..CliError::new(EXIT_UNREACHABLE, format!("чтение ответа: {e}"))
+        ..CliError::new(
+            EXIT_UNREACHABLE,
+            crate::cmd::localized!(
+                crate::cli_help::russian(),
+                "Could not read the response: {e}",
+                "чтение ответа: {e}"
+            ),
+        )
     }
 }
 
@@ -1175,8 +1202,16 @@ fn timed_out(e: &ureq::Error) -> bool {
 /// Тело ответа как JSON.
 pub fn read_json(mut resp: Response<Body>) -> Result<Value, CliError> {
     let text = read_text_mut(&mut resp)?;
-    serde_json::from_str(&text)
-        .map_err(|e| CliError::new(EXIT_UNREACHABLE, format!("ответ сервера не JSON: {e}")))
+    serde_json::from_str(&text).map_err(|e| {
+        CliError::new(
+            EXIT_UNREACHABLE,
+            crate::cmd::localized!(
+                crate::cli_help::russian(),
+                "Expected JSON from the server: {e}",
+                "ответ сервера не JSON: {e}"
+            ),
+        )
+    })
 }
 
 /// Тело ответа как текст UTF-8.
@@ -1359,6 +1394,7 @@ mod tests {
                 .body(ureq::Body::builder().mime_type(ct).data(body))
                 .unwrap()
         };
+        let problem = |response| problem_in(response, true);
         let server = problem(resp(
             "application/problem+json",
             r#"{"type":"about:blank","title":"Unauthorized","status":401,"detail":"требуется аутентификация"}"#,
@@ -1388,6 +1424,52 @@ mod tests {
         );
         assert_eq!(foreign.code, EXIT_TOKEN);
         assert_eq!(foreign.http_status(), Some(401));
+        let english = problem_in(
+            resp(
+                "application/problem+json",
+                r#"{"type":"about:blank","title":"Unauthorized","status":401,"detail":"требуется аутентификация"}"#,
+            ),
+            false,
+        );
+        assert_eq!(english.code, server.code);
+        assert_eq!(english.problem, server.problem);
+        assert_eq!(
+            english.msg,
+            "Memory server rejected the token: требуется аутентификация. Check the token with zam status."
+        );
+        let gateway = problem_in(resp("text/html", "<p>gateway response</p>"), false);
+        assert_eq!(gateway.code, EXIT_TOKEN);
+        assert!(gateway.msg.contains("intermediary"));
+        assert!(!gateway.msg.contains("gateway response"));
+    }
+
+    #[test]
+    fn client_project_scope_and_retry_preserve_server_problem() {
+        for status in [403, 429] {
+            let response = || {
+                let data =
+                    serde_json::json!({"type": TOKEN_SCOPE_PROBLEM, "detail": "Текст сервера"});
+                ureq::http::Response::builder()
+                    .status(status)
+                    .header("content-type", "application/problem+json")
+                    .header("retry-after", "7")
+                    .body(ureq::Body::builder().data(data.to_string()))
+                    .unwrap()
+            };
+            let english = problem_in(response(), false);
+            let russian = problem_in(response(), true);
+            assert_eq!(english.code, russian.code);
+            assert_eq!(english.problem, russian.problem);
+            assert_eq!(english.http_status(), Some(status));
+            assert!(english.msg.starts_with("Текст сервера"));
+            if status == 403 {
+                assert!(english.msg.contains("zam init --token <token>"));
+                assert!(russian.msg.contains(TOKEN_SCOPE_ADVICE));
+            } else {
+                assert!(english.msg.contains("retry in 7 s"));
+                assert!(russian.msg.contains("повторите через 7 с"));
+            }
+        }
     }
 
     /// Задача 17b-http: срок клиента хуков — абсолютный, один на все запросы. Сервер принял

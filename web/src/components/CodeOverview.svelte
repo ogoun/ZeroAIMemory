@@ -31,7 +31,7 @@
    * Тёмная тема ОС — на момент монтирования (как `pageTheme()` hydrate/mermaid.ts: смена темы ОС
    * при открытом «Обзоре» не перерисовывает диаграмму; общий долг).
    */
-  const dark = window.matchMedia('(prefers-color-scheme: dark)').matches;
+  const dark = document.documentElement.dataset.theme === 'dark';
   let svgs = new Map<string, SVGElement>();
 
   $effect(() => {

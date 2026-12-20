@@ -7,7 +7,7 @@
 // прогонов удаляются через API) и оставляют его пустым.
 import { expect, test, type APIRequestContext, type Browser, type Page } from '@playwright/test';
 import { loginChangingPassword } from './login';
-import { ADMIN_STATE } from './session';
+import { ADMIN_STATE, GUEST_STATE } from './session';
 
 const env = (k: string) => {
   const v = process.env[k];
@@ -80,7 +80,7 @@ async function userState(browser: Browser) {
   const u = await call<{ user: { id: string } }>('POST', 'admin/users', { name });
   await call('POST', `admin/users/${u.user.id}/password`, { password: pass[0] });
   await ac.close();
-  const uc = await browser.newContext({ storageState: { cookies: [], origins: [] } });
+  const uc = await browser.newContext({ storageState: GUEST_STATE });
   await loginChangingPassword(uc.request, base(), name, pass[0], pass[1]);
   const state = await uc.storageState();
   await uc.close();

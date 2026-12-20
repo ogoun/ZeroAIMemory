@@ -427,7 +427,11 @@ fn task_aliases_and_set_hint() {
     let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
     for sub in ["set", "update"] {
         assert!(parse(&["task", sub, "k:1", "done"]).is_err(), "{sub}");
-        let hint = task_cmd_hint(&args(&["zam", "task", sub, "k:1", "done"])).unwrap();
+        let argv = args(&["zam", "task", sub, "k:1", "done"]);
+        let hint = task_cmd_hint_in(&argv, true).unwrap();
+        let en = task_cmd_hint_in(&argv, false).unwrap();
+        assert!(en.contains("zam task status <k:id> <status>"));
+        assert!(en.contains("zam task new"));
         assert!(
             hint.starts_with(&format!("zam task {sub}: нет такой команды")),
             "{hint}"

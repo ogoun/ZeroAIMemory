@@ -406,9 +406,12 @@ fn version() -> &'static str {
 fn cli() -> Cli {
     let long: &'static str =
         Box::leak(format!("{} ({})", version(), zam_server::app::GIT_SHA).into_boxed_str());
-    let m = Cli::command().version(long).get_matches();
+    let m = cli_help::localized(Cli::command().version(long)).get_matches();
     Cli::from_arg_matches(&m).unwrap_or_else(|e| e.exit())
 }
+
+#[path = "../../cli_help.rs"]
+mod cli_help;
 
 fn main() -> anyhow::Result<()> {
     let cmd = cli().cmd;

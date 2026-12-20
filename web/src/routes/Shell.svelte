@@ -569,6 +569,7 @@
       <svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="8.5" cy="8.5" r="5.5" fill="none" stroke="currentColor" stroke-width="1.8" /><path d="M13 13l4 4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" /></svg>
       <span class="search-label">Поиск</span><kbd>Ctrl K</kbd>
     </button>
+    <zero-appearance></zero-appearance>
     {#if phone}
       <!-- меню аккаунта телефона: логин и «Выйти» (§5.1 п. 3) -->
       <AccountMenu login={me.login} {onlogout} closeKey={nav} paused={!!attention.pause} />

@@ -8,7 +8,7 @@
 import { expect, test, type Browser, type Locator, type Page } from '@playwright/test';
 import { fileURLToPath } from 'node:url';
 import { loginChangingPassword } from './login';
-import { ADMIN_STATE } from './session';
+import { ADMIN_STATE, GUEST_STATE } from './session';
 import {
   CODE_BOTH_TITLE,
   CODE_BRANCH,
@@ -633,7 +633,7 @@ async function memberRw(browser: Browser, page: Page) {
   };
   const name = `e2e-code-rw-${Date.now()}`;
   const u = await call<{ user: { id: string }; token: { plaintext: string } }>('POST', 'admin/users', { name });
-  const ctx = await browser.newContext({ storageState: { cookies: [], origins: [] } });
+  const ctx = await browser.newContext({ storageState: GUEST_STATE });
   const req = await ctx.request.post(`${base()}api/v1/solutions`, {
     headers: { Authorization: `Bearer ${u.token.plaintext}` },
     data: { agent_solution_id: SOLUTION_GUID, name: SOLUTION_NAME },

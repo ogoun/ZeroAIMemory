@@ -26,7 +26,7 @@ import { PAGES, env, pageCtx, userSession, type MobilePage, type PageCtx, type S
 import { IDEAS_GUID, SOLUTION_GUID } from './seed';
 import { tidyRetractCard, useRealSpace } from './seed-internal';
 import { LAYOUT_GUID, LONG_LOGIN, LONG_PATH, LONG_REF_K, LONG_URL } from './seed-layout';
-import { ADMIN_STATE } from './session';
+import { ADMIN_STATE, GUEST_STATE } from './session';
 import { FIX_NOTES, ago, fixJob, fixView, routeUpdate } from './update-fixtures';
 import { touch } from './viewports';
 
@@ -463,7 +463,7 @@ for (const w of WIDTHS) {
     await visit(browser, w, await userSession(browser), all.filter((p) => p.as === 'user'), issues);
     // вход: без сессии
     const ctx = await browser.newContext({
-      storageState: { cookies: [], origins: [] },
+      storageState: GUEST_STATE,
       viewport: { width: w.width, height: w.height },
       ...(w.touch ? touch : {}),
     });

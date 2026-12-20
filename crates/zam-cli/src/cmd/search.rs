@@ -121,7 +121,7 @@ pub fn run(ctx: &Ctx, query: &str, o: &Opts) -> Result<(), CliError> {
         .and_then(|v| v.to_str().ok())
         .and_then(omitted_header);
     let mut text = read_text(resp)?;
-    for n in notices(&text, ctx.json) {
+    for n in notices(&text, ctx.json, crate::cli_help::russian()) {
         eprintln!("{n}");
     }
     let omitted = if ctx.json {
@@ -131,7 +131,9 @@ pub fn run(ctx: &Ctx, query: &str, o: &Opts) -> Result<(), CliError> {
     } else {
         header.map(|h| (md_cards(&text), h))
     };
-    if let Some(line) = omitted.and_then(|(shown, o)| omitted_notice(shown, o)) {
+    if let Some(line) =
+        omitted.and_then(|(shown, o)| omitted_notice(shown, o, crate::cli_help::russian()))
+    {
         eprintln!("{line}");
     }
     // в md пустая выдача — пустое тело или только служебные строки сервера (`> degraded: …`,
@@ -144,7 +146,11 @@ pub fn run(ctx: &Ctx, query: &str, o: &Opts) -> Result<(), CliError> {
         })
     };
     if empty {
-        eprintln!("ничего не найдено");
+        err_line!(
+            crate::cli_help::russian(),
+            "No results found.",
+            "ничего не найдено"
+        );
         if text.trim().is_empty() {
             return Ok(());
         }
@@ -155,17 +161,30 @@ pub fn run(ctx: &Ctx, query: &str, o: &Opts) -> Result<(), CliError> {
     emit(text.as_bytes())
 }
 
-/// Предупреждение ответа (`warnings`) — по-русски.
-fn warning_text(w: &str) -> &str {
+/// Известные предупреждения ответа переводятся, прочие сохраняются дословно.
+fn warning_text(w: &str, ru: bool) -> &str {
     match w {
         "reranker not installed" => {
-            "реранкер не установлен (zam-server models fetch --reranker; для CPU-реранкера \
-             jina — ещё --accept-nc-license), результаты без реранка"
+            if ru {
+                "реранкер не установлен (zam-server models fetch --reranker; для CPU-реранкера jina — ещё --accept-nc-license), результаты без реранка"
+            } else {
+                "Results have not been reranked. Install the reranker with zam-server models fetch --reranker. For the Jina CPU reranker, also pass --accept-nc-license."
+            }
         }
         "index rebuilding" => {
-            "индекс пересобирается (reindex): векторная выдача может быть неполной"
+            if ru {
+                "индекс пересобирается (reindex): векторная выдача может быть неполной"
+            } else {
+                "The index is rebuilding. Vector search results may be incomplete."
+            }
         }
-        "reranker failed" => "реранкер не сработал (см. журнал сервера), результаты без реранка",
+        "reranker failed" => {
+            if ru {
+                "реранкер не сработал (см. журнал сервера), результаты без реранка"
+            } else {
+                "Reranking failed. Results are in their original order. See the server log for details."
+            }
+        }
         other => other,
     }
 }
@@ -173,7 +192,7 @@ fn warning_text(w: &str) -> &str {
 /// Строки для stderr: деградация и предупреждения из ответа (JSON или Markdown). Текст
 /// причины берётся из ответа сервера (`degraded_text` или строка `> degraded: <код> —
 /// <текст> (только FTS)`): словарь причин один — `DegradedReason::text` сервера.
-fn notices(text: &str, json: bool) -> Vec<String> {
+fn notices(text: &str, json: bool, ru: bool) -> Vec<String> {
     // (код, текст)
     let (reason, warnings): (Option<(String, String)>, Vec<String>) = if json {
         let v: Value = serde_json::from_str(text).unwrap_or(Value::Null);
@@ -210,16 +229,23 @@ fn notices(text: &str, json: bool) -> Vec<String> {
             (false, false) => format!("{text} [{code}]"),
             (false, true) => text,
             (true, false) => code,
-            (true, true) => "причина не указана".to_string(),
+            (true, true) => if ru {
+                "причина не указана"
+            } else {
+                "no reason given"
+            }
+            .to_string(),
         };
-        out.push(format!(
+        out.push(localized!(
+            ru,
+            "Vector search is unavailable ({why}). Showing full-text results.",
             "векторный поиск недоступен: {why} — показаны результаты полнотекстового поиска"
         ));
     }
     out.extend(
         warnings
             .iter()
-            .map(|w| format!("предупреждение: {}", warning_text(w))),
+            .map(|w| localized!(ru, "Warning: {}", "предупреждение: {}", warning_text(w, ru))),
     );
     out
 }
@@ -267,11 +293,10 @@ fn md_cards(md: &str) -> usize {
 
 /// Строка stderr об усечении (M6.6 §9): «показано K из L: бюджет — ещё N (--budget), слабые —
 /// M», L = K + N + M; ничего не срезано — `None`.
-fn omitted_notice(shown: usize, o: Omitted) -> Option<String> {
+fn omitted_notice(shown: usize, o: Omitted, ru: bool) -> Option<String> {
     let more = o.budget + o.weak;
     (more > 0).then(|| {
-        format!(
-            "показано {shown} из {}: бюджет — ещё {} (--budget), слабые — {}",
+        localized!(ru, "Showing {shown} of {}. Omitted {} due to the budget (--budget) and {} due to low relevance.", "показано {shown} из {}: бюджет — ещё {} (--budget), слабые — {}",
             shown as u64 + more,
             o.budget,
             o.weak
@@ -286,8 +311,11 @@ mod tests {
     #[test]
     fn notices_from_json() {
         let t = r#"{"items":[],"degraded":true,"degraded_reason":"no_model","degraded_text":"модели не загружены","warnings":["reranker failed"]}"#;
+        let en = notices(t, true, false);
+        assert!(en[0].contains("модели не загружены [no_model]"));
+        assert!(en[1].starts_with("Warning: Reranking failed."));
         assert_eq!(
-            notices(t, true),
+            notices(t, true, true),
             [
                 "векторный поиск недоступен: модели не загружены [no_model] — показаны результаты полнотекстового поиска",
                 "предупреждение: реранкер не сработал (см. журнал сервера), результаты без реранка",
@@ -296,20 +324,20 @@ mod tests {
         // сервер без текста — код
         let t = r#"{"items":[],"degraded":true,"degraded_reason":"x","warnings":[]}"#;
         assert_eq!(
-            notices(t, true),
+            notices(t, true, true),
             ["векторный поиск недоступен: x — показаны результаты полнотекстового поиска"]
         );
         let t = r#"{"items":[],"degraded":false,"degraded_reason":null,"warnings":[]}"#;
-        assert!(notices(t, true).is_empty());
+        assert!(notices(t, true, true).is_empty());
         // не JSON — молча ничего
-        assert!(notices("oops", true).is_empty());
+        assert!(notices("oops", true, true).is_empty());
     }
 
     #[test]
     fn notices_from_markdown() {
         let t = "1. **a**\n> degraded: qdrant_down — Qdrant недоступен (только FTS)\n\
                  > warning: reranker not installed\n> warning: index rebuilding\n";
-        let n = notices(t, false);
+        let n = notices(t, false, true);
         assert_eq!(
             n,
             [
@@ -319,10 +347,14 @@ mod tests {
             ]
         );
         // старый формат без текста и неизвестное предупреждение — как есть
-        let n = notices("> degraded: new_reason (только FTS)\n> warning: x\n", false);
+        let n = notices(
+            "> degraded: new_reason (только FTS)\n> warning: x\n",
+            false,
+            true,
+        );
         assert!(n[0].contains(": new_reason — показаны"), "{n:?}");
         assert_eq!(n[1], "предупреждение: x");
-        assert!(notices("1. **a**\n", false).is_empty());
+        assert!(notices("1. **a**\n", false, true).is_empty());
     }
 
     /// M6.6 §9 (замечание 11): строка об усечении — только при N + M > 0, L = K + N + M;
@@ -330,14 +362,17 @@ mod tests {
     #[test]
     fn omitted_notice_and_header() {
         assert_eq!(
-            omitted_notice(1, Omitted { budget: 2, weak: 1 }).as_deref(),
+            omitted_notice(1, Omitted { budget: 2, weak: 1 }, true).as_deref(),
             Some("показано 1 из 4: бюджет — ещё 2 (--budget), слабые — 1")
         );
         assert_eq!(
-            omitted_notice(6, Omitted { budget: 0, weak: 3 }).as_deref(),
+            omitted_notice(6, Omitted { budget: 0, weak: 3 }, true).as_deref(),
             Some("показано 6 из 9: бюджет — ещё 0 (--budget), слабые — 3")
         );
-        assert_eq!(omitted_notice(5, Omitted { budget: 0, weak: 0 }), None);
+        assert_eq!(
+            omitted_notice(5, Omitted { budget: 0, weak: 0 }, true),
+            None
+        );
         assert_eq!(
             omitted_header("budget=3; weak=0"),
             Some(Omitted { budget: 3, weak: 0 })

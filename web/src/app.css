@@ -34,8 +34,8 @@
   :root { --app-h: 100dvh; }
 }
 /* тёмная тема — только на экране: печать и PDF всегда светлые (print.css, M5.5) */
-@media screen and (prefers-color-scheme: dark) {
-  :root {
+@media screen {
+  :root[data-theme=dark] {
     --bg: #14171c;
     --panel: #1d2128;
     --text: #e6e9ee;
@@ -257,4 +257,16 @@ code { font-family: ui-monospace, Consolas, monospace; }
     min-height: 44px;
     min-width: 44px;
   }
+}
+/* Global entry states only. Keep the root component free of scoped CSS hashes. */
+.boot {
+  text-align: center;
+  margin-top: 20vh;
+}
+.login-page {
+  padding: 24px 16px;
+}
+.login-page > .forced {
+  max-width: 420px;
+  margin: 10vh auto 0;
 }

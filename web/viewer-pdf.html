@@ -1,37 +1,38 @@
 <!doctype html>
-<html lang="ru">
+<html lang="en">
   <head>
     <meta charset="UTF-8" />
     <base href="/" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="color-scheme" content="light dark" />
     <meta name="referrer" content="no-referrer" />
-    <title>Просмотр PDF</title>
+    <script src="/assets/pdf-appearance.js"></script>
+    <title>PDF</title>
   </head>
   <body>
     <!-- Документ просмотрщика PDF (M5): pdf.js в своём документе со своей CSP (web.rs),
          байты файла приходят от WebUI сообщением, API и cookie документу не нужны. -->
-    <div class="toolbar" role="toolbar" aria-label="Просмотр PDF">
+    <div class="toolbar" role="toolbar" aria-label="PDF viewer" data-ru-aria-label="Просмотр PDF">
       <span class="group">
-        <button type="button" id="prev" aria-label="Предыдущая страница" title="Предыдущая страница">‹</button>
-        <input id="page-num" type="number" min="1" value="1" inputmode="numeric" aria-label="Страница" />
-        <span id="page-count" class="muted">из …</span>
-        <button type="button" id="next" aria-label="Следующая страница" title="Следующая страница">›</button>
+        <button type="button" id="prev" aria-label="Previous page" data-ru-aria-label="Предыдущая страница" title="Previous page" data-ru-title="Предыдущая страница">‹</button>
+        <input id="page-num" type="number" min="1" value="1" inputmode="numeric" aria-label="Page" data-ru-aria-label="Страница" />
+        <span id="page-count" class="muted" data-ru-text="из …">of …</span>
+        <button type="button" id="next" aria-label="Next page" data-ru-aria-label="Следующая страница" title="Next page" data-ru-title="Следующая страница">›</button>
       </span>
       <span class="group">
-        <button type="button" id="zoom-out" aria-label="Уменьшить" title="Уменьшить">−</button>
+        <button type="button" id="zoom-out" aria-label="Zoom out" data-ru-aria-label="Уменьшить" title="Zoom out" data-ru-title="Уменьшить">−</button>
         <span id="zoom" class="muted">100%</span>
-        <button type="button" id="zoom-in" aria-label="Увеличить" title="Увеличить">+</button>
-        <button type="button" id="fit">По ширине</button>
+        <button type="button" id="zoom-in" aria-label="Zoom in" data-ru-aria-label="Увеличить" title="Zoom in" data-ru-title="Увеличить">+</button>
+        <button type="button" id="fit" data-ru-text="По ширине">Fit width</button>
       </span>
       <span class="group find">
-        <input id="find" type="search" aria-label="Поиск в документе" placeholder="Поиск в документе" autocomplete="off" />
-        <button type="button" id="find-prev" aria-label="Предыдущее совпадение" title="Предыдущее совпадение (Shift+Enter)">↑</button>
-        <button type="button" id="find-next" aria-label="Следующее совпадение" title="Следующее совпадение (Enter)">↓</button>
+        <input id="find" type="search" aria-label="Find in document" data-ru-aria-label="Поиск в документе" placeholder="Find in document" data-ru-placeholder="Поиск в документе" autocomplete="off" />
+        <button type="button" id="find-prev" aria-label="Previous match" data-ru-aria-label="Предыдущее совпадение" title="Previous match (Shift+Enter)" data-ru-title="Предыдущее совпадение (Shift+Enter)">↑</button>
+        <button type="button" id="find-next" aria-label="Next match" data-ru-aria-label="Следующее совпадение" title="Next match (Enter)" data-ru-title="Следующее совпадение (Enter)">↓</button>
         <span id="find-status" class="muted" role="status"></span>
       </span>
     </div>
-    <div id="viewerContainer" tabindex="0" aria-label="Страницы документа">
+    <div id="viewerContainer" tabindex="0" aria-label="Document pages" data-ru-aria-label="Страницы документа">
       <div id="viewer" class="pdfViewer"></div>
     </div>
     <p id="error" role="alert" hidden></p>

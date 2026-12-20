@@ -4,7 +4,7 @@
 import { expect, type Browser, type BrowserContext, type Page } from '@playwright/test';
 import { loginChangingPassword } from './login';
 import { IDEAS_GUID, SOLUTION_GUID } from './seed';
-import { ADMIN_STATE } from './session';
+import { ADMIN_STATE, GUEST_STATE } from './session';
 
 /** Контекст адреса: свой пользователь сессии, решение E2E и переменные `E2E_*` global-setup. */
 export interface PageCtx {
@@ -153,7 +153,7 @@ export async function userSession(browser: Browser): Promise<StorageState> {
   });
   expect(set.ok(), `пароль: HTTP ${set.status()}`).toBe(true);
   await ac.close();
-  const uc = await browser.newContext({ storageState: { cookies: [], origins: [] } });
+  const uc = await browser.newContext({ storageState: GUEST_STATE });
   // лимит входа общий у спек прогона — вход с повтором при 429 (`login.ts`)
   await loginChangingPassword(uc.request, base, name, pass[0], pass[1]);
   userState = await uc.storageState();

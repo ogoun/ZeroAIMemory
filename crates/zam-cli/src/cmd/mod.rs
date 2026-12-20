@@ -1,4 +1,23 @@
 //! Команды `zam`. Общее: флаги подключения, разрешение цели, вывод в stdout.
+// Select a static template before formatting. Never translate values from the server.
+fn copy(en: &'static str, ru: &'static str) -> &'static str {
+    if crate::cli_help::russian() { ru } else { en }
+}
+
+macro_rules! localized {
+    ($ru:expr, $en:literal, $original:literal $(, $arg:expr)* $(,)?) => {
+        if $ru { format!($original $(, $arg)*) } else { format!($en $(, $arg)*) }
+    };
+}
+pub(crate) use localized;
+
+macro_rules! out_line {
+    ($($arg:tt)*) => { println!("{}", localized!($($arg)*)) };
+}
+macro_rules! err_line {
+    ($($arg:tt)*) => { eprintln!("{}", localized!($($arg)*)) };
+}
+
 pub mod agent_memory;
 pub mod attach;
 pub mod cache;
@@ -83,11 +102,19 @@ pub struct Paging {
 
 /// Строка stderr об обрезанной ленте: показано `n` записей, на сервере есть ещё. Совет
 /// `--limit` — только пока страница меньше [`LIST_LIMIT_MAX`].
-fn more_hint(n: usize) -> String {
+fn more_hint(n: usize, ru: bool) -> String {
     if n >= LIST_LIMIT_MAX as usize {
-        format!("показано {n}, есть ещё: --all")
+        localized!(
+            ru,
+            "Showing {n}. Use --all to see the rest.",
+            "показано {n}, есть ещё: --all"
+        )
     } else {
-        format!("показано {n}, есть ещё: --limit {LIST_LIMIT_MAX} или --all")
+        localized!(
+            ru,
+            "Showing {n}. Use --limit {LIST_LIMIT_MAX} or --all to see more.",
+            "показано {n}, есть ещё: --limit {LIST_LIMIT_MAX} или --all"
+        )
     }
 }
 
@@ -131,7 +158,7 @@ pub fn list_entries(
         };
         match v["next_cursor"].as_str().map(str::to_string) {
             Some(c) if all => {
-                if let Some(e) = cursor_loop(&seen, &c, got) {
+                if let Some(e) = cursor_loop(&seen, &c, got, crate::cli_help::russian()) {
                     return Err(e);
                 }
                 seen.insert(c.clone());
@@ -139,7 +166,7 @@ pub fn list_entries(
             }
             next => {
                 if next.is_some() {
-                    eprintln!("{}", more_hint(items.len()));
+                    eprintln!("{}", more_hint(items.len(), crate::cli_help::russian()));
                 }
                 v["items"] = Value::Array(items);
                 v["next_cursor"] = next.map_or(Value::Null, Value::String);
@@ -156,16 +183,25 @@ fn cursor_loop(
     seen: &std::collections::HashSet<String>,
     next: &str,
     got: usize,
+    ru: bool,
 ) -> Option<CliError> {
     if seen.contains(next) {
         Some(CliError::new(
             EXIT_UNREACHABLE,
-            format!("сервер повторил курсор ленты «{next}»"),
+            localized!(
+                ru,
+                "The server returned the same cursor twice: “{next}”.",
+                "сервер повторил курсор ленты «{next}»"
+            ),
         ))
     } else if got == 0 {
         Some(CliError::new(
             EXIT_UNREACHABLE,
-            format!("сервер вернул пустую страницу ленты с курсором «{next}»"),
+            localized!(
+                ru,
+                "The server returned an empty page with cursor “{next}”.",
+                "сервер вернул пустую страницу ленты с курсором «{next}»"
+            ),
         ))
     } else {
         None
@@ -191,16 +227,25 @@ pub fn zam_env() -> Vec<(String, String)> {
 /// конфиге есть токены только других адресов (`elsewhere`, [`locate::Resolved::other_server_keys`])
 /// — код 1 (настройка): на этот сервер они не отправляются; токена нет вовсе — код 3, как раньше.
 pub fn missing_token(url: &str, elsewhere: bool) -> CliError {
-    let init = format!("zam init --url {url} --token <токен>");
+    let init = localized!(
+        crate::cli_help::russian(),
+        "zam init --url {url} --token <token>",
+        "zam init --url {url} --token <токен>"
+    );
     if elsewhere {
-        CliError::config(format!(
-            "в ~/.zeroaimemory/config.toml нет токена для {url} (токен другого адреса на этот сервер \
-             не отправляется): {init}"
+        CliError::config(localized!(
+            crate::cli_help::russian(),
+            "No token for {url} in ~/.zeroaimemory/config.toml. Tokens for other addresses stay private. Run {init}",
+            "в ~/.zeroaimemory/config.toml нет токена для {url} (токен другого адреса на этот сервер не отправляется): {init}"
         ))
     } else {
         CliError::new(
             EXIT_TOKEN,
-            format!("токен не задан для {url}: {init} (или флаг --token, ZAM_TOKEN)"),
+            localized!(
+                crate::cli_help::russian(),
+                "Missing token for {url}. Run {init}, pass --token or set ZAM_TOKEN.",
+                "токен не задан для {url}: {init} (или флаг --token, ZAM_TOKEN)"
+            ),
         )
     }
 }
@@ -210,13 +255,15 @@ pub fn missing_token(url: &str, elsewhere: bool) -> CliError {
 /// 0.0.13-m6.6); `None` — он больше не используется. `mask` — маска ключа, сам ключ не печатается.
 pub fn unbound_token_note(mask: &str, used_for: Option<&str>) -> String {
     match used_for {
-        Some(url) => format!(
-            "в ~/.zeroaimemory/config.toml ключ без адреса ({mask}): пока ключей [servers] нет, он \
-             уходит на любой адрес — привяжите: zam init --url {url} --token <токен>"
+        Some(url) => localized!(
+            crate::cli_help::russian(),
+            "The token ({mask}) in ~/.zeroaimemory/config.toml has no server address. Until you set up [servers], it is sent to any address. Bind it with zam init --url {url} --token <token>",
+            "в ~/.zeroaimemory/config.toml ключ без адреса ({mask}): пока ключей [servers] нет, он уходит на любой адрес — привяжите: zam init --url {url} --token <токен>"
         ),
-        None => format!(
-            "в ~/.zeroaimemory/config.toml ключ без адреса ({mask}) больше не используется (ключи \
-             хранятся по адресам) — привяжите: zam init --url <адрес его сервера> --token <токен>"
+        None => localized!(
+            crate::cli_help::russian(),
+            "The token ({mask}) in ~/.zeroaimemory/config.toml has no server address and is no longer used. Bind it with zam init --url <server URL> --token <token>",
+            "в ~/.zeroaimemory/config.toml ключ без адреса ({mask}) больше не используется (ключи хранятся по адресам) — привяжите: zam init --url <адрес его сервера> --token <токен>"
         ),
     }
 }
@@ -231,6 +278,7 @@ pub struct Ctx {
 }
 
 /// Адрес сервера не найден ни в одном источнике настроек.
+pub const NO_URL_EN: &str = "No server address. Use --url, ZAM_URL, the ZeroAIMemory block in CLAUDE.md or AGENTS.md, or ~/.zeroaimemory/config.toml.";
 pub const NO_URL: &str = "не задан адрес сервера: флаг --url, ZAM_URL, блок ZeroAIMemory в CLAUDE.md/AGENTS.md или ~/.zeroaimemory/config.toml";
 
 /// URL и токен (`locate` M0), `solution.toml` — и клиент API; поиск — от текущего каталога
@@ -262,7 +310,9 @@ pub fn connect_env(
         token: c.token.clone(),
     };
     let r = locate::resolve(&flags, env, cwd, home).map_err(CliError::config)?;
-    let url = r.url.ok_or_else(|| CliError::config(NO_URL))?;
+    let url = r
+        .url
+        .ok_or_else(|| CliError::config(copy(NO_URL_EN, NO_URL)))?;
     locate::check_url(&url.value).map_err(CliError::config)?;
     let elsewhere = r.other_server_keys;
     let token = r
@@ -376,10 +426,15 @@ impl Ctx {
             return Ok(id.clone());
         }
         let v = self.node_json(loc)?;
-        v["node"]["id"]
-            .as_str()
-            .map(str::to_string)
-            .ok_or_else(|| CliError::new(EXIT_CONFIG, "в ответе сервера нет node.id"))
+        v["node"]["id"].as_str().map(str::to_string).ok_or_else(|| {
+            CliError::new(
+                EXIT_CONFIG,
+                copy(
+                    "Server response is missing node.id",
+                    "в ответе сервера нет node.id",
+                ),
+            )
+        })
     }
 
     /// Регистрация решения из `solution.toml` (идемпотентно) перед записью в него.
@@ -399,9 +454,11 @@ impl Ctx {
                     "/solutions",
                     &json!({ "agent_solution_id": s.id, "name": s.name }),
                 )
-                .map_err(|e| e.context("регистрация решения"))?;
+                .map_err(|e| e.context(copy("registering the solution", "регистрация решения")))?;
             if r.status().as_u16() == 202 {
-                eprintln!(
+                err_line!(
+                    crate::cli_help::russian(),
+                    "Solution {} belongs to another user. Your access request is waiting for the owner's approval.",
                     "решение {} принадлежит другому пользователю: запрос доступа ждёт подтверждения владельца",
                     s.id
                 );
@@ -423,7 +480,11 @@ pub fn emit(bytes: &[u8]) -> Result<(), CliError> {
     match out.write_all(bytes).and_then(|_| out.flush()) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
-        Err(e) => Err(CliError::config(format!("запись в stdout: {e}"))),
+        Err(e) => Err(CliError::config(localized!(
+            crate::cli_help::russian(),
+            "writing to stdout: {e}",
+            "запись в stdout: {e}"
+        ))),
     }
 }
 
@@ -434,8 +495,16 @@ pub fn emit(bytes: &[u8]) -> Result<(), CliError> {
 pub fn print_warnings(e: &Value) {
     for w in e["warnings"].as_array().into_iter().flatten() {
         match w.as_str() {
-            Some(s) => eprintln!("предупреждение: {s}"),
-            None => eprintln!("предупреждение: {w}"),
+            Some(s) => err_line!(
+                crate::cli_help::russian(),
+                "Warning: {s}",
+                "предупреждение: {s}"
+            ),
+            None => err_line!(
+                crate::cli_help::russian(),
+                "Warning: {w}",
+                "предупреждение: {w}"
+            ),
         }
     }
 }
@@ -501,10 +570,10 @@ pub fn old_server_code(
 pub fn solution_guid(ctx: &Ctx, flag: Option<&str>) -> Result<String, CliError> {
     match flag {
         Some(g) if crate::target::is_guid(g.trim()) => Ok(g.trim().to_ascii_lowercase()),
-        Some(_) => Err(CliError::input("--solution: UUID с дефисами")),
+        Some(_) => Err(CliError::input(copy("--solution requires a hyphenated UUID", "--solution: UUID с дефисами"))),
         None => ctx.solution.as_ref().map(|s| s.id.clone()).ok_or_else(|| {
             CliError::config(
-                "решение не задано: --solution GUID или .zeroaimemory/solution.toml в текущем каталоге или выше",
+                copy("No solution selected. Set --solution GUID or put .zeroaimemory/solution.toml in this folder or a parent folder.", "решение не задано: --solution GUID или .zeroaimemory/solution.toml в текущем каталоге или выше"),
             )
         }),
     }
@@ -558,14 +627,18 @@ mod tests {
     #[test]
     fn more_hint_forms() {
         assert_eq!(
-            more_hint(50),
+            more_hint(50, false),
+            "Showing 50. Use --limit 200 or --all to see more."
+        );
+        assert_eq!(
+            more_hint(50, true),
             "показано 50, есть ещё: --limit 200 или --all"
         );
         assert_eq!(
-            more_hint(199),
+            more_hint(199, true),
             "показано 199, есть ещё: --limit 200 или --all"
         );
-        assert_eq!(more_hint(200), "показано 200, есть ещё: --all");
+        assert_eq!(more_hint(200, true), "показано 200, есть ещё: --all");
     }
 
     /// Ревью задачи 8, M2: обход `--all` останавливается на любом уже виденном курсоре и на
@@ -574,13 +647,13 @@ mod tests {
     fn cursor_loop_detected() {
         let seen: std::collections::HashSet<String> =
             ["A".to_string(), "B".to_string()].into_iter().collect();
-        assert!(cursor_loop(&seen, "C", 1).is_none());
-        let e = cursor_loop(&seen, "A", 1).expect("A уже был");
+        assert!(cursor_loop(&seen, "C", 1, true).is_none());
+        let e = cursor_loop(&seen, "A", 1, true).expect("A уже был");
         assert_eq!(
             (e.code, e.msg.as_str()),
             (EXIT_UNREACHABLE, "сервер повторил курсор ленты «A»")
         );
-        let e = cursor_loop(&seen, "C", 0).expect("пустая страница с курсором");
+        let e = cursor_loop(&seen, "C", 0, true).expect("пустая страница с курсором");
         assert_eq!(
             (e.code, e.msg.as_str()),
             (

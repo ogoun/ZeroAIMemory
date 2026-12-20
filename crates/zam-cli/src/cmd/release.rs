@@ -200,7 +200,7 @@ pub fn list(ctx: &Ctx, solution: Option<&str>, page: Paging) -> Result<(), CliEr
     if let Some(items) = v["items"].as_array_mut() {
         let limit = (!page.all).then(|| page.limit.map_or(LIST_DEFAULT, |l| l as usize));
         if newest_first(items, limit) {
-            eprintln!("{}", more_hint(items.len()));
+            eprintln!("{}", more_hint(items.len(), crate::cli_help::russian()));
         }
     }
     if ctx.json {

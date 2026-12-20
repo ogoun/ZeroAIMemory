@@ -131,6 +131,9 @@ fn clean_env(mut c: Command) -> Command {
     // сборки до 60 с и слал бы заглушкам лишние `/recall`; её тесты включают её сами
     // ([`LATE_ON`])
     c.env("ZAM_TEST_LATE", "0");
+    // Existing text contracts use Russian. Default-language cases explicitly
+    // remove ZAM_LANG to test the product on a fresh machine.
+    c.env("ZAM_LANG", "ru");
     // повторы при сбое сети и метка недоступности хуков (M8.9 T10) — выключены: тесты с
     // выключенной заглушкой ждали бы весь круг повторов; их тесты включают их сами
     // ([`NET_RETRY_ON`])

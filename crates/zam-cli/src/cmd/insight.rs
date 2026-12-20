@@ -455,13 +455,17 @@ fn with_certainty_note(
     print: impl FnOnce() -> Result<(), CliError>,
 ) -> Result<(), CliError> {
     let note = f.certainty.is_none() && e["certainty"] == "hypothesis";
+    let message = super::copy(
+        "certainty: hypothesis (agent default). For verified results, use --certainty theorem and provide evidence.",
+        DEFAULT_CERTAINTY_NOTE,
+    );
     let tty = std::io::stdout().is_terminal() && std::io::stderr().is_terminal();
     if note && tty {
-        eprintln!("{DEFAULT_CERTAINTY_NOTE}");
+        eprintln!("{message}");
     }
     print()?;
     if note && !tty {
-        eprint!("\n{DEFAULT_CERTAINTY_NOTE}\n");
+        eprint!("\n{message}\n");
     }
     Ok(())
 }

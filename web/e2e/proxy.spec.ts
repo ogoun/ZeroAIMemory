@@ -7,7 +7,7 @@
 import { expect, test, type APIRequestContext, type BrowserContext, type Page } from '@playwright/test';
 import { randomUUID } from 'node:crypto';
 import { loginChangingPassword } from './login';
-import { ADMIN_STATE } from './session';
+import { ADMIN_STATE, GUEST_STATE } from './session';
 
 const env = (k: string) => {
   const v = process.env[k];
@@ -119,7 +119,7 @@ async function callMember(page: Page, request: APIRequestContext, guid: string) 
 }
 
 test('proxy_context_user', async ({ page, browser }) => {
-  const uctx = await browser.newContext({ storageState: { cookies: [], origins: [] } });
+  const uctx = await browser.newContext({ storageState: GUEST_STATE });
   try {
     const o = await owner(uctx, page);
     const up = await o.ctx.newPage();

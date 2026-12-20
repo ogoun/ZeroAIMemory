@@ -104,7 +104,7 @@
   bind:this={frame}
   class="pdf-frame"
   title="Просмотр PDF"
-  src="viewer/pdf"
+  src={`viewer/pdf?lang=${document.documentElement.lang}&theme=${document.documentElement.dataset.theme}`}
   sandbox="allow-scripts allow-popups allow-popups-to-escape-sandbox"
   referrerpolicy="no-referrer"
 ></iframe>

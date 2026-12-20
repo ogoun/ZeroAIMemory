@@ -140,7 +140,7 @@
   let mcp = $state(true);
   let hooks = $state(true);
   let rulesMode = $state<'server' | 'on' | 'off'>('server');
-  let lang = $state<Lang>('ru');
+  let lang = $state<Lang>(document.documentElement.lang === 'ru' ? 'ru' : 'en');
   /** «Подключить с переносом данных»: задание агенту на перенос проекта. */
   let migrate = $state(false);
   /** Сервер умеет задание на перенос (`agent_setup_migrate`); `null` — ещё не узнали. */

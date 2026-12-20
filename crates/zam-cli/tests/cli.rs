@@ -199,6 +199,33 @@ fn to_std(c: &assert_cmd::Command) -> std::process::Command {
     s
 }
 
+#[test]
+fn log_default_language_preserves_id_and_user_text() {
+    let (url, seen) = entry_stub();
+    let d = common::sandbox("cli", "english-log");
+    let body = "Сборка документа\n";
+    let result = cmd(&url, &d)
+        .env_remove("ZAM_LANG")
+        .args(log_args("gotcha", &[]))
+        .write_stdin(body.as_bytes())
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{}", err(&result));
+    assert_eq!(result.stdout, format!("{ID}@1\n").as_bytes());
+    assert!(err(&result).contains("certainty: hypothesis (agent default)"));
+    let bad = cmd(&url, &d)
+        .env_remove("ZAM_LANG")
+        .args(log_args("gotcha", &[]))
+        .write_stdin(Vec::<u8>::new())
+        .output()
+        .unwrap();
+    assert_eq!(bad.status.code(), Some(6));
+    assert!(err(&bad).contains("Empty body."));
+    let requests = seen.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].2["body"], body);
+}
+
 /// M8.10 §17.6в п. 6: stdout и stderr — один файл (не терминал, как у Codex): строка умолчания
 /// `certainty` идёт после строки id и отделена переводом строки — не склеивается с id.
 #[test]

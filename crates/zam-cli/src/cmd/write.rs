@@ -46,9 +46,12 @@ pub struct Opts<'a> {
 pub const FEATURE_REJECT_SECRETS: &str = "reject_secrets";
 
 /// Сообщение для сервера без признака [`FEATURE_REJECT_SECRETS`].
-pub const OLD_SERVER_REJECT: &str = "сервер не поддерживает --reject-secrets (отказ при секрете): \
-     нужен zam-server 0.0.18-m7.5 или новее; ничего не записано — уберите секреты из текста сами \
-     или запишите без флага";
+fn old_server_reject() -> &'static str {
+    super::copy(
+        "This server does not support --reject-secrets. Nothing was written. Update zam-server to 0.0.18-m7.5 or later, or remove any secrets before saving.",
+        "сервер не поддерживает --reject-secrets (отказ при секрете): нужен zam-server 0.0.18-m7.5 или новее; ничего не записано — уберите секреты из текста сами или запишите без флага",
+    )
+}
 
 /// `--reject-secrets` у сервера без признака — код 1 до записи: старый сервер поле пропустил бы
 /// и записал текст с секретом.
@@ -57,27 +60,37 @@ pub fn ensure_reject_secrets(ctx: &Ctx) -> Result<(), CliError> {
     if super::has_feature(&h, FEATURE_REJECT_SECRETS) {
         Ok(())
     } else {
-        Err(CliError::config(OLD_SERVER_REJECT))
+        Err(CliError::config(old_server_reject()))
     }
 }
 
 /// Текст заметки из файла или stdin; не UTF-8 → код 6.
 fn content(file: Option<&Path>) -> Result<String, CliError> {
     let bytes = match file {
-        Some(p) => {
-            std::fs::read(p).map_err(|e| CliError::input(format!("чтение {}: {e}", p.display())))?
-        }
+        Some(p) => std::fs::read(p).map_err(|e| {
+            CliError::input(localized!(
+                crate::cli_help::russian(),
+                "reading {}: {e}",
+                "чтение {}: {e}",
+                p.display()
+            ))
+        })?,
         None => {
             let mut b = Vec::new();
-            std::io::stdin()
-                .lock()
-                .read_to_end(&mut b)
-                .map_err(|e| CliError::input(format!("чтение stdin: {e}")))?;
+            std::io::stdin().lock().read_to_end(&mut b).map_err(|e| {
+                CliError::input(localized!(
+                    crate::cli_help::russian(),
+                    "reading stdin: {e}",
+                    "чтение stdin: {e}"
+                ))
+            })?;
             b
         }
     };
     String::from_utf8(bytes).map_err(|e| {
-        CliError::input(format!(
+        CliError::input(localized!(
+            crate::cli_help::russian(),
+            "the note is not valid UTF-8 at byte {}",
             "текст заметки — не UTF-8 (байт {})",
             e.utf8_error().valid_up_to()
         ))
@@ -89,7 +102,10 @@ pub fn run(ctx: &Ctx, raw: &str, o: &Opts) -> Result<(), CliError> {
     if let Loc::Path { path, .. } = &loc
         && path.is_empty()
     {
-        return Err(CliError::input("не задан путь заметки"));
+        return Err(CliError::input(super::copy(
+            "Missing note path.",
+            "не задан путь заметки",
+        )));
     }
     let mut text = content(o.file)?;
     // испорченное кодировкой конвейера — отказ до запросов (M8.10 §17.6в п. 2)
@@ -132,7 +148,11 @@ pub fn run(ctx: &Ctx, raw: &str, o: &Opts) -> Result<(), CliError> {
         if o.base_rev.is_some() {
             return Err(CliError::new(
                 EXIT_NOT_FOUND,
-                format!("заметки нет, --base-rev неприменим: {raw}"),
+                localized!(
+                    crate::cli_help::russian(),
+                    "Cannot use --base-rev for a missing note: {raw}",
+                    "заметки нет, --base-rev неприменим: {raw}"
+                ),
             ));
         }
         body["space"] = json!(space);
@@ -145,7 +165,11 @@ pub fn run(ctx: &Ctx, raw: &str, o: &Opts) -> Result<(), CliError> {
 
     let node = &cur["node"];
     if node["kind"] == "folder" {
-        return Err(CliError::input(format!("{raw} — папка, а не заметка")));
+        return Err(CliError::input(localized!(
+            crate::cli_help::russian(),
+            "{raw} is a folder. Specify a note.",
+            "{raw} — папка, а не заметка"
+        )));
     }
     let id = node["id"].as_str().unwrap_or_default();
     let base = o
@@ -171,14 +195,22 @@ fn after_write(ctx: &Ctx, local: &[super::refs::LocalRef]) {
         return;
     }
     let Some(guid) = ctx.solution.as_ref().map(|s| s.id.clone()) else {
-        eprintln!("--ref: решение не задано (solution.toml) — хэши файлов не подтверждены");
+        err_line!(
+            crate::cli_help::russian(),
+            "--ref: no solution selected (solution.toml). File hashes were not verified.",
+            "--ref: решение не задано (solution.toml) — хэши файлов не подтверждены"
+        );
         return;
     };
     let (_, root) = super::refs::cli_root();
     // символьные ссылки пути — по локальному индексу и самим `--ref путь#qual`
     let index = super::refs::local_refs_index(ctx, &guid, &root);
     if let Err(e) = super::refs::post_verified(ctx, &guid, &root, local, index.as_ref()) {
-        eprintln!("--ref: хэши файлов не подтверждены: {e}");
+        err_line!(
+            crate::cli_help::russian(),
+            "--ref: could not verify file hashes: {e}",
+            "--ref: хэши файлов не подтверждены: {e}"
+        );
     }
 }
 
@@ -189,5 +221,5 @@ fn conflict(mut e: CliError) -> CliError {
         e.msg.push('\n');
         e.msg.push_str(d.trim_end_matches('\n'));
     }
-    e.context("конфликт")
+    e.context(super::copy("conflict", "конфликт"))
 }
