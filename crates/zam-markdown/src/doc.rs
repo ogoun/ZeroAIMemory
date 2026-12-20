@@ -5,6 +5,7 @@ use std::ops::Range;
 use comrak::nodes::{AstNode, NodeValue, Sourcepos};
 use comrak::{Anchorizer, Arena, parse_document};
 use serde::Serialize;
+use zero_markdown::render::split_anchor;
 
 use crate::options::{FRONT_MATTER_DELIMITER, comrak_options};
 use crate::pos::LineIndex;
@@ -222,14 +223,6 @@ fn floor_char(src: &str, mut i: usize) -> usize {
 fn label_of<'a>(node: &'a AstNode<'a>) -> Option<String> {
     let t = node.collect_text();
     (!t.is_empty()).then_some(t)
-}
-
-/// Цель и якорь ссылки: часть после первого `#`; пустой якорь — `None`.
-pub(crate) fn split_anchor(url: &str) -> (&str, Option<&str>) {
-    match url.split_once('#') {
-        Some((t, a)) => (t, (!a.is_empty()).then_some(a)),
-        None => (url, None),
-    }
 }
 
 fn make_link(kind: LinkKind, url: &str, label: Option<String>, range: Range<usize>) -> Link {

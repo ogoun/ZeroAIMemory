@@ -181,7 +181,7 @@ fn related_signal(r: &tstore::Related) -> (String, String) {
 }
 
 /// Ссылки связанных записей из сигналов элемента.
-fn related_refs(it: &WorkItem) -> Vec<String> {
+pub(super) fn related_refs(it: &WorkItem) -> Vec<String> {
     it.signals
         .iter()
         .filter(|(k, _)| k == SIGNAL_RELATED)
@@ -564,6 +564,7 @@ pub async fn accept(ctx: &ItemCtx<'_>, n: usize, item: &Value) -> Result<Vec<Ite
     let records = item_records(ctx, it).await?;
     let related = item_related(ctx, it).await?;
     let c = check_op(ctx.st, t, &records, &related, item)?;
+    check_retention(ctx.db, &c.json, None).await?;
     let refs = it.all_refs();
     let signals: Vec<Value> = it
         .signals
@@ -605,6 +606,106 @@ pub async fn accept(ctx: &ItemCtx<'_>, n: usize, item: &Value) -> Result<Vec<Ite
         author,
         session,
     }])
+}
+
+/// Перед созданием предложения и ещё раз перед применением (включая правку в UI).
+/// Берём полные тела из БД: текст пакета может быть сокращён или замаскирован.
+pub(crate) async fn check_retention(db: &Db, op: &Value, edit: Option<&str>) -> Result<(), Reject> {
+    let source = async |field: &str| {
+        let id = op[field]
+            .as_str()
+            .and_then(super::team::source_id)
+            .ok_or_else(|| Reject::new("неверная ссылка на источник уборки"))?;
+        let e = zam_store::get_entry(db, id)
+            .await
+            .map_err(retention_error)?;
+        if e.deleted_at.is_some() || e.marked_untrusted() {
+            return Err(Reject::new(
+                "источник недоступен или помечен как недоверенный",
+            ));
+        }
+        Ok(e)
+    };
+    let from_run = |e: &zam_store::Entry| e.data.pointer("/origin/run").is_some();
+    match op["op"].as_str() {
+        Some("merge") => {}
+        Some("retract") if from_run(&source("target").await?) => {
+            return Err(Reject::new(
+                "retract: запись запуска нельзя убрать без замены, оставьте её для ручной проверки",
+            ));
+        }
+        _ => return Ok(()),
+    }
+    let k = source("keep").await?;
+    let d = source("drop").await?;
+    if !from_run(&k) && !from_run(&d) {
+        return Ok(());
+    }
+    if !from_run(&k) {
+        return Err(Reject::new(
+            "merge: оставьте запись запуска основной для сохранения происхождения",
+        ));
+    }
+    let body = edit.or_else(|| op["text"].as_str()).unwrap_or(&k.body);
+    // Сравнение целых строк: «10» не покрывается строкой «100».
+    let block = |s: &str| format!("\n{}\n", s.replace("\r\n", "\n").trim_matches('\n'));
+    let result = block(body);
+    for (field, entry) in [("keep", &k), ("drop", &d)] {
+        if !result.contains(&block(&entry.body)) {
+            return Err(Reject::new(format!(
+                "merge: текст {field} сохранён не полностью, добавьте его целиком или выберите keep"
+            )));
+        }
+    }
+    if k.title != d.title && !result.contains(&d.title) {
+        return Err(Reject::new(
+            "merge: утрачен заголовок drop, включите его в текст",
+        ));
+    }
+    if !d.tags.iter().all(|tag| k.tags.contains(tag))
+        || d.area.is_some() && d.area != k.area
+        || d.data.as_object().is_some_and(|fields| {
+            fields
+                .iter()
+                .any(|(key, value)| key != "origin" && k.data.get(key) != Some(value))
+        })
+    {
+        return Err(Reject::new(
+            "merge: потеряются метки, область или поля данных drop",
+        ));
+    }
+    let files = zam_store::entry_file_refs(db, &[k.id, d.id])
+        .await
+        .map_err(retention_error)?;
+    if files.get(&d.id).into_iter().flatten().any(|r| {
+        !files.get(&k.id).into_iter().flatten().any(|s| {
+            r.path == s.path && r.symbol == s.symbol && r.hash == s.hash && r.state == s.state
+        })
+    }) {
+        return Err(Reject::new(
+            "merge: потеряется ссылка drop на файл или символ",
+        ));
+    }
+    let triggers = zam_store::entry_triggers(db, k.id)
+        .await
+        .map_err(retention_error)?;
+    for t in zam_store::entry_triggers(db, d.id)
+        .await
+        .map_err(retention_error)?
+    {
+        if !triggers
+            .iter()
+            .any(|s| t.kind == s.kind && t.pattern == s.pattern && t.tools == s.tools)
+        {
+            return Err(Reject::new("merge: потеряется триггер drop"));
+        }
+    }
+    Ok(())
+}
+
+fn retention_error(e: StoreError) -> Reject {
+    tracing::warn!(error = %e, "уборка: не удалось проверить сохранность записей");
+    Reject::new(super::probes::REASON_STORE)
 }
 
 /// Отказ исполнителя от кандидата `{n, skip: "почему"}` — как операция `keep`: строка `skipped`

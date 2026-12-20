@@ -16,6 +16,7 @@ mod history;
 mod idempotency;
 mod l0;
 mod read;
+pub mod reflection;
 mod revise;
 mod tree_ops;
 mod write;

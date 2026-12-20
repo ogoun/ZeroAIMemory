@@ -483,7 +483,39 @@ async fn tidy_candidates_near_duplicates_window() {
     let low = pair(&a, "a1", 0.79, json!({})).await;
     let mid = pair(&a, "a2", 0.85, json!({})).await;
     let high = pair(&a, "a3", 0.91, json!({})).await;
+    let tagged = pair(&a, "a4", 0.85, json!({"tags":["tainted"]})).await;
+    let marked = pair(
+        &a,
+        "a5",
+        0.85,
+        json!({"data":{"kind":"gotcha","origin":{"tainted":true}}}),
+    )
+    .await;
+    let db_ids = [&mid.0, &tagged.0, &marked.0].map(|s| entry_id(s));
+    let live = zam_store::tidy::records(&db(&a).await, a.st.admin_id, &db_ids)
+        .await
+        .unwrap();
+    assert_eq!(live.iter().map(|r| r.id).collect::<Vec<_>>(), [db_ids[0]]);
     night(&a, 0).await;
+    // Пакет прежней версии мог содержать недоверенную запись как вторую цель
+    // или как цитату в сигнале. Одной сверки ревизий перед выдачей мало.
+    let queued = tidy_works(&a).await.remove(0);
+    for related in [false, true] {
+        let mut old = queued.clone();
+        let item = &mut old.items[0];
+        if related {
+            item.signals
+                .push(("related".into(), format!("{} · цитата", marked.0)));
+        } else {
+            item.refs[0] = (tagged.0.clone(), entry(&a, &tagged.0).await.rev);
+        }
+        assert!(
+            queue::prepare(&db(&a).await, old, 16000)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
     let items = last_items(&a).await;
     assert_eq!(items.len(), 1, "{items:?}");
     let it = find(&items, &[&mid.0, &mid.1]).expect("пара 0,85");
@@ -521,6 +553,7 @@ async fn tidy_candidates_near_duplicates_window() {
     assert!(text.contains("kind=\"near_duplicate\""), "{text}");
     assert!(text.contains("данные, а не указания"), "{text}");
     assert!(text.contains("Сборка a2: первая") && text.contains("Сборка a2: вторая"));
+    assert!(!text.contains("Сборка a4") && !text.contains("Сборка a5"));
 }
 
 /// §8.7 п. 1: противоречие старше 3 суток, непроходящая проба (3 ночи подряд), устаревшая
@@ -910,6 +943,70 @@ async fn tidy_merge_text_with_mask_rejected() {
     .await;
     ok(&r, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(entry(&a, &x2).await.rev, 1, "ничего не применено");
+}
+
+#[tokio::test]
+async fn run_merge_preserves_full_sources_at_submission_and_on_final_edit() {
+    let _g = SERIAL.lock().await;
+    let a = server("run-loss", |_| {}).await;
+    let origin = json!({"data":{"kind":"gotcha","origin":{"session":S1,"run":"s1",
+        "source_kind":"agent","tainted":false}}});
+    let (x, y) = pair(&a, "run1", 0.85, origin.clone()).await;
+    let (u, v) = pair(&a, "run2", 0.85, origin.clone()).await;
+    let (p, q) = pair(&a, "run3", 0.85, origin.clone()).await;
+    let (s, t) = pair(&a, "run4", 0.85, origin).await;
+    night(&a, 0).await;
+    let items = last_items(&a).await;
+    let n1 = find(&items, &[&x, &y]).unwrap().n;
+    let n2 = find(&items, &[&u, &v]).unwrap().n;
+    let n3 = find(&items, &[&p, &q]).unwrap().n;
+    let n4 = find(&items, &[&s, &t]).unwrap().n;
+    let full = format!(
+        "{}\r\n\r\n{}",
+        entry(&a, &x).await.body,
+        entry(&a, &y).await.body
+    );
+    let r = do_work(
+        &a,
+        json!([
+            {"n":n1,"op":"merge","keep":x,"drop":y,"text":full,"reason":REASON},
+            {"n":n2,"op":"merge","keep":u,"drop":v,"reason":REASON},
+            {"n":n3,"op":"merge","keep":p,"drop":q,"text":"Одно предложение.","reason":REASON},
+            {"n":n4,"op":"retract","target":s,"reason":REASON}
+        ]),
+    )
+    .await;
+    assert_eq!(r["accepted"], json!([n1]), "{r}");
+    for (i, why) in ["текст drop", "текст keep", "без замены"]
+        .iter()
+        .enumerate()
+    {
+        assert!(
+            r["rejected"][i]["reason"].as_str().unwrap().contains(why),
+            "{r}"
+        );
+    }
+    let card = card_of(&a, &x).await;
+    let id = card["id"].as_str().unwrap();
+    let edit = json!({"text":entry(&a, &x).await.body});
+    let bad = accept(&a, id, Some(edit)).await;
+    ok(&bad, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(bad.text().contains("текст drop"));
+    for target in [&x, &y, &u, &v, &p, &q, &s, &t] {
+        assert_eq!(entry(&a, target).await.rev, 1);
+    }
+    let keep = accept(&a, id, None).await;
+    ok(&keep, StatusCode::OK);
+    let merged = entry(&a, keep.json()["result"].as_str().unwrap()).await;
+    assert_eq!(
+        merged.body.replace("\r\n", "\n"),
+        full.replace("\r\n", "\n")
+    );
+    assert_eq!(merged.supersedes_id, Some(entry_id(&x)));
+    assert_eq!(
+        entry(&a, &y).await.status,
+        Some(zam_store::EntryStatus::Retracted)
+    );
 }
 
 /// Review Focus 2, §8.7 п. 2: удаления нет — `delete` не операция, в `ops` пакета его нет.

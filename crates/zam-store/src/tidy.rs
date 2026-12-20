@@ -428,6 +428,10 @@ fn load(
     let mut records = Vec::with_capacity(entries.len());
     let mut keys = HashMap::new();
     for e in entries {
+        // Общий вход для отбора, связанных фактов и повторной проверки ответа.
+        if e.marked_untrusted() {
+            continue;
+        }
         let rows: Vec<(String, i64, String, Option<String>)> = ch
             .query_map([e.id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
             .collect::<Result<_, _>>()?;
@@ -468,8 +472,8 @@ fn load(
 }
 
 /// Действующие записи `ids` владельца `owner` в виде записей кандидата (проверка итога работы и
-/// карточка предложения): удалённые, замещённые, отозванные и записи с правкой участника в ответ
-/// не входят.
+/// карточка предложения). Исключены удалённые, замещённые, отозванные, недоверенные
+/// и записи с правкой участника.
 pub async fn records(db: &Db, owner: Id, ids: &[Id]) -> Result<Vec<TidyRecord>, StoreError> {
     let ids = ids.to_vec();
     db.read(move |c| Ok(load(c, owner, None, Some(&ids))?.records))

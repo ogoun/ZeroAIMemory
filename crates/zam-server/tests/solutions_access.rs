@@ -372,6 +372,16 @@ async fn owner_approves_member_reads_writes_with_attribution() {
 async fn ro_member_and_ro_token_cannot_write() {
     let w = world("ro").await;
     w.shared(Some("ro")).await;
+    let detail = format!("/api/v1/solutions/{G}");
+    let member = w.get(&w.b_tok, &detail).await.json();
+    assert_eq!(member["access"], "ro");
+    assert_eq!(member["effective_access"], "ro");
+    let owner = w.get(&w.a_tok, &detail).await.json();
+    assert_eq!(owner["effective_access"], "rw");
+    let read_only = w.a.issue(&w.a_id, "ro").await;
+    let limited = w.get(&read_only, &detail).await.json();
+    assert_eq!(limited["access"], "rw");
+    assert_eq!(limited["effective_access"], "ro");
     let n = w.note(&w.a_tok, G, "n", "# n\n").await.json();
     let nid = sid(&n);
     assert_eq!(
@@ -404,6 +414,11 @@ async fn ro_member_and_ro_token_cannot_write() {
         StatusCode::OK
     );
     let ro = w.a.issue(&w.b_id, "ro").await;
+    let member = w.get(&w.b_tok, &detail).await.json();
+    assert_eq!(member["effective_access"], "rw");
+    let limited = w.get(&ro, &detail).await.json();
+    assert_eq!(limited["access"], "rw");
+    assert_eq!(limited["effective_access"], "ro");
     assert_eq!(
         w.get(&ro, &format!("/api/v1/nodes/{nid}")).await.status,
         StatusCode::OK

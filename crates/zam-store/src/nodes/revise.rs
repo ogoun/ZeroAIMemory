@@ -421,7 +421,7 @@ fn ensure_may_modify(node: &Node, author: AuthorKind) -> Result<(), StoreError> 
 }
 
 /// Живая заметка: нет или удалена → `NotFound`, папка → `BadInput`.
-fn live_note(c: &Connection, id: Id) -> Result<Node, StoreError> {
+pub(super) fn live_note(c: &Connection, id: Id) -> Result<Node, StoreError> {
     let node = load_node(c, id)?;
     if node.deleted_at.is_some() {
         return Err(StoreError::NotFound);
@@ -451,7 +451,7 @@ fn op_section(op: &PatchOp) -> Option<&str> {
 
 /// Записывает `content` новой ревизией заметки `node` (если текст изменился). Смена
 /// `certainty:` — по матрице прав с причиной из сообщения ревизии (`message`).
-fn commit_text(
+pub(super) fn commit_text(
     tx: &Connection,
     node: Node,
     content: &str,

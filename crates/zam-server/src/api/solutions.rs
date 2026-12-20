@@ -41,7 +41,9 @@ use zam_store::{
     create_solution_with_id, get_solution, get_space, rename_solution_space,
 };
 
-use super::scope::{Mode, Role, TOKEN_SCOPE_NEW_SOLUTION, require_rw, solution_space, space_scope};
+use super::scope::{
+    Mode, Role, TOKEN_SCOPE_NEW_SOLUTION, effective_write, require_rw, solution_space, space_scope,
+};
 use super::{json_body, parse_id};
 use crate::app::AppState;
 use crate::auth::{Principal, target_user};
@@ -265,9 +267,14 @@ pub async fn get(
 ) -> Result<Json<Value>, ApiError> {
     let guid: SolutionGuid = raw.trim().parse().map_err(|_| ApiError::NotFound)?;
     let sc = space_scope(&st, &p, &headers, guid.as_str(), Mode::Read).await?;
-    Ok(Json(
-        solution_json(&st, &sc.space, sc.owner, sc.role).await?,
-    ))
+    let mut result = solution_json(&st, &sc.space, sc.owner, sc.role).await?;
+    // Keep the membership field stable. This request can have a narrower token.
+    result["effective_access"] = json!(if effective_write(&p, sc.role).is_ok() {
+        "rw"
+    } else {
+        "ro"
+    });
+    Ok(Json(result))
 }
 
 #[derive(Deserialize)]

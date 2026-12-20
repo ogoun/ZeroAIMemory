@@ -18,6 +18,7 @@ on:
       - crates/zam-core/**
       - crates/zam-store/**
       - crates/zam-markdown/**
+      - crates/zero-markdown/**
       - crates/zam-secrets/**
       - deploy/qdrant.toml
       - Cargo.lock

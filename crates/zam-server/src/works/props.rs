@@ -123,6 +123,19 @@ impl PropsCache {
         }
     }
 
+    /// Ночь не начинает обновление и не опирается на старое число мест,
+    /// даже если справка уже обновляет запись в соседнем потоке.
+    pub(super) fn night_capacity(&self, key: &PointKey, now: Instant) -> u32 {
+        self.lock()
+            .map
+            .get(key)
+            .filter(|e| {
+                e.at.is_some_and(|at| now.saturating_duration_since(at) < PROPS_TTL)
+            })
+            .and_then(|e| e.slots)
+            .unwrap_or(1)
+    }
+
     /// Начать обновление точки: страж обновления; `None` — уже идёт.
     fn begin(&self, key: &PointKey) -> Option<Refreshing> {
         let mut g = self.lock();
@@ -351,6 +364,11 @@ mod tests {
                 stale: true
             }
         );
+        assert_eq!(cache.night_capacity(&key, at(1299)), 4);
+        assert_eq!(cache.night_capacity(&key, at(1300)), 1);
+        let guard = cache.begin(&key).unwrap();
+        assert_eq!(cache.night_capacity(&key, at(1301)), 1);
+        drop(guard);
         // облако и Anthropic: точки нет — ни записи, ни запроса
         let cloud = Prepared::for_test(
             "openai",

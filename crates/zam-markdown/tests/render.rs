@@ -41,8 +41,27 @@ fn html(src: &str) -> String {
 // ---------- Шаг 1: рендер ----------
 
 #[test]
-fn render_version_is_four() {
-    assert_eq!(RENDER_VERSION, 4);
+fn render_version_is_five() {
+    assert_eq!(RENDER_VERSION, 5);
+}
+
+#[test]
+fn captioned_lists_preserve_source_lines_and_links() {
+    let src = "**Глава**\n5. **План**\n6. **[Файл](https://example.org)**\n\n**Сборка**\n7. **Книга**\n\n# Итог\n";
+    let result = render_html(src, &TestResolver);
+    let h = &result.html;
+    assert_eq!(h.matches("<ol").count(), 2, "{h}");
+    for attr in [
+        r#"start="5""#,
+        r#"start="7""#,
+        r#"data-sourcepos="2:1-"#,
+        r#"data-sourcepos="6:1-"#,
+        r#"data-sourcepos="8:1-"#,
+    ] {
+        assert!(h.contains(attr), "{h}");
+    }
+    assert_eq!(result.links.len(), 1);
+    assert_eq!(result.toc.len(), 1);
 }
 
 #[test]

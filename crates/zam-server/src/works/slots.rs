@@ -273,7 +273,7 @@ impl CallSlots {
 
     /// Запись в реестр, только если идущих обращений к точке меньше `cap` (проверка и запись — под
     /// одним замком).
-    fn try_enter(&self, key: &PointKey, cap: u32) -> Option<PointGuard> {
+    pub(super) fn try_enter(&self, key: &PointKey, cap: u32) -> Option<PointGuard> {
         {
             let mut m = self
                 .points

@@ -1586,11 +1586,13 @@ async fn acceptance_migration_0026() {
         "{new_0028:?}"
     );
     let new_0029 = common::objects_0029(&db).await;
+    let reflection = common::reflection_objects(&db).await;
     let added = |o: &&Obj| {
         new_0027
             .iter()
             .chain(&new_0028)
             .chain(&new_0029)
+            .chain(&reflection)
             .any(|(t, n)| *t == o.0 && *n == o.1)
     };
     assert_eq!(
@@ -1606,7 +1608,7 @@ async fn acceptance_migration_0026() {
             .filter(|o| !is_entries(o) && !added(o))
             .map(common::with_0028_sessions)
             .collect::<Vec<_>>(),
-        "объекты схемы, кроме entries и новых или изменённых объектов 0027–0030"
+        "объекты схемы, кроме entries и новых или изменённых объектов 0027–0032"
     );
     let sql_of = |s: &Snapshot| s.0.iter().find(is_entries).unwrap().2.clone();
     assert!(!sql_of(&before).contains("'returned'"));

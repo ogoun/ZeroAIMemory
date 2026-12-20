@@ -53,6 +53,9 @@ fn insight_kind(e: &Entry) -> &str {
 }
 
 pub(crate) fn eligible(e: &Entry) -> bool {
+    if e.marked_untrusted() {
+        return false;
+    }
     let status = matches!(e.status, Some(EntryStatus::Active | EntryStatus::Revisit));
     match e.kind {
         EntryKind::Insight => {
@@ -63,7 +66,7 @@ pub(crate) fn eligible(e: &Entry) -> bool {
     }
 }
 
-fn source_id(target: &str) -> Option<Id> {
+pub(super) fn source_id(target: &str) -> Option<Id> {
     let (letter, id) = target.split_once(':')?;
     zam_store::is_entry_ref_letter(letter)
         .then(|| id.parse().ok())

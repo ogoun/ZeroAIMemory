@@ -510,12 +510,25 @@ impl Lines {
         };
         // записи — по времени (старые первыми: строка списка оставляет последние)
         let line = |r: &SessionRecord| {
-            let title = clip(&hint_title(&one_line(&r.title)), TITLE_CHARS);
             let letter = match r.kind.as_str() {
                 "changelog" => "c",
                 "task" => "k",
                 _ => "i",
             };
+            // Заголовок сам может содержать уже неверный ответ. В истории
+            // оставляем ссылку, чтобы можно было проверить исходную запись.
+            if r.kind == "insight" {
+                match r.status.as_deref() {
+                    Some("retracted") => return format!("i:{} [отозвано]", r.id),
+                    Some("superseded") => return format!("i:{} [заменено]", r.id),
+                    Some("revisit") => return format!("i:{} [нужна перепроверка]", r.id),
+                    _ => {}
+                }
+            }
+            if r.stale_file {
+                return format!("{letter}:{} [источник изменился, перепроверьте]", r.id);
+            }
+            let title = clip(&hint_title(&one_line(&r.title)), TITLE_CHARS);
             let mut s = format!("{letter}:{} «{title}»", r.id);
             match (r.kind.as_str(), r.status.as_deref(), r.data_kind.as_deref()) {
                 ("task", Some(st), _) => s.push_str(&format!(" [{st}]")),
@@ -663,6 +676,7 @@ mod tests {
     fn rec(id: Id, kind: &str, title: &str, sess: &str, at: &str) -> SessionRecord {
         SessionRecord {
             id,
+            stale_file: false,
             kind: kind.into(),
             title: title.into(),
             status: (kind == "task").then(|| "done".to_string()),
@@ -682,6 +696,26 @@ mod tests {
             seen_tree: HashMap::new(),
             // без свидетельства клиента — прежнее правило
             evidence: Box::leak(Box::default()),
+        }
+    }
+
+    #[test]
+    fn obsolete_title_never_reenters_context_as_a_current_fact() {
+        let id = Id::new();
+        for (status, stale, reason) in [
+            ("active", true, "источник изменился"),
+            ("retracted", false, "отозвано"),
+            ("superseded", true, "заменено"),
+            ("revisit", false, "нужна перепроверка"),
+        ] {
+            let mut r = rec(id, "insight", "OldRoute40", "old", "2026-11-30T10:59:00Z");
+            r.status = Some(status.into());
+            r.stale_file = stale;
+            let lines = Lines::of(None, &[&r], vec![], true);
+            assert_eq!(lines.written.len(), 1);
+            let line = &lines.written[0];
+            assert!(line.starts_with(&format!("i:{id} [")) && line.contains(reason));
+            assert!(!line.contains("OldRoute40"));
         }
     }
 

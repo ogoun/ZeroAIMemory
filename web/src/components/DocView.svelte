@@ -80,9 +80,12 @@
   let lightbox = $state<{ src: string; alt: string } | null>(null);
   /** Открыт редактор (вкладка «Документ»). */
   let editing = $state(false);
-  /** Открыто окно «Экспорт заметки» (M8.6; ленивый чанк `NoteExportDialog`). */
-  let exporting = $state(false);
-  let sharing = $state(false);
+  let action = $state<'export' | 'human' | 'team' | 'reflect' | null>(null);
+  function closeAction() {
+    const refresh = action === 'reflect';
+    action = null;
+    if (refresh) reload();
+  }
   let canShare = $state(false);
   teamInfo().then((t) => (canShare = t.enabled && t.can_propose), () => {});
   /** Открыто окно переноса правила (M9.1 §10.3; ленивый чанк `RuleMoveDialog`): цель. */
@@ -141,6 +144,8 @@
   const reload = () => load(user, space, node);
 
   async function load(u: string, s: string, n: string) {
+    // Navigating already requests this document. Do not start a second load.
+    action = null;
     const my = ++seq;
     loading = true;
     error = '';
@@ -370,12 +375,22 @@
         {/each}
       </div>
       {#if info?.kind === 'note' && !editing}
+        {@const area = spaceIn(user, space)}
+        {#if writable && area && area.role !== 'member'}
+          {#if area.kind === 'human'}
+            {#if hasFeature('human_assignments')}
+              <button type="button" class="edit" onclick={() => (action = 'human')}>Поручить агенту…</button>
+            {/if}
+          {:else if hasFeature('reflection_jobs')}
+            <button type="button" class="edit" onclick={() => (action = 'reflect')}>Саморефлексия…</button>
+          {/if}
+        {/if}
         <!-- «Экспорт…» (M8.6) — чтение: и у участника `ro`; без признака сервера — нет -->
         {#if hasFeature('note_export')}
-          <button type="button" class="edit" onclick={() => (exporting = true)}>Экспорт…</button>
+          <button type="button" class="edit" onclick={() => (action = 'export')}>Экспорт…</button>
         {/if}
-        {#if canShare && ['knowledge', 'solution'].includes(spaceIn(user, space)?.kind ?? '')}
-          <button type="button" class="edit" onclick={() => (sharing = true)}>Предложить команде</button>
+        {#if canShare && ['knowledge', 'solution'].includes(area?.kind ?? '')}
+          <button type="button" class="edit" onclick={() => (action = 'team')}>Предложить команде</button>
         {/if}
         {#if moveTarget}
           <button type="button" class="edit" onclick={() => (moving = moveTarget)}>{moveTarget === 'project' ? 'В проект…' : 'В общие'}</button>
@@ -392,21 +407,12 @@
         {/if}
       {/if}
     </div>
-    {#if exporting && info}
-      <!-- окно — поверх страницы (портал bits-ui); здесь — только «Загрузка…» и сбой чанка -->
+    {#if action && info}
       <Lazy
-        what="Форма экспорта"
-        load={() => import('./NoteExportDialog.svelte')}
-        props={{ user, node: info.id, path: info.path, onclose: () => (exporting = false), onexpired }}
-        oncancel={() => (exporting = false)}
-      />
-    {/if}
-    {#if sharing && info}
-      <Lazy
-        what="Предложение команде"
-        load={() => import('./ShareTeamDialog.svelte')}
-        props={{ source: `n:${info.id}`, title: info.path, onclose: () => (sharing = false), onexpired }}
-        oncancel={() => (sharing = false)}
+        what="Действие с заметкой"
+        load={() => import('./DocAction.svelte')}
+        props={{ user, node: info, action, onclose: closeAction, onexpired }}
+        oncancel={closeAction}
       />
     {/if}
     {#if moving && info}

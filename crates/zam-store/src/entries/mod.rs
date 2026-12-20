@@ -351,6 +351,21 @@ pub struct Entry {
     pub deleted_at: Option<Timestamp>,
 }
 
+impl Entry {
+    /// Метки происхождения ZeroAgent (MEM-076). Любой из двух признаков исключает
+    /// запись из фонового объединения и продвижения даже после положительных оценок.
+    /// Старые записи без меток проходят обычный отбор. Это не проверка достоверности.
+    pub fn marked_untrusted(&self) -> bool {
+        self.tags
+            .iter()
+            .any(|tag| tag.eq_ignore_ascii_case("tainted"))
+            || self
+                .data
+                .pointer("/origin/tainted")
+                .is_some_and(|flag| flag != false)
+    }
+}
+
 /// Ревизия записи: полный снимок полей и автор правки.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct EntryRevision {

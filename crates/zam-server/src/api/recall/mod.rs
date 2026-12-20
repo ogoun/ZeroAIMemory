@@ -5851,6 +5851,11 @@ pub(crate) async fn recall_with(
                 "certainty": c.certainty,
                 "reason": c.reason,
             });
+            // Ревизия именно показанной задачи. Повторное чтение после сборки
+            // текста могло бы уже вернуть версию следующей правки.
+            if c.reason == REASON_TASK && c.rev > 0 {
+                o["rev"] = json!(c.rev);
+            }
             if let Some(d) = c.age_days {
                 o["age_days"] = json!(d);
             }
