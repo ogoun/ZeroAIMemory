@@ -47,7 +47,7 @@
 //!   включённые агенты, автозапуск и аварийное состояние ([`manage::Local`]: `failed.json` —
 //!   причина, `auto_disabled` агентов — «переключён на прямой путь»). `--json` — устойчивый
 //!   контракт для скриптов (`docs/cli-reference.md`). `zam status` — строка
-//!   [`manage::Observed::line`] и те же аварийные строки.
+//!   [`manage::Observed::status_line`] и те же аварийные строки.
 //! - `zam proxy stop` — [`supervise::stop_running`] (решение контроллера M9.1: без своей копии
 //!   логики); агенты включены — строка, что ближайший хук поднимет посредник снова. `zam proxy
 //!   restart` — `POST /_zam/drain` ([`supervise::drain_serve`], общий с остановкой), новый `serve`
