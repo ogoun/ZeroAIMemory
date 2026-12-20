@@ -63,6 +63,7 @@ export default async function globalSetup(): Promise<() => Promise<void>> {
     throw new Error(`нет ${exe}: соберите npm run build и cargo build --release -p zam-server`);
   }
   const data = `${tmp}data${process.env.E2E_ISOLATED ? '-' + process.pid : ''}`;
+  process.env.E2E_SERVER_DATA = data;
   rmSync(data, { recursive: true, force: true });
   mkdirSync(tmp, { recursive: true });
 

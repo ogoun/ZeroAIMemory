@@ -285,11 +285,12 @@ test('code_files_table_rank_lang_filter', async ({ page }) => {
   const ranks = (await table.locator('tbody td.rank').allTextContents()).map(Number);
   expect([...ranks].sort((a, b) => b - a)).toEqual(ranks);
   await expect(page.getByTestId('code-files-total')).toHaveText('1–8 из 8');
-  await page.getByLabel('Язык').selectOption('python');
+  const language = page.getByRole('combobox', { name: 'Язык', exact: true });
+  await language.selectOption('python');
   await expect(rows).toHaveCount(1);
   await expect(rows.first()).toContainText('tools/gen.py');
   await expect(rows.first()).toContainText('6');
-  await page.getByLabel('Язык').selectOption('');
+  await language.selectOption('');
   await page.getByLabel('Путь содержит').fill('WEB/');
   await page.getByLabel('Путь содержит').press('Enter');
   await expect(rows).toHaveCount(3);
@@ -441,11 +442,15 @@ test('code_overview_rereads_status_new_snapshot', async ({ page }) => {
   });
   const isStatus = (u: URL) => u.pathname.endsWith('/api/v1/code/status');
   await page.route(isStatus, async (route) => {
-    statuses++;
     const resp = await route.fetch();
-    if (!synced) return route.fulfill({ response: resp });
-    const body = (await resp.json()) as Record<string, unknown>;
-    return route.fulfill({ json: { ...body, etag: `${body.etag}-synced`, commit: NEW_COMMIT } });
+    if (!synced) {
+      await route.fulfill({ response: resp });
+    } else {
+      const body = (await resp.json()) as Record<string, unknown>;
+      await route.fulfill({ json: { ...body, etag: `${body.etag}-synced`, commit: NEW_COMMIT } });
+    }
+    // Let the test navigate or remove the route only after the response is sent.
+    statuses++;
   });
   await openCode(page);
   const svg = page.locator('.code-overview .mermaid-diagram svg').first();

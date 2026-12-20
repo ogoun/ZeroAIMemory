@@ -3,11 +3,10 @@
 // недоверенного DOCX и PDF (Review Focus 5), список вложений и открепление, CSP главной
 // страницы. Данные — seed-docs.ts (global-setup).
 import { existsSync, readdirSync, writeFileSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
 import { expect, test, type Frame, type Page } from '@playwright/test';
 import JSZip from 'jszip';
 import { makeBrokenDocx, makeDocx } from './docs-fixtures';
-import { ADMIN_STATE } from './session';
+import { ADMIN_STATE, serverData } from './session';
 import { DOCX_SECTION, FILES, WORDS, XLSX_ROW } from './seed-docs';
 
 const env = (k: string) => {
@@ -403,12 +402,9 @@ test('main_csp_unchanged', async ({ page, request }) => {
   expect(resp.headers()['content-security-policy']).not.toContain('wasm-unsafe-eval');
 });
 
-/** Каталог данных сервера E2E (global-setup: `<repo>/.tmp/e2e/data`). */
-const DATA_DIR = fileURLToPath(new URL('../../.tmp/e2e/data/', import.meta.url));
-
 /** Файл блоба `sha` на диске сервера: `blobs/<пользователь>/<sha[0..2]>/<sha>`. */
 function blobFile(sha: string): string {
-  const root = `${DATA_DIR}blobs/`;
+  const root = `${serverData()}/blobs/`;
   for (const user of readdirSync(root)) {
     const p = `${root}${user}/${sha.slice(0, 2)}/${sha}`;
     if (existsSync(p)) return p;
