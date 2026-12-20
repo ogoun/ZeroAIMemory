@@ -175,6 +175,16 @@ pub static USER_MIGRATIONS: &[Migration] = &[
         sql: include_str!("../migrations/user/0030_proxy_step_id.sql"),
         rebuild: false,
     },
+    Migration {
+        version: 31,
+        sql: include_str!("../migrations/user/0031_reflection.sql"),
+        rebuild: false,
+    },
+    Migration {
+        version: 32,
+        sql: include_str!("../migrations/user/0032_reflection_progress.sql"),
+        rebuild: false,
+    },
 ];
 
 /// Вид пространства.

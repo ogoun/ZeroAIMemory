@@ -1,5 +1,8 @@
 use std::path::PathBuf;
 
+#[path = "nodes/reflection.rs"]
+mod reflection;
+
 use zam_core::Id;
 use zam_markdown::{PatchError, PatchOp};
 use zam_store::{

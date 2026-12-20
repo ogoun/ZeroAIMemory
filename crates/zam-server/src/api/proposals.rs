@@ -1422,6 +1422,9 @@ async fn accept_tidy(
             return Err(ApiError::Unprocessable(MASK_LITERAL_REASON.into()));
         }
     }
+    crate::works::tidy::check_retention(db, op, text.as_deref())
+        .await
+        .map_err(|e| ApiError::Unprocessable(e.reason))?;
     // довод исполнителя — причина отзыва, пересмотра и правки (с происхождением)
     let reason = x.reason.clone().unwrap_or_default();
     let o = OpCtx {

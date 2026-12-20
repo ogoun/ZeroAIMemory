@@ -847,6 +847,33 @@ impl Run<'_> {
             // остаток окна — после ожидания слота: срок попытки не дольше него
             let attempt =
                 attempt_timeout(timeout, night_left(self.run, cfg, zam_store::time::now())?);
+            // Ночь уступает занятую локальную модель. Без свежих /props считаем,
+            // что есть одно место. Резервируем его атомарно до аудита ключа.
+            let night_point = match self.run {
+                RunKey::Night(_) => super::props::point(self.p),
+                RunKey::Manual(_) => None,
+            };
+            let reserved = if let Some(key) = night_point {
+                let cap = st.model_calls.props().night_capacity(&key, Instant::now());
+                let Some(point) = st.model_calls.try_enter(&key, cap) else {
+                    journal(
+                        self.db,
+                        row_of(
+                            self.p,
+                            &self.meta,
+                            CallClass::Busy.as_str(),
+                            None,
+                            None,
+                            None,
+                        ),
+                    )
+                    .await;
+                    return Err(CallError::new(CallClass::Busy));
+                };
+                Some(point)
+            } else {
+                None
+            };
             if self.p.has_key() && !self.key_used {
                 let logged = pause::audit(
                     st,
@@ -864,7 +891,10 @@ impl Run<'_> {
                 }
                 self.key_used = true;
             }
-            let mut called = call(self.ctx, self.p, convo, attempt).await;
+            let mut called = match reserved {
+                Some(point) => call_in(self.ctx, self.p, convo, attempt, Some(point)).await,
+                None => call(self.ctx, self.p, convo, attempt).await,
+            };
             let late = matches!(&called.result, Err(e) if e.class == CallClass::Timeout);
             // срок попытки, урезанный остатком окна, вышел — окно кончилось: строка `aborted`,
             // повтора нет (это не срок модели и не `unavailable`)
@@ -967,6 +997,27 @@ pub async fn run_payload(
     kind: WorkKind,
     work: Option<Id>,
 ) -> Result<ModelOutcome, CallError> {
+    run_payload_inner(ctx, user, run, payload, kind, work, false).await
+}
+
+pub(super) async fn run_reflection(
+    ctx: &NightCtx,
+    user: Id,
+    run: RunKey,
+    payload: Payload,
+) -> Result<ModelOutcome, CallError> {
+    run_payload_inner(ctx, user, run, payload, WorkKind::Tidy, None, true).await
+}
+
+async fn run_payload_inner(
+    ctx: &NightCtx,
+    user: Id,
+    run: RunKey,
+    payload: Payload,
+    kind: WorkKind,
+    work: Option<Id>,
+    local_only: bool,
+) -> Result<ModelOutcome, CallError> {
     if ctx.stopping() {
         return Err(CallError::new(CallClass::Aborted));
     }
@@ -1036,6 +1087,15 @@ pub async fn run_payload(
             return Err(r.error);
         }
     };
+    if local_only
+        && (p.route.external
+            || matches!(
+                p.route.reach,
+                super::egress::Reach::External | super::egress::Reach::LinkLocal
+            ))
+    {
+        return Err(CallError::new(CallClass::Blocked));
+    }
     let mut call_run = Run {
         ctx,
         user,

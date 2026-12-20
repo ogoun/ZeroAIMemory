@@ -27,7 +27,8 @@ use zam_server::config::ServerConfig;
 use zam_server::works::NightCtx;
 use zam_server::works::exec::{self, ModelOutcome, Payload, PayloadItem, RunKey};
 use zam_server::works::model::CallError;
-use zam_store::works::WorkKind;
+use zam_server::works::queue::{self, Plan};
+use zam_store::works::{self as store, Origin, WorkKind, WorkState};
 
 const SETTINGS: &str = "/api/v1/auth/settings";
 const RECALL: &str = "/api/v1/recall";
@@ -276,6 +277,94 @@ async fn deep_not_blocked_by_manual_run() {
     gate.open();
     let done = tokio::time::timeout(Duration::from_secs(20), run).await;
     assert!(done.is_ok(), "ручной запуск закончился после ворот");
+}
+
+/// Обратный порядок запуска. Справка держит модель, ночная очередь сама
+/// собирает пакет и после освобождения места заканчивает ту же работу.
+async fn night_during_recall(slots: Option<u32>) {
+    let a = server(&format!("night-{slots:?}"), |c| {
+        let start = (jiff::Timestamp::now() - jiff::SignedDuration::from_mins(10))
+            .to_zoned(jiff::tz::TimeZone::UTC);
+        c.works.at = format!("{:02}:{:02}", start.hour(), start.minute());
+        c.works.window_min = 720;
+    })
+    .await;
+    let m = MockModel::start();
+    connect(&a, &m).await;
+    memory(&a).await;
+    if let Some(n) = slots {
+        m.set_total_slots(n);
+    }
+    let r = models::test(&a, "preprocess", None).await;
+    ok(&r, StatusCode::OK);
+    assert_eq!(r.json()["total_slots"], json!(slots));
+    let w = &a.st.cfg.works;
+    let (date, since, until_at) = zam_server::schedule::night_window(
+        jiff::Timestamp::now(),
+        w.at_hm(),
+        &w.time_zone(),
+        w.window_min,
+    )
+    .unwrap();
+    let plan = Plan {
+        user: a.st.admin_id,
+        kind: WorkKind::Probes,
+        origin: Origin::Nightly,
+        night: Some(date),
+        since,
+        only: None,
+        run: RunKey::Night(date),
+        until: Some(until_at),
+    };
+    let ctx = NightCtx::new(a.st.clone());
+    let db = a.st.users.get(a.st.admin_id).await.unwrap();
+    let gate = Gate::new();
+    let before = m.count();
+    m.push(verdict().held(&gate));
+    let night = async {
+        until("вызов справки", || m.count() > before).await;
+        m.push(MockReply::chat(r#"{"items": []}"#));
+        let taken = queue::run_model(&ctx, &db, &plan).await;
+        let count = m.count();
+        gate.open();
+        (taken.unwrap(), count)
+    };
+    let ((j, _), (ids, count)) = tokio::join!(deep(&a, "s-night"), night);
+    assert_eq!(j["preprocess"]["outcome"], "ok", "{j}");
+    assert_eq!(ids.len(), 1);
+    if slots == Some(2) {
+        assert_eq!(count, before + 2);
+    } else {
+        assert_eq!(count, before + 1);
+        let queued = store::get(&db, ids[0]).await.unwrap().unwrap();
+        assert_eq!(queued.state, WorkState::Queued);
+        let calls = zam_store::work_calls::list_calls(&db, since, 100)
+            .await
+            .unwrap();
+        let busy = calls.iter().find(|r| r.outcome == "busy").unwrap();
+        assert_eq!(busy.kind, "probes");
+        assert!(!busy.sent());
+        assert_eq!(busy.tokens(), 0);
+        assert_eq!(queue::run_model(&ctx, &db, &plan).await.unwrap(), ids);
+    }
+    let done = store::get(&db, ids[0]).await.unwrap().unwrap();
+    assert_eq!(done.state, WorkState::Done, "{done:?}");
+    assert_eq!(m.count(), before + 2);
+}
+
+#[tokio::test]
+async fn night_defers_if_only_slot_taken() {
+    night_during_recall(Some(1)).await;
+}
+
+#[tokio::test]
+async fn night_defers_if_capacity_unknown() {
+    night_during_recall(None).await;
+}
+
+#[tokio::test]
+async fn night_can_use_second_slot() {
+    night_during_recall(Some(2)).await;
 }
 
 /// §3.1 п. 2: интерактивная полоса из одного слота занята другой справкой — вторая ждёт не

@@ -155,6 +155,21 @@ pub async fn objects_0029(db: &zam_store::Db) -> Vec<(String, String)> {
     .await
 }
 
+/// 0031–0032 добавляют таблицу и два триггера на существующей таблице nodes.
+/// Сама nodes и её прежние триггеры участвуют в сравнении старой и новой схемы.
+pub async fn reflection_objects(db: &zam_store::Db) -> Vec<(String, String)> {
+    let mut result = objects_of(db, &["reflection_jobs"]).await;
+    assert!(result.contains(&("table".into(), "reflection_jobs".into())));
+    assert!(result.contains(&("index".into(), "reflection_due".into())));
+    let nodes = objects_of(db, &["nodes"]).await;
+    for name in ["reflection_revoke", "reflection_discard_draft"] {
+        let trigger = ("trigger".to_owned(), name.to_owned());
+        assert!(nodes.contains(&trigger));
+        result.push(trigger);
+    }
+    result
+}
+
 /// `(тип, имя)` объектов `sqlite_master` таблиц `tables` базы `db` по порядку.
 async fn objects_of(db: &zam_store::Db, tables: &[&str]) -> Vec<(String, String)> {
     let list = serde_json::to_string(tables).unwrap();

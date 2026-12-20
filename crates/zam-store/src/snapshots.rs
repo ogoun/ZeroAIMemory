@@ -491,6 +491,8 @@ pub async fn handoff_sessions(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionRecord {
     pub id: Id,
+    /// Хотя бы один источник записи изменился после проверки.
+    pub stale_file: bool,
     /// Вид записи (`changelog`, `insight`, `task`).
     pub kind: String,
     pub title: String,
@@ -542,7 +544,9 @@ pub async fn session_records(
     };
     let sql = format!(
         "SELECT e.id, e.kind, e.title, e.status, json_extract(e.data, '$.kind'), r.session_id,
-                min(r.rev) = 1, max(r.ts) AS at
+                min(r.rev) = 1, max(r.ts) AS at,
+                EXISTS (SELECT 1 FROM file_refs f WHERE f.owner_kind = 'entry'
+                        AND f.owner_id = e.id AND f.state = 'stale')
          FROM entries e INDEXED BY entries_feed
               JOIN entry_revisions r ON r.entry_id = e.id
          WHERE e.space_id IN ({spaces}) AND e.kind IN ({kinds}) AND e.deleted_at IS NULL
@@ -560,6 +564,7 @@ pub async fn session_records(
         let rows = st.query_map(params_from_iter(args), |r| {
             Ok(SessionRecord {
                 id: r.get(0)?,
+                stale_file: r.get(8)?,
                 kind: r.get(1)?,
                 title: r.get(2)?,
                 status: r.get(3)?,

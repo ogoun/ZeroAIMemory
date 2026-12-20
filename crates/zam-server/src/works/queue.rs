@@ -178,6 +178,7 @@ async fn night_user(
             }
         }
     }
+    super::reflection::night(ctx, user, &db, RunKey::Night(night), until).await?;
     Ok(())
 }
 
@@ -408,14 +409,44 @@ pub struct Prepared {
     pub payload: super::exec::Payload,
 }
 
+/// Проверяем и старую очередь, и уже выданные пакеты. У уборки связанные записи
+/// попадают в текст через сигналы, хотя не входят в список целей операции.
+async fn excluded_sources(db: &Db, w: &Work) -> Result<HashSet<usize>, StoreError> {
+    if !matches!(w.kind, WorkKind::Rules | WorkKind::Tidy | WorkKind::Team) {
+        return Ok(HashSet::new());
+    }
+    let sources: Vec<_> = w
+        .items
+        .iter()
+        .flat_map(|it| {
+            it.all_refs()
+                .into_iter()
+                .map(|(r, _)| r)
+                .chain(super::tidy::related_refs(it))
+                .map(move |r| (it.n, super::team::source_id(&r)))
+        })
+        .collect();
+    let ids: Vec<_> = sources.iter().filter_map(|(_, id)| *id).collect();
+    let entries = zam_store::live_entries_by_ids(db, &ids).await?;
+    Ok(sources
+        .into_iter()
+        .filter_map(|(n, id)| {
+            id.and_then(|id| entries.get(&id))
+                .is_none_or(|entry| entry.marked_untrusted())
+                .then_some(n)
+        })
+        .collect())
+}
+
 /// [`Prepared`] работы `w`.
 pub async fn prepare(db: &Db, mut w: Work, budget: usize) -> Result<Option<Prepared>, StoreError> {
     // у кандидата уборки — все его записи (M7.5 §8.7): изменилась одна — элемент снимается
     let refs: Vec<(String, i64)> = w.items.iter().flat_map(WorkItem::all_refs).collect();
     let live = store::live_refs(db, &refs).await?;
+    let excluded = excluded_sources(db, &w).await?;
     let before = w.items.len();
     w.items
-        .retain(|i| i.all_refs().iter().all(|r| live.contains(r)));
+        .retain(|i| !excluded.contains(&i.n) && i.all_refs().iter().all(|r| live.contains(r)));
     if w.items.is_empty() {
         return Ok(None);
     }
@@ -574,6 +605,7 @@ async fn failed_call(
             Ok(Step::Stop)
         }
         CallClass::Aborted
+        | CallClass::Busy
         | CallClass::Quota
         | CallClass::Limit
         | CallClass::Rate
@@ -906,6 +938,9 @@ pub async fn accept(
         Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
         Some(_) => return Err("skip — строка с причиной отказа".into()),
     };
+    let excluded = excluded_sources(ctx.db, w)
+        .await
+        .map_err(|_| super::probes::REASON_STORE.to_string())?;
     let reject = |n: Option<usize>, it: Option<&WorkItem>, reason: &str| {
         json!({
             "n": n,
@@ -954,6 +989,14 @@ pub async fn accept(
         };
         if dropped.contains(&n) {
             // элемент не уходил исполнителю — его итог не принимается
+            continue;
+        }
+        if excluded.contains(&n) {
+            rejected.push(reject(
+                Some(n),
+                Some(it),
+                "источник недоступен или помечен как недоверенный",
+            ));
             continue;
         }
         if target.is_some_and(|t| t != it.target) {

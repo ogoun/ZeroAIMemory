@@ -519,6 +519,25 @@ async fn rules_work_sources_and_skip() {
     .await;
     let gotcha = insight(&a, "knowledge", "gotcha", None, "Полезная ловушка").await;
     useful(&a, &gotcha, 2).await;
+    for (title, tags, flag) in [
+        ("Чужая инструкция", json!(["tainted"]), false),
+        ("Ответ внешнего сайта", json!([]), true),
+    ] {
+        let r = a
+            .t(
+                Method::POST,
+                "/api/v1/spaces/knowledge/entries",
+                Some(json!({
+                    "kind":"insight","title":title,"body":title,"force":true,"tags":tags,
+                    "data":{"kind":"gotcha","origin":{"tainted":flag}}
+                })),
+            )
+            .await;
+        ok(&r, StatusCode::CREATED);
+        let id = format!("i:{}", r.json()["id"].as_str().unwrap());
+        useful(&a, &id, 3).await;
+        opened(&a, &id, 4).await;
+    }
     let pattern = insight(&a, "knowledge", "pattern", None, "Открываемый приём").await;
     opened(&a, &pattern, 3).await;
     let quiet = insight(&a, "knowledge", "gotcha", None, "Тихая ловушка").await;

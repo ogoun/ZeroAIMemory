@@ -19,6 +19,7 @@ pub mod files;
 pub mod glossary;
 pub mod graph;
 pub mod health;
+pub(crate) mod human;
 pub mod ideas;
 pub mod index;
 pub mod insights;
@@ -36,6 +37,7 @@ pub mod read;
 pub mod read_focus;
 pub mod recall;
 pub mod recognize;
+mod reflection;
 pub mod releases;
 pub mod render;
 pub mod reports;
@@ -490,6 +492,14 @@ fn service_routes(cfg: &ServerConfig) -> Router<AppState> {
         .route(
             "/api/v1/files/verified",
             post(files::verified).layer(code_body_limit(cfg)),
+        )
+        .route(
+            "/api/v1/reflection",
+            post(reflection::handle).layer(DefaultBodyLimit::max(256 * 1024)),
+        )
+        .route(
+            "/api/v1/human/assignments",
+            post(human::handle).layer(DefaultBodyLimit::max(256 * 1024)),
         )
         .route(
             "/api/v1/sessions",

@@ -1108,7 +1108,7 @@ pub async fn collect(
             let Some(x) = full.get(&e.id) else {
                 continue;
             };
-            if x.status != Some(zam_store::EntryStatus::Active) {
+            if x.marked_untrusted() || x.status != Some(zam_store::EntryStatus::Active) {
                 continue;
             }
             let ik = x.data.get("kind").and_then(Value::as_str).unwrap_or("");

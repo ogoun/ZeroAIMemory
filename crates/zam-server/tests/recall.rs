@@ -796,6 +796,7 @@ async fn prompt_task_title_hint() {
     assert_eq!(tasks.len(), 1, "{j}");
     assert_eq!(tasks[0]["id"], format!("k:{open}"), "{j}");
     assert_eq!(tasks[0]["kind"], "task", "{j}");
+    assert_eq!(tasks[0]["rev"], 1, "{j}");
     // повтор в той же сессии — нет
     let j = ok(&a, &a.token, Some("tt1"), body.clone()).await;
     assert!(!j["text"].as_str().unwrap().contains(&open), "{j}");
@@ -4458,6 +4459,13 @@ async fn recall_rules_in_budget_tasks_first() {
         );
         assert_eq!(j["rules_tokens"], 0, "{event}: {j}");
         assert!(text.contains(&task), "{event}: задача на месте: {text}");
+        let item = j["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|it| it["id"] == task)
+            .expect("показанная задача");
+        assert_eq!(item["rev"], 2, "{event}: {j}");
         let got = ids(&j);
         let shown: Vec<&String> = rules.iter().filter(|r| got.contains(r)).collect();
         assert!(
