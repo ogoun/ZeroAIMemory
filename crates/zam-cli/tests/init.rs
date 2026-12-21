@@ -112,7 +112,8 @@ impl Proj {
     /// `zam` в проекте с чистым окружением (без ZAM_* и переменных агента).
     fn cmd(&self) -> Command {
         let mut c = common::zam_cmd();
-        c.env("HOME", &self.home)
+        c.env("ZAM_LANG", "ru")
+            .env("HOME", &self.home)
             .env("USERPROFILE", &self.home)
             .env("COMPUTERNAME", "init-box")
             .env("HOSTNAME", "init-box")
@@ -2693,6 +2694,7 @@ fn init_exclude_local_not_git() {
     let mut ceil: Vec<PathBuf> = std::env::split_paths(&common::ceilings()).collect();
     ceil.push(root.clone());
     let o = common::zam_cmd()
+        .env_remove("ZAM_LANG")
         .env(zam_core::CEILING_ENV, std::env::join_paths(ceil).unwrap())
         .env("GIT_CEILING_DIRECTORIES", &root)
         .env("HOME", &home)
@@ -2703,7 +2705,17 @@ fn init_exclude_local_not_git() {
         .output()
         .unwrap();
     ok(&o);
-    assert!(out(&o).contains("не git — исключать нечего"), "{}", out(&o));
+    assert!(
+        out(&o).contains("No Git repository. No exclusions needed."),
+        "{}",
+        out(&o)
+    );
+    assert!(out(&o).contains("built-in memory is off"), "{}", out(&o));
+    assert!(
+        out(&o).contains("Memory proxy: disabled (server default)"),
+        "{}",
+        out(&o)
+    );
     assert!(proj.join(".mcp.json").is_file());
 }
 

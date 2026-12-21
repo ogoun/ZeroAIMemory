@@ -161,15 +161,14 @@ fn one(ctx: &Ctx, raw: &str, o: &Opts) -> Result<Out, CliError> {
     {
         return one_entry(ctx, &format!("e:{raw}"), o).map_err(|e| {
             if e.code == EXIT_NOT_FOUND {
-                e.context(format!("нет узла и записи журнала: {BARE_ID_HINT}"))
+                e.context(localized!(crate::cli_help::russian(), "Node or journal entry not found. Prefix a node with n: or an entry with i:, k:, c: or its corresponding type.", "нет узла и записи журнала: {BARE_ID_HINT}"))
             } else {
                 e
             }
         });
     }
     r.map_err(|e| match o.section {
-        Some(s) if e.code == EXIT_NOT_FOUND => e.context(format!(
-            "нет заметки или секции «{s}» (секция — путь заголовков от верхнего «A > B» или его однозначный хвост)"
+        Some(s) if e.code == EXIT_NOT_FOUND => e.context(localized!(crate::cli_help::russian(), "Note or section “{s}” not found. Use a heading path such as A > B or a unique suffix of that path.", "нет заметки или секции «{s}» (секция — путь заголовков от верхнего «A > B» или его однозначный хвост)"
         )),
         _ => e,
     })
@@ -182,7 +181,10 @@ const BARE_ID_HINT: &str = "укажите префикс: n: узел, i:/k:/c:
 /// Запись журнала `i:|c:|e:|r:|t:|k:|q:|p:|w:<id>`: одна цель `POST /read` без бюджета.
 fn one_entry(ctx: &Ctx, raw: &str, o: &Opts) -> Result<Out, CliError> {
     if o.rev.is_some() {
-        return Err(CliError::input("--rev неприменим к записи журнала"));
+        return Err(CliError::input(super::copy(
+            "--rev does not apply to a journal entry.",
+            "--rev неприменим к записи журнала",
+        )));
     }
     let tier = o.tier.map(str::to_ascii_uppercase);
     let mut it = json!({ "id": raw });
@@ -220,9 +222,10 @@ fn one_entry(ctx: &Ctx, raw: &str, o: &Opts) -> Result<Out, CliError> {
 /// у `memory_read`; сервер без цели `s:` (старше 0.0.29) — `GET /sessions/{id}/snapshot`.
 fn one_session(ctx: &Ctx, id: &str, o: &Opts) -> Result<Out, CliError> {
     if o.rev.is_some() || o.tier.is_some() || o.section.is_some() {
-        return Err(CliError::input(
+        return Err(CliError::input(super::copy(
+            "--rev, --tier and --section do not apply to a session snapshot s:<session>.",
             "--rev, --tier и --section неприменимы к снимку сессии s:<сессия>",
-        ));
+        )));
     }
     let body = json!({
         "items": [{ "id": format!("s:{id}") }],
@@ -254,9 +257,16 @@ fn one_session(ctx: &Ctx, id: &str, o: &Opts) -> Result<Out, CliError> {
         .and_then(read_json)
         .map_err(|e| {
             if e.code == EXIT_NOT_FOUND {
-                CliError::new(EXIT_NOT_FOUND, format!("снимка сессии {id} нет на сервере"))
+                CliError::new(
+                    EXIT_NOT_FOUND,
+                    localized!(
+                        crate::cli_help::russian(),
+                        "The server has no snapshot for session {id}.",
+                        "снимка сессии {id} нет на сервере"
+                    ),
+                )
             } else {
-                e.context("снимок сессии")
+                e.context(super::copy("session snapshot", "снимок сессии"))
             }
         })?;
     if ctx.json {
@@ -320,7 +330,11 @@ fn copy_out(r: &mut impl Read) -> Result<Out, CliError> {
             Err(e) => {
                 return Err(CliError::new(
                     EXIT_UNREACHABLE,
-                    format!("чтение ответа: {e}"),
+                    localized!(
+                        crate::cli_help::russian(),
+                        "reading the response: {e}",
+                        "чтение ответа: {e}"
+                    ),
                 ));
             }
         };
@@ -328,7 +342,13 @@ fn copy_out(r: &mut impl Read) -> Result<Out, CliError> {
         match out.write_all(&buf[..n]) {
             Ok(()) => {}
             Err(e) if e.kind() == ErrorKind::BrokenPipe => break,
-            Err(e) => return Err(CliError::config(format!("запись в stdout: {e}"))),
+            Err(e) => {
+                return Err(CliError::config(localized!(
+                    crate::cli_help::russian(),
+                    "writing to stdout: {e}",
+                    "запись в stdout: {e}"
+                )));
+            }
         }
     }
     let _ = out.flush();
@@ -362,18 +382,23 @@ fn item_id(ctx: &Ctx, raw: &str) -> Result<String, CliError> {
 /// Пачка: одна `POST /read` на все цели.
 fn batch(ctx: &Ctx, targets: &[String], o: &Opts) -> Result<(), CliError> {
     if o.rev.is_some() {
-        return Err(CliError::input(
+        return Err(CliError::input(super::copy(
+            "--rev cannot be combined with batch options (--batch, --max-tokens, --budget, --if-rev, --since-rev, --locator, --focus, --range or attachments).",
             "--rev несовместим с пачкой (--batch, --max-tokens, --budget, --if-rev, --since-rev, --locator, --focus, --range, вложения)",
-        ));
+        )));
     }
     if (o.if_rev.is_some() || o.since_rev.is_some()) && targets.len() > 1 {
-        return Err(CliError::input(
+        return Err(CliError::input(super::copy(
+            "--if-rev and --since-rev require exactly one target.",
             "--if-rev и --since-rev задают ревизию одной цели: передайте ровно одну цель",
-        ));
+        )));
     }
     let tier_focus = o.tier.is_some_and(|t| t.eq_ignore_ascii_case("focus"));
     if tier_focus && o.focus.is_none() {
-        return Err(CliError::input("--tier focus требует --focus \"<запрос>\""));
+        return Err(CliError::input(super::copy(
+            "--tier focus requires --focus \"<query>\"",
+            "--tier focus требует --focus \"<запрос>\"",
+        )));
     }
     if o.focus.is_some()
         && ((o.tier.is_some() && !tier_focus)
@@ -382,14 +407,16 @@ fn batch(ctx: &Ctx, targets: &[String], o: &Opts) -> Result<(), CliError> {
             || o.since_rev.is_some()
             || o.range.is_some())
     {
-        return Err(CliError::input(
+        return Err(CliError::input(super::copy(
+            "--focus cannot be combined with --section, --locator, --since-rev, --range or a --tier other than focus.",
             "--focus несовместим с --section, --locator, --since-rev, --range и --tier кроме focus",
-        ));
+        )));
     }
     if o.range.is_some() && (o.section.is_some() || o.since_rev.is_some() || o.tier.is_some()) {
-        return Err(CliError::input(
+        return Err(CliError::input(super::copy(
+            "--range cannot be combined with --section, --since-rev or --tier.",
             "--range несовместим с --section, --since-rev и --tier",
-        ));
+        )));
     }
     let mut items = Vec::with_capacity(targets.len());
     for t in targets {

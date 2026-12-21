@@ -543,7 +543,7 @@ graph LR
 export function seedCliReport(base: string, token: string, repo: string): string {
   const exe = process.env.E2E_ZAM ?? `${repo}target/release/zam${process.platform === 'win32' ? '.exe' : ''}`;
   if (!existsSync(exe)) throw new Error(`нет ${exe}: соберите cargo build --release -p zam-cli`);
-  const top = `${repo}.tmp/e2e/cli-report/`;
+  const top = `${repo}.tmp/e2e/cli-report${process.env.E2E_ISOLATED ? '-' + process.pid : ''}/`;
   rmSync(top, { recursive: true, force: true });
   const w = `${top}w/`;
   mkdirSync(`${w}.zeroaimemory`, { recursive: true });

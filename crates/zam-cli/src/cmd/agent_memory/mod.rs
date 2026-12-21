@@ -312,12 +312,62 @@ pub enum State {
     Broken(Setting, String),
 }
 
+/// Adapter hints are static. User content and the legacy JSON text never go through this map.
+pub(crate) fn adapter_hint(ru: bool, value: &str) -> &str {
+    if ru {
+        return value;
+    }
+    match value {
+        "встроенной памяти нет" => "no built-in memory",
+        "встроенной памяти в IDE нет (Memories убраны в Cursor 2.1)" => {
+            "no built-in memory in the IDE (Memories removed in Cursor 2.1)"
+        }
+        "Knowledge Items: ключ выключения и формат не подтверждены — не переносятся" => {
+            "Knowledge Items are skipped because the format and the setting for disabling them are unverified"
+        }
+        "Codex читает проектный .codex/config.toml только в доверенном проекте" => {
+            "Codex reads .codex/config.toml only in trusted projects"
+        }
+        "запись модели в приватный MEMORY.md (~/.gemini/tmp/<проект>/memory) ключом не выключается — повторите zam agent-memory import, чтобы перенести новое" => {
+            "the model can still write private MEMORY.md files (~/.gemini/tmp/<project>/memory). Run zam agent-memory import again to import new entries"
+        }
+        "Copilot Memory хранится в облаке GitHub — выключите в Repository Settings → Copilot → Memory; Copilot CLI — \"memory\": false в ~/.copilot/settings.json или /memory off" => {
+            "turn off cloud memory in GitHub Repository Settings → Copilot → Memory. For Copilot CLI set \"memory\" to false in ~/.copilot/settings.json or use /memory off"
+        }
+        _ => value,
+    }
+}
+
 impl State {
     /// Строка состояния для `zam status` и `zam agent-memory status` (без названия агента).
     pub fn line(&self) -> String {
-        let note = |s: &Setting| s.note.map(|n| format!("; {n}")).unwrap_or_default();
+        self.status_line(true)
+    }
+
+    pub fn status_line(&self, ru: bool) -> String {
+        let note = |s: &Setting| {
+            s.note
+                .map(|n| format!("; {}", adapter_hint(ru, n)))
+                .unwrap_or_default()
+        };
         match self {
-            State::Absent(why) => why.to_string(),
+            State::Absent(why) => adapter_hint(ru, why).to_owned(),
+            State::Off(s, file) if !ru => format!("off ({file}){}", note(s)),
+            State::On(s) if !ru => format!(
+                "on. Disable via zam init or set {} in {}{}",
+                s.keys_text(),
+                s.file,
+                note(s)
+            ),
+            State::Advice(a) if !ru => {
+                format!("cannot be disabled per project. {}", adapter_hint(ru, a))
+            }
+            State::Broken(s, why) if !ru => format!(
+                "{}: {why}. Set {} manually{}",
+                s.file,
+                s.keys_text(),
+                note(s)
+            ),
             State::Off(s, file) => format!("выключена ({file}){}", note(s)),
             State::On(s) => format!(
                 "включена — выключить: zam init (или {} в {}){}",

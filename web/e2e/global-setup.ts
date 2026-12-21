@@ -1,7 +1,7 @@
 // Запуск release zam-server для E2E: bind 0.0.0.0:<порт>, каталог данных в .tmp/e2e,
 // адрес страницы — LAN-IP машины. Возвращает функцию остановки (teardown).
 import { spawn } from 'node:child_process';
-import { createWriteStream, existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
+import { createWriteStream, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { networkInterfaces } from 'node:os';
 import { fileURLToPath } from 'node:url';
@@ -11,7 +11,7 @@ import { seedDocs } from './seed-docs';
 import { startMockModel } from './mock-model';
 import { seedInternal } from './seed-internal';
 import { seedLayout } from './seed-layout';
-import { ADMIN_STATE } from './session';
+import { ADMIN_STATE, GUEST_STATE } from './session';
 
 const repo = fileURLToPath(new URL('../../', import.meta.url));
 const tmp = `${repo}.tmp/e2e/`;
@@ -62,7 +62,8 @@ export default async function globalSetup(): Promise<() => Promise<void>> {
   if (!existsSync(exe)) {
     throw new Error(`нет ${exe}: соберите npm run build и cargo build --release -p zam-server`);
   }
-  const data = `${tmp}data`;
+  const data = `${tmp}data${process.env.E2E_ISOLATED ? '-' + process.pid : ''}`;
+  process.env.E2E_SERVER_DATA = data;
   rmSync(data, { recursive: true, force: true });
   mkdirSync(tmp, { recursive: true });
 
@@ -93,7 +94,8 @@ export default async function globalSetup(): Promise<() => Promise<void>> {
   env.ZAM_WORKS__AT = new Date(Date.now() + 12 * 3_600_000).toISOString().slice(11, 16);
   const mock = await startMockModel();
   const base = `http://${lanIp()}:${port}/`;
-  const child = spawn(exe, ['serve', '--bind', `0.0.0.0:${port}`, '--data-dir', data], {
+  const bind = process.env.E2E_HOST === '127.0.0.1' ? '127.0.0.1' : '0.0.0.0';
+  const child = spawn(exe, ['serve', '--bind', `${bind}:${port}`, '--data-dir', data], {
     env,
     stdio: ['ignore', 'ignore', 'pipe'],
   });
@@ -151,7 +153,12 @@ export default async function globalSetup(): Promise<() => Promise<void>> {
     const internal = await seedInternal(base, token, mock.url);
     // аудит вёрстки (M7.7, задача 1б): решение и пользователь с длинными неразрывными строками
     await seedLayout(base, token, admin);
-    await rc.storageState({ path: ADMIN_STATE });
+    const state = await rc.storageState();
+    const origins = [{ origin: new URL(base).origin, localStorage: [
+      { name: 'zero.appearance.v1', value: JSON.stringify({language:'ru'}) }
+    ] }];
+    writeFileSync(ADMIN_STATE, JSON.stringify({ ...state, origins }));
+    writeFileSync(GUEST_STATE, JSON.stringify({ cookies: [], origins }));
     await rc.dispose();
     process.env.E2E_BASE_URL = base;
     process.env.E2E_ADMIN_PASSWORD = ADMIN_PASSWORD;

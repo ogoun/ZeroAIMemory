@@ -40,10 +40,10 @@ pub enum Action {
 fn solution_guid(ctx: &Ctx, flag: Option<&str>) -> Result<String, CliError> {
     match flag {
         Some(g) if is_guid(g.trim()) => Ok(g.trim().to_ascii_lowercase()),
-        Some(_) => Err(CliError::input("--solution: UUID с дефисами")),
+        Some(_) => Err(CliError::input(super::copy("--solution requires a hyphenated UUID", "--solution: UUID с дефисами"))),
         None => ctx.solution.as_ref().map(|s| s.id.clone()).ok_or_else(|| {
             CliError::config(
-                "решение не задано: --solution GUID или .zeroaimemory/solution.toml в текущем каталоге или выше",
+                super::copy("No solution selected. Set --solution GUID or put .zeroaimemory/solution.toml in this folder or a parent folder.", "решение не задано: --solution GUID или .zeroaimemory/solution.toml в текущем каталоге или выше"),
             )
         }),
     }
@@ -67,9 +67,15 @@ fn resolve_user(members: &[Value], raw: &str) -> Result<String, CliError> {
         [m] => Ok(m["user_id"].as_str().unwrap_or_default().to_string()),
         [] => Err(CliError::new(
             EXIT_NOT_FOUND,
-            format!("пользователь «{raw}» не запрашивал доступ к решению"),
+            localized!(
+                crate::cli_help::russian(),
+                "User “{raw}” has not requested access to the solution.",
+                "пользователь «{raw}» не запрашивал доступ к решению"
+            ),
         )),
-        _ => Err(CliError::input(format!(
+        _ => Err(CliError::input(localized!(
+            crate::cli_help::russian(),
+            "Several users have the name “{raw}”. Specify a user ID.",
             "имя «{raw}» у нескольких пользователей: укажите id"
         ))),
     }
@@ -92,7 +98,10 @@ pub fn rename(ctx: &Ctx, flag: Option<&str>, name: &str) -> Result<(), CliError>
     let guid = solution_guid(ctx, flag)?;
     let name = name.trim();
     if name.is_empty() {
-        return Err(CliError::input("имя решения не может быть пустым"));
+        return Err(CliError::input(super::copy(
+            "The solution name cannot be empty.",
+            "имя решения не может быть пустым",
+        )));
     }
     let r = ctx
         .client
@@ -132,9 +141,9 @@ pub fn run(ctx: &Ctx, flag: Option<&str>, action: &Action) -> Result<(), CliErro
             }
             if shown.is_empty() {
                 let what = if *action == Action::List {
-                    "запросов доступа нет"
+                    super::copy("No access requests.", "запросов доступа нет")
                 } else {
-                    "ожидающих запросов нет"
+                    super::copy("No pending requests.", "ожидающих запросов нет")
                 };
                 eprintln!("{what}");
                 return Ok(());

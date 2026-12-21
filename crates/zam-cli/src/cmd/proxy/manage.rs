@@ -229,8 +229,24 @@ impl Observed {
 
     /// Строка `zam status` (решение контроллера M9.1): «Посредник памяти: работает (агенты: …) |
     /// не запущен | выключен»; не ответил или не опознан — с подсказкой `zam proxy status`.
-    pub fn line(&self) -> String {
+    pub fn status_line(&self, ru: bool) -> String {
         let state = self.state();
+        if !ru {
+            return match state {
+                State::Running => format!(
+                    "Memory proxy: running (agents: {})",
+                    self.local.agents_text()
+                ),
+                State::NotResponding(why) => {
+                    format!("Memory proxy: no response ({why}). Run zam proxy status")
+                }
+                State::Unverified(pid, why) => format!(
+                    "Memory proxy: could not verify PID {pid} ({why}). Process left running. Run zam proxy status"
+                ),
+                State::NotRunning => "Memory proxy: not running".into(),
+                State::Disabled => "Memory proxy: disabled".into(),
+            };
+        }
         let line = state_line(&state, &self.local.agents_text());
         match state {
             State::NotResponding(_) | State::Unverified(..) => format!("{line}{MORE}"),
@@ -737,25 +753,28 @@ mod tests {
         let on = [Agent::Claude, Agent::Codex];
         let ok = || answered(json!({"zam": "proxy"}));
         assert_eq!(
-            obs(&on, ok()).line(),
+            obs(&on, ok()).status_line(true),
             "Посредник памяти: работает (агенты: Claude Code, Codex)"
         );
         assert_eq!(
-            obs(&[], ok()).line(),
+            obs(&[], ok()).status_line(true),
             "Посредник памяти: работает (агенты: нет)"
         );
         assert_eq!(
-            obs(&on, Serve::Absent).line(),
+            obs(&on, Serve::Absent).status_line(true),
             "Посредник памяти: не запущен"
         );
-        assert_eq!(obs(&[], Serve::Absent).line(), "Посредник памяти: выключен");
+        assert_eq!(
+            obs(&[], Serve::Absent).status_line(true),
+            "Посредник памяти: выключен"
+        );
         let busy = obs(&on, Serve::NoAnswer(run_info(), "занят (ответ 503)".into()));
         assert_eq!(
             busy.state(),
             State::NotResponding("занят (ответ 503)".into())
         );
         assert_eq!(
-            busy.line(),
+            busy.status_line(true),
             "Посредник памяти: работает, но не ответил: занят (ответ 503) — подробнее: zam proxy \
              status"
         );
@@ -768,7 +787,7 @@ mod tests {
             State::Unverified(42, "имя процесса не читается".into())
         );
         assert_eq!(
-            u.line(),
+            u.status_line(true),
             "Посредник памяти: не опознан (pid 42 из run.json: имя процесса не читается); процесс \
              не тронут — проверьте ~/.zeroaimemory/logs/proxy.log и завершите остаток прошлого \
              запуска вручную, затем выполните zam proxy run — подробнее: zam proxy status"

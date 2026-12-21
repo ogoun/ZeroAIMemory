@@ -61,9 +61,21 @@ test('start_lines_match_current_dist', (t) => {
     t.skip('dist/index.html старше исходников — сверку сделает сборка');
     return;
   }
-  const files = readdirSync(new URL('dist/assets/', web)).map((f) => `dist/assets/${f}`);
   const config = JSON.parse(readFileSync(new URL('.size-limit.json', web), 'utf8')) as LimitLine[];
-  assert.deepEqual(checkStart(readFileSync(html, 'utf8'), config, files), []);
+  const page = readFileSync(html, 'utf8');
+  assert.deepEqual(staticAssets(page), ['dist/assets/start.js']);
+  for (const [language, base] of [['en', './'], ['ru', 'assets/ru/']]) {
+    const graph = page.match(new RegExp(`data-${language}="([^"]+)"`))?.[1].split(' ');
+    assert.ok(graph?.length, `missing ${language} entry`);
+    const files = readdirSync(new URL('dist/' + base + 'assets/', web)).map((f) => `dist/assets/${f}`);
+    const links = graph.map((url) => {
+      assert.ok(url.startsWith(base + 'assets/'));
+      const path = url.slice(base.length);
+      assert.ok(files.includes('dist/' + path), url);
+      return `<link rel="modulepreload" href="./${path}">`;
+    });
+    assert.deepEqual(checkStart(links.join(''), config, files), []);
+  }
 });
 
 /** Новейшее время изменения среди путей `rel` каталога `base` (каталоги — рекурсивно). */

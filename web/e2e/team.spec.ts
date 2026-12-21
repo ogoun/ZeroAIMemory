@@ -2,7 +2,7 @@
 // рассмотрение модератором и публикация копии в пространстве команды.
 import { expect, test, type Page } from '@playwright/test';
 import { agent, human } from './seed-internal';
-import { ADMIN_STATE } from './session';
+import { ADMIN_STATE, GUEST_STATE } from './session';
 import { loginChangingPassword } from './login';
 import { makePdf } from './docs-fixtures';
 
@@ -168,7 +168,7 @@ test('team_two_users_files_search_and_read_role', async ({ page, browser }) => {
     return files.find((f) => f.filename === pdfName)?.extract_state;
   }, { timeout: 30_000 }).toBe('done');
 
-  const context = await browser.newContext({ storageState: { cookies: [], origins: [] } });
+  const context = await browser.newContext({ storageState: GUEST_STATE });
   await loginChangingPassword(context.request, base(), login, firstPassword, nextPassword);
   const memberPage = await context.newPage();
   const memberProblems = watch(memberPage);

@@ -12,7 +12,7 @@ import { expect, request as pwRequest, test, type Browser, type Page } from '@pl
 import { randomUUID } from 'node:crypto';
 import { loginChangingPassword } from './login';
 import { agent, human } from './seed-internal';
-import { ADMIN_STATE } from './session';
+import { ADMIN_STATE, GUEST_STATE } from './session';
 
 const env = (k: string) => {
   const v = process.env[k];
@@ -268,7 +268,7 @@ async function readonlyMember(browser: Browser, page: Page) {
   const pass = ['e2e', 'project', 'rules', '1'].join('-');
   const pass2 = ['e2e', 'project', 'rules', '2'].join('-');
   const u = await admin<{ user: { id: string }; token: { plaintext: string } }>('POST', 'admin/users', { name });
-  const ctx = await browser.newContext({ storageState: { cookies: [], origins: [] } });
+  const ctx = await browser.newContext({ storageState: GUEST_STATE });
   const req = await ctx.request.post(`${base()}api/v1/solutions`, {
     headers: { Authorization: `Bearer ${u.token.plaintext}` },
     data: { agent_solution_id: GUID, name: NAME },

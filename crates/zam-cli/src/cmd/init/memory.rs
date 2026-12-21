@@ -17,6 +17,8 @@ use std::path::Path;
 use super::super::Ctx;
 use super::super::agent_memory::{Disable, Env, Found, Setting, import, settings, survey};
 use super::InitAgent;
+use crate::cli_help::russian;
+use crate::cmd::agent_memory::adapter_hint;
 
 /// Выключение используемого агента: имя адаптера, настройка, итог [`settings::plan`]
 /// (`Ok(Some(создан))` — файл изменится, `Ok(None)` — уже выключено, `Err` — нельзя).
@@ -87,7 +89,9 @@ impl Plan {
                     .iter()
                     .find(|f| f.adapter.id() == *id)
                     .map_or(*id, |f| f.adapter.title());
-                format!(
+                localized!(
+                    russian(),
+                    "{} (disable built-in {title} memory after importing it)",
                     "{} (выключение встроенной памяти {title} — после переноса её записей)",
                     s.file
                 )
@@ -113,8 +117,7 @@ impl Plan {
         let results = match &imported {
             Ok(r) => r.as_slice(),
             Err(e) => {
-                out.warnings.push(format!(
-                    "встроенная память агентов не перенесена: {e}; память не выключена — \
+                out.warnings.push(localized!(russian(), "Could not import built-in agent memory. {e}. Memory stays enabled. Fix the issue and run zam init again.", "встроенная память агентов не перенесена: {e}; память не выключена — \
                      исправьте и повторите zam init"
                 ));
                 &[]
@@ -133,15 +136,20 @@ impl Plan {
             .filter(|n| *n > 0);
             match a.disable(&self.env) {
                 Disable::Nothing(_) => {}
-                Disable::Advice(text) => out.lines.push(format!(
-                    "{}: по проекту не выключается — {text}.",
-                    a.title()
+                Disable::Advice(text) => out.lines.push(localized!(
+                    russian(),
+                    "{}: cannot turn off memory for an individual project. {}.",
+                    "{}: по проекту не выключается — {}.",
+                    a.title(),
+                    adapter_hint(russian(), text)
                 )),
                 Disable::Set(s) => {
-                    let note = s.note.map(|n| format!(" ({n})")).unwrap_or_default();
+                    let note = s
+                        .note
+                        .map(|n| format!(" ({})", adapter_hint(russian(), n)))
+                        .unwrap_or_default();
                     if let Some(n) = failed {
-                        out.lines.push(format!(
-                            "{}: встроенная память не выключена — при переносе ошибок {n}; \
+                        out.lines.push(localized!(russian(), "{}: built-in memory stays enabled after {n} import errors. Fix them and run zam init again. Items already imported will be skipped.", "{}: встроенная память не выключена — при переносе ошибок {n}; \
                              исправьте причину и повторите zam init (перенесённое не повторится).",
                             a.title()
                         ));
@@ -153,8 +161,7 @@ impl Plan {
                         .find(|(id, _, _)| *id == a.id())
                         .map(|(_, _, p)| p);
                     if !agent_ok && matches!(planned, Some(Ok(Some(_)))) {
-                        out.lines.push(format!(
-                            "{}: встроенная память не выключена ({} в {}) — повторите zam init с \
+                        out.lines.push(localized!(russian(), "{}: built-in memory stays enabled ({} in {}). Run zam init again with --yes.", "{}: встроенная память не выключена ({} в {}) — повторите zam init с \
                              --yes.",
                             a.title(),
                             s.keys_text(),
@@ -163,7 +170,9 @@ impl Plan {
                         continue;
                     }
                     match settings::apply(&self.env, &s) {
-                        Ok(settings::Applied::Already(file)) => out.lines.push(format!(
+                        Ok(settings::Applied::Already(file)) => out.lines.push(localized!(
+                            russian(),
+                            "{}: built-in memory is off ({file}){note}.",
                             "{}: встроенная память выключена ({file}){note}.",
                             a.title()
                         )),
@@ -171,13 +180,23 @@ impl Plan {
                             out.files.push(format!(
                                 "{} {}",
                                 if created {
-                                    "создан  "
+                                    if russian() {
+                                        "создан  "
+                                    } else {
+                                        "created"
+                                    }
                                 } else {
-                                    "обновлён"
+                                    if russian() {
+                                        "обновлён"
+                                    } else {
+                                        "updated"
+                                    }
                                 },
                                 s.file
                             ));
-                            out.lines.push(format!(
+                            out.lines.push(localized!(
+                                russian(),
+                                "{}: built-in memory is off. Set {} in {}{note}.",
                                 "{}: встроенная память выключена — {} в {}{note}.",
                                 a.title(),
                                 s.keys_text(),
@@ -186,14 +205,15 @@ impl Plan {
                             if s.personal
                                 && super::url::git_ignored(&self.env.root, s.file) == Some(false)
                             {
-                                out.warnings.push(format!(
-                                    "{} не исключён из git — это личная настройка: внесите его в \
+                                out.warnings.push(localized!(russian(), "{} contains personal settings and is visible to Git. Add it to .gitignore or run zam init --exclude-local again.", "{} не исключён из git — это личная настройка: внесите его в \
                                      .gitignore или повторите zam init --exclude-local",
                                     s.file
                                 ));
                             }
                         }
-                        Err(e) => out.warnings.push(format!(
+                        Err(e) => out.warnings.push(localized!(
+                            russian(),
+                            "{}: unable to turn off built-in memory. {e}. Set {} in {} manually.",
                             "{}: встроенная память не выключена — {e}; впишите сами {} в {}",
                             a.title(),
                             s.keys_text(),

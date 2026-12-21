@@ -11,7 +11,7 @@
 import { expect, test, type Locator, type Page } from '@playwright/test';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
-import { ADMIN_STATE } from './session';
+import { ADMIN_STATE, serverData } from './session';
 import {
   IDEAS_GUID,
   IDEAS_NAME,
@@ -105,7 +105,7 @@ async function expectUtcDay(l: Locator, days: number, attr?: string) {
 
 /** Прямой SQL в базе пользователя E2E (время «horizon наступил» без ожидания, как в тестах Rust). */
 function sql(user: string, query: string, ...args: string[]) {
-  const db = new DatabaseSync(fileURLToPath(new URL(`../../.tmp/e2e/data/users/${user}.db`, import.meta.url)));
+  const db = new DatabaseSync(`${serverData()}/users/${user}.db`);
   try {
     db.exec('PRAGMA busy_timeout = 5000');
     db.prepare(query).run(...args);

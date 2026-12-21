@@ -28,14 +28,14 @@
   /* высота шапки — с верхней безопасной областью: на неё опираются все липкие панели */
   --header-h: calc(52px + var(--safe-top));
   /* высота окна: 100dvh — без адресной строки мобильного браузера, запасная — 100vh */
-  --app-h: 100vh;
+  --app-h: var(--visual-h, 100vh);
 }
 @supports (height: 100dvh) {
-  :root { --app-h: 100dvh; }
+  :root { --app-h: var(--visual-h, 100dvh); }
 }
 /* тёмная тема — только на экране: печать и PDF всегда светлые (print.css, M5.5) */
-@media screen and (prefers-color-scheme: dark) {
-  :root {
+@media screen {
+  :root[data-theme=dark] {
     --bg: #14171c;
     --panel: #1d2128;
     --text: #e6e9ee;
@@ -219,7 +219,7 @@ code { font-family: ui-monospace, Consolas, monospace; }
   }
   .dialog.fd { overflow: hidden; }
   .dialog.fd-form {
-    inset: 0;
+    inset: var(--visual-top, 0px) 0 auto;
     transform: none;
     width: 100%;
     height: var(--app-h);
@@ -257,4 +257,16 @@ code { font-family: ui-monospace, Consolas, monospace; }
     min-height: 44px;
     min-width: 44px;
   }
+}
+/* Global entry states only. Keep the root component free of scoped CSS hashes. */
+.boot {
+  text-align: center;
+  margin-top: 20vh;
+}
+.login-page {
+  padding: 24px 16px;
+}
+.login-page > .forced {
+  max-width: 420px;
+  margin: 10vh auto 0;
 }

@@ -39,6 +39,7 @@ async fn start(name: &str) -> (String, String) {
 fn zam(name: &str) -> Command {
     let dir = tmp(&format!("{name}-cwd"));
     let mut c = common::zam_cmd();
+    c.env("ZAM_LANG", "ru");
     c.env_remove("ZAM_URL")
         .env_remove("ZAM_TOKEN")
         .env("HOME", &dir)
@@ -160,9 +161,10 @@ async fn status_prints_solution_name_and_guid() {
             format!("agent_solution_id = \"{g}\"\nname = \"Файловое\"\n"),
         )
         .unwrap();
-        let run = |args: &[&str]| {
+        let localized = |lang: &str, args: &[&str]| {
             let mut c = common::zam_cmd();
-            c.env("HOME", &dir)
+            c.env("ZAM_LANG", lang)
+                .env("HOME", &dir)
                 .env("USERPROFILE", &dir)
                 .current_dir(&dir)
                 .arg("status")
@@ -170,6 +172,7 @@ async fn status_prints_solution_name_and_guid() {
                 .args(args);
             c.output().unwrap()
         };
+        let run = |args: &[&str]| localized("ru", args);
         let json = |o: &std::process::Output| -> serde_json::Value {
             serde_json::from_slice(&o.stdout).unwrap_or_else(|e| panic!("{e}: {}", out(o)))
         };
@@ -184,6 +187,14 @@ async fn status_prints_solution_name_and_guid() {
         );
         assert!(!s.contains("в solution.toml —"), "{s}");
         let v = json(&run(&["--token", &token, "--json"]));
+        let en = localized("en", &["--token", &token]);
+        let text = out(&en);
+        assert!(en.status.success() && text.contains("Solution: “Файловое”"));
+        assert!(text.contains("Solution role: owner"));
+        assert!(text.contains(&zam_core::mask_token(&token)));
+        assert!(!text.contains(&token) && !err(&en).contains(&token));
+        let en_json = localized("en", &["--token", &token, "--json"]);
+        assert_eq!(json(&en_json), v, "the JSON contract must be language-independent");
         assert_eq!(v["solution_id"], g, "{v}");
         assert_eq!(v["solution_name"], "Файловое", "{v}");
         assert_eq!(v["solution_file_name"], "Файловое", "{v}");
@@ -355,6 +366,30 @@ fn unreachable_server_exit_2() {
         .output()
         .unwrap();
     assert_eq!(o.status.code(), Some(2), "{}", err(&o));
+}
+
+#[test]
+fn status_defaults_to_english_even_on_a_russian_host() {
+    let o = zam("en-no-url")
+        .env_remove("ZAM_LANG")
+        .env("LANG", "ru_RU.UTF-8")
+        .arg("status")
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(1));
+    assert!(err(&o).contains("No server address"), "{}", err(&o));
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    drop(listener);
+    let o = zam("en-down")
+        .env_remove("ZAM_LANG")
+        .args(["status", "--url", &format!("http://{address}")])
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(2), "{}", err(&o));
+    assert!(out(&o).starts_with("Client:   zam "), "{}", out(&o));
+    assert!(out(&o).contains("Memory proxy: disabled"), "{}", out(&o));
+    assert!(err(&o).contains("unreachable"), "{}", err(&o));
 }
 
 #[test]

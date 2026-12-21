@@ -455,7 +455,7 @@ enum Cmd {
         #[arg(long, short = 'y')]
         yes: bool,
         /// Язык блока инструкции
-        #[arg(long, default_value = "ru", value_parser = ["ru", "en"])]
+        #[arg(long, default_value = default_language(), value_parser = ["ru", "en"])]
         lang: String,
         /// Куда записать адрес сервера (без флага — как в прежнем блоке, нового — block)
         #[arg(long, value_enum)]
@@ -514,7 +514,7 @@ enum Cmd {
     /// Краткий протокол работы агента с памятью (Markdown)
     Guide {
         /// Язык
-        #[arg(long, default_value = "ru", value_parser = ["ru", "en"])]
+        #[arg(long, default_value = default_language(), value_parser = ["ru", "en"])]
         lang: String,
         /// Полный протокол вместо краткого
         #[arg(long)]
@@ -2274,9 +2274,20 @@ impl AccessCmd {
     }
 }
 
+#[path = "../../cli_help.rs"]
+mod cli_help;
+
+fn default_language() -> &'static str {
+    if cli_help::russian() { "ru" } else { "en" }
+}
+
 fn main() -> ExitCode {
+    use clap::{CommandFactory, FromArgMatches};
     let started = std::time::Instant::now();
-    let cli = match Cli::try_parse() {
+    let cli = match cli_help::localized(Cli::command())
+        .try_get_matches()
+        .and_then(|mut args| Cli::from_arg_matches_mut(&mut args))
+    {
         Ok(c) => c,
         Err(e) => {
             // `zam task set|update` — не псевдонимы (неоднозначны): подсказка вместо разбора
@@ -2362,12 +2373,17 @@ fn human_command(c: &Cmd) -> bool {
 /// `task` — первого аргумента (глобальных флагов у `zam` нет): `zam search task update` с ошибкой
 /// разбора по иной причине подсказки не получает (правка рецензии T13а, Minor A2).
 fn task_cmd_hint(args: &[String]) -> Option<String> {
+    task_cmd_hint_in(args, cli_help::russian())
+}
+
+fn task_cmd_hint_in(args: &[String], ru: bool) -> Option<String> {
     if args.get(1).map(String::as_str) != Some("task") {
         return None;
     }
     let sub = args.get(2)?;
     ["set", "update"].contains(&sub.as_str()).then(|| {
-        format!(
+        cmd::localized!(ru,
+            "Unknown command zam task {sub}. Use zam task status <k:id> <status> [--next-step …] to update a task or zam task new to create one.",
             "zam task {sub}: нет такой команды — статус и следующий шаг: zam task status <k:id> \
              <статус> [--next-step …]; новая задача — zam task new"
         )

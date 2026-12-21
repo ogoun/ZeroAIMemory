@@ -56,7 +56,9 @@ pub struct Changelog<'a> {
 /// неизвестный вид → код 6.
 pub fn parse_ref(raw: &str) -> Result<(&'static str, String), CliError> {
     let bad = || {
-        CliError::input(format!(
+        CliError::input(localized!(
+            crate::cli_help::russian(),
+            "--ref “{raw}”: expected commit:SHA, file:PATH (or a path), note:ID or issue:X",
             "--ref «{raw}»: формат commit:SHA, file:PATH (или путь), note:ID или issue:X"
         ))
     };
@@ -88,21 +90,31 @@ pub fn parse_ref(raw: &str) -> Result<(&'static str, String), CliError> {
 /// Текст из файла или stdin; терминал без файла — пустой текст.
 pub fn read_text(file: Option<&Path>) -> Result<String, CliError> {
     let bytes = match file {
-        Some(p) => {
-            std::fs::read(p).map_err(|e| CliError::input(format!("чтение {}: {e}", p.display())))?
-        }
+        Some(p) => std::fs::read(p).map_err(|e| {
+            CliError::input(localized!(
+                crate::cli_help::russian(),
+                "reading {}: {e}",
+                "чтение {}: {e}",
+                p.display()
+            ))
+        })?,
         None if std::io::stdin().is_terminal() => Vec::new(),
         None => {
             let mut b = Vec::new();
-            std::io::stdin()
-                .lock()
-                .read_to_end(&mut b)
-                .map_err(|e| CliError::input(format!("чтение stdin: {e}")))?;
+            std::io::stdin().lock().read_to_end(&mut b).map_err(|e| {
+                CliError::input(localized!(
+                    crate::cli_help::russian(),
+                    "reading stdin: {e}",
+                    "чтение stdin: {e}"
+                ))
+            })?;
             b
         }
     };
     String::from_utf8(bytes).map_err(|e| {
-        CliError::input(format!(
+        CliError::input(localized!(
+            crate::cli_help::russian(),
+            "invalid UTF-8 at byte {}",
             "текст — не UTF-8 (байт {})",
             e.utf8_error().valid_up_to()
         ))
@@ -110,6 +122,7 @@ pub fn read_text(file: Option<&Path>) -> Result<String, CliError> {
 }
 
 /// Отказ на пустое тело (M8.10 §17.6в п. 2): insight видов из [`BODY_REQUIRED_KINDS`].
+const EMPTY_BODY_EN: &str = "Empty body. Provide --body-file <file> or send the text on stdin.";
 pub const EMPTY_BODY: &str = "пустое тело: передайте --body-file <файл> или текст в stdin";
 
 /// Виды insight, которым нужно тело (M8.10 §17.6в п. 2): разбор ловушки, сбоя, находки или замера
@@ -211,14 +224,15 @@ pub fn check_mangled(body: &str, file: Option<&Path>, flag: &str) -> Result<(), 
         return Ok(());
     }
     Err(CliError::input(match file {
-        None => format!(
-            "тело пришло без кириллицы (вместо неё „??“): PowerShell передал stdin не в UTF-8 — \
-             задайте `$OutputEncoding = [Text.UTF8Encoding]::new($false)` или передайте файл \
-             `{flag}`"
+        None => localized!(
+            crate::cli_help::russian(),
+            "Cyrillic text arrived as ?? on stdin. Set `$OutputEncoding = [Text.UTF8Encoding]::new($false)` in PowerShell or pass a file using `{flag}`.",
+            "тело пришло без кириллицы (вместо неё „??“): PowerShell передал stdin не в UTF-8 — задайте `$OutputEncoding = [Text.UTF8Encoding]::new($false)` или передайте файл `{flag}`"
         ),
-        Some(p) => format!(
-            "тело из {} без кириллицы (вместо неё „??“): текст в файле уже испорчен — запишите \
-             файл заново в UTF-8",
+        Some(p) => localized!(
+            crate::cli_help::russian(),
+            "The text in {} already contains ?? in place of Cyrillic letters. Save a fresh UTF-8 copy from the original.",
+            "тело из {} без кириллицы (вместо неё „??“): текст в файле уже испорчен — запишите файл заново в UTF-8",
             p.display()
         ),
     }))
@@ -236,7 +250,7 @@ pub fn read_body(file: Option<&Path>, flag: &str) -> Result<String, CliError> {
 /// Отказ на пустое тело ([`EMPTY_BODY`], код 6; M8.10 §17.6в п. 2).
 pub fn require_body(body: &str) -> Result<(), CliError> {
     if body.trim().is_empty() {
-        return Err(CliError::input(EMPTY_BODY));
+        return Err(CliError::input(super::copy(EMPTY_BODY_EN, EMPTY_BODY)));
     }
     Ok(())
 }
@@ -312,7 +326,7 @@ pub fn term_body(o: &Term, body: &str) -> Value {
 }
 
 /// 409 `term-conflict` → пересечения построчно, код 4; прочие ошибки — как есть.
-fn explain_term_conflict(e: CliError) -> CliError {
+fn explain_term_conflict(e: CliError, ru: bool) -> CliError {
     let Some(p) = e
         .problem
         .as_ref()
@@ -320,9 +334,15 @@ fn explain_term_conflict(e: CliError) -> CliError {
     else {
         return e;
     };
-    let mut msg = String::from("имя или псевдоним уже занят действующим термином:\n");
+    let mut msg = String::from(if ru {
+        "имя или псевдоним уже занят действующим термином:\n"
+    } else {
+        "An existing term already uses this name or alias:\n"
+    });
     for c in p["conflicts"].as_array().into_iter().flatten() {
-        msg.push_str(&format!(
+        msg.push_str(&localized!(
+            ru,
+            "  «{}» — term «{}» ({})\n",
             "  «{}» — термин «{}» ({})\n",
             c["matched"].as_str().unwrap_or(""),
             c["title"].as_str().unwrap_or(""),
@@ -330,8 +350,7 @@ fn explain_term_conflict(e: CliError) -> CliError {
         ));
     }
     msg.push_str(
-        "что дальше: выберите другое имя или псевдоним либо замените существующий термин \
-         (zam glossary <имя> покажет карточку)",
+        if ru { "что дальше: выберите другое имя или псевдоним либо замените существующий термин (zam glossary <имя> покажет карточку)" } else { "Choose a different name or alias, or replace the existing term. Run zam glossary <name> to view the entry." },
     );
     CliError::with_problem(crate::client::EXIT_CONFLICT, msg, e.problem)
 }
@@ -344,7 +363,10 @@ pub fn term(ctx: &Ctx, o: &Term) -> Result<(), CliError> {
             o.share_reason
                 .filter(|r| !r.trim().is_empty())
                 .ok_or_else(|| {
-                    CliError::input("--scope team требует --share-reason (20–2000 символов)")
+                    CliError::input(super::copy(
+                        "--scope team requires --share-reason (20–2000 characters)",
+                        "--scope team требует --share-reason (20–2000 символов)",
+                    ))
                 })?,
         )
     } else {
@@ -368,7 +390,7 @@ pub fn term(ctx: &Ctx, o: &Term) -> Result<(), CliError> {
         let response = ctx
             .client
             .post_json_with("/spaces/knowledge/entries", &req, &headers)
-            .map_err(explain_term_conflict)?;
+            .map_err(|e| explain_term_conflict(e, crate::cli_help::russian()))?;
         let created = response.status().as_u16() == 201;
         let entry = crate::client::read_json(response)?;
         if created {
@@ -376,7 +398,8 @@ pub fn term(ctx: &Ctx, o: &Term) -> Result<(), CliError> {
         }
         return super::team::share_created(ctx, &entry, created, reason);
     }
-    post_entry(ctx, &guid, &req, o.key, o.area).map_err(explain_term_conflict)
+    post_entry(ctx, &guid, &req, o.key, o.area)
+        .map_err(|e| explain_term_conflict(e, crate::cli_help::russian()))
 }
 
 #[cfg(test)]
@@ -437,8 +460,13 @@ mod tests {
                      ??????? in the log of the installer run on the build agent.\n";
         assert!(!mangled_body(quote, true));
         assert!(
-            require_body(" \n\t")
-                .is_err_and(|e| e.code == crate::client::EXIT_INPUT && e.msg == EMPTY_BODY)
+            require_body(" \n\t").is_err_and(|e| e.code == crate::client::EXIT_INPUT
+                && e.msg
+                    == if crate::cli_help::russian() {
+                        EMPTY_BODY
+                    } else {
+                        EMPTY_BODY_EN
+                    })
         );
         assert!(require_body("x").is_ok());
     }
@@ -478,7 +506,7 @@ mod tests {
                 "conflicts": [{"id": "i1", "title": "Выжимка", "matched": "summary"}],
             })),
         );
-        let r = explain_term_conflict(e);
+        let r = explain_term_conflict(e, true);
         assert_eq!(r.code, crate::client::EXIT_CONFLICT);
         assert!(
             r.msg.contains("«summary» — термин «Выжимка» (i1)"),
@@ -487,7 +515,7 @@ mod tests {
         );
         // чужая ошибка не меняется
         let other = CliError::with_problem(4, "иное", None);
-        assert_eq!(explain_term_conflict(other).msg, "иное");
+        assert_eq!(explain_term_conflict(other, true).msg, "иное");
     }
 
     #[test]

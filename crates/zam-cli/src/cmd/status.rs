@@ -28,9 +28,17 @@ use serde_json::{Value, json};
 
 use super::proxy::manage::{Observed, observe};
 use super::{home_dir, missing_token, unbound_token_note, zam_env};
+use crate::cli_help::russian;
 use crate::client::{EXIT_CONFIG, EXIT_TOKEN, EXIT_UNREACHABLE, Timeouts, agent};
 use crate::locate::{self, Flags, Found};
 use crate::target::Solution;
+
+fn source(src: &locate::Source, ru: bool) -> String {
+    if !ru && let locate::Source::File(path) = src {
+        return format!("file {}", path.display());
+    }
+    src.describe()
+}
 
 /// Запросы `zam status`: агент и имя машины для `X-Zam-Machine`, прочитанное один раз за команду
 /// (M8.10 §11, D48; раньше — на каждый из до пяти запросов: окружение и `/etc/hostname`).
@@ -66,6 +74,7 @@ impl<'a> Http<'a> {
 }
 
 pub fn run(flags: Flags, as_json: bool) -> u8 {
+    let ru = russian();
     let cwd = std::env::current_dir().unwrap_or_default();
     let r = match locate::resolve(&flags, &zam_env(), &cwd, &home_dir()) {
         Ok(r) => r,
@@ -75,7 +84,7 @@ pub fn run(flags: Flags, as_json: bool) -> u8 {
         }
     };
     let Some(url) = r.url else {
-        eprintln!("{}", super::NO_URL);
+        eprintln!("{}", if ru { super::NO_URL } else { super::NO_URL_EN });
         return EXIT_CONFIG;
     };
     if let Err(e) = locate::check_url(&url.value) {
@@ -85,7 +94,12 @@ pub fn run(flags: Flags, as_json: bool) -> u8 {
     // ключ без адреса в домашнем конфиге — примечание с командой привязки (M7 §4.4)
     if let Some(u) = &r.unbound_token {
         let used = u.used.then_some(url.value.as_str());
-        eprintln!("примечание: {}", unbound_token_note(&u.mask, used));
+        err_line!(
+            ru,
+            "note: {}",
+            "примечание: {}",
+            unbound_token_note(&u.mask, used)
+        );
     }
     let solution = locate::find_solution(&cwd);
     // файл читается сразу: имя и GUID печатаются и без ответа /spaces
@@ -102,7 +116,14 @@ pub fn run(flags: Flags, as_json: bool) -> u8 {
         if as_json {
             Report::new(url, None, solution, sol, "?".into(), "?".into()).print(true, Some(&e.msg));
         } else {
-            eprintln!("{}", e.msg);
+            if ru {
+                eprintln!("{}", e.msg);
+            } else {
+                eprintln!(
+                    "No token for {}. Credentials for other servers will not be sent. Use zam init to configure access.",
+                    url.value
+                );
+            }
         }
         return e.code;
     }
@@ -114,12 +135,22 @@ pub fn run(flags: Flags, as_json: bool) -> u8 {
         Ok((200, body)) => serde_json::from_str::<Value>(&body).ok(),
         Ok((code, _)) => {
             offline_client_line(as_json);
-            eprintln!("сервер {} ответил HTTP {code} на /health", url.value);
+            err_line!(
+                ru,
+                "server {} returned HTTP {code} for /health",
+                "сервер {} ответил HTTP {code} на /health",
+                url.value
+            );
             return EXIT_UNREACHABLE;
         }
         Err(e) => {
             offline_client_line(as_json);
-            eprintln!("сервер {} недоступен: {e}", url.value);
+            err_line!(
+                ru,
+                "server {} is unreachable: {e}",
+                "сервер {} недоступен: {e}",
+                url.value
+            );
             return EXIT_UNREACHABLE;
         }
     };
@@ -148,7 +179,14 @@ pub fn run(flags: Flags, as_json: bool) -> u8 {
     // 2. токен: /spaces
     let Some(token) = r.token else {
         let e = missing_token(&rep.url.value, false);
-        rep.print(as_json, Some(&e.msg));
+        rep.print(
+            as_json,
+            Some(if as_json || ru {
+                &e.msg
+            } else {
+                "No access token. Use zam init to connect to this server."
+            }),
+        );
         return e.code;
     };
     match http.get(
@@ -167,6 +205,7 @@ pub fn run(flags: Flags, as_json: bool) -> u8 {
                     &token.value,
                     &v,
                     &s.id,
+                    as_json || ru,
                 ));
                 rep.registry_name = registry_name(&v, s);
             }
@@ -175,29 +214,52 @@ pub fn run(flags: Flags, as_json: bool) -> u8 {
             0
         }
         Ok((401 | 403, _)) => {
-            rep.print(as_json, Some("токен отклонён сервером"));
+            rep.print(
+                as_json,
+                Some(if as_json || ru {
+                    "токен отклонён сервером"
+                } else {
+                    "the server rejected the token"
+                }),
+            );
             EXIT_TOKEN
         }
         Ok((code, _)) => {
-            eprintln!("сервер ответил HTTP {code} на /spaces");
+            err_line!(
+                ru,
+                "server returned HTTP {code} for /spaces",
+                "сервер ответил HTTP {code} на /spaces"
+            );
             EXIT_UNREACHABLE
         }
         Err(e) => {
-            eprintln!("сервер {} недоступен: {e}", rep.url.value);
+            err_line!(
+                ru,
+                "server {} is unreachable: {e}",
+                "сервер {} недоступен: {e}",
+                rep.url.value
+            );
             EXIT_UNREACHABLE
         }
     }
 }
 
 /// Роль пользователя в решении `guid`: из `/spaces`, иначе по ответу `/solutions/{guid}`.
-fn solution_role(http: &Http<'_>, url: &str, token: &str, spaces: &Value, guid: &str) -> String {
+fn solution_role(
+    http: &Http<'_>,
+    url: &str,
+    token: &str,
+    spaces: &Value,
+    guid: &str,
+    ru: bool,
+) -> String {
     let found = spaces["spaces"]
         .as_array()
         .and_then(|l| l.iter().find(|s| s["agent_solution_id"] == guid));
     if let Some(s) = found {
         return match s["role"].as_str() {
-            Some("member") => format!("участник ({})", str_of(&s["access"])),
-            Some("owner") => "владелец".into(),
+            Some("member") => localized!(ru, "member ({})", "участник ({})", str_of(&s["access"])),
+            Some("owner") => (if ru { "владелец" } else { "owner" }).into(),
             other => other.unwrap_or("?").to_string(),
         };
     }
@@ -209,11 +271,20 @@ fn solution_role(http: &Http<'_>, url: &str, token: &str, spaces: &Value, guid: 
             let state = serde_json::from_str::<Value>(&body)
                 .map(|v| str_of(&v["state"]))
                 .unwrap_or_else(|_| "?".into());
-            format!("нет доступа (запрос: {state})")
+            localized!(
+                ru,
+                "access denied (request: {state})",
+                "нет доступа (запрос: {state})"
+            )
         }
-        Ok((404, _)) => "не зарегистрировано (zam write зарегистрирует)".into(),
-        Ok((code, _)) => format!("неизвестна (HTTP {code})"),
-        Err(e) => format!("неизвестна ({e})"),
+        Ok((404, _)) => (if ru {
+            "не зарегистрировано (zam write зарегистрирует)"
+        } else {
+            "unregistered (zam write will register it)"
+        })
+        .into(),
+        Ok((code, _)) => localized!(ru, "unknown (HTTP {code})", "неизвестна (HTTP {code})"),
+        Err(e) => localized!(ru, "unknown ({e})", "неизвестна ({e})"),
     }
 }
 
@@ -256,15 +327,23 @@ impl AgentBlock {
     }
 
     /// Строка `zam status` при версии сервера `server`.
-    fn line(&self, server: u32) -> String {
+    fn line(&self, server: u32, ru: bool) -> String {
         let (title, arg) = (self.title(), self.agent.arg());
         match &self.found {
-            Some((file, v)) if *v < server => format!(
+            Some((file, v)) if *v < server => localized!(
+                ru,
+                "{title} instructions are out of date ({file}: v{v} → v{server}). Run `zam init --agent {arg}` or use the web UI.",
                 "Блок ZeroAIMemory устарел у {title} ({file}: v{v} → v{server}): обнови через \
                  `zam init --agent {arg}` или WebUI"
             ),
-            Some((file, v)) => format!("Блок инструкции {title}: v{v} в {file} (актуален)"),
-            None => format!(
+            Some((file, v)) => localized!(
+                ru,
+                "{title} instructions: v{v} in {file} (current)",
+                "Блок инструкции {title}: v{v} в {file} (актуален)"
+            ),
+            None => localized!(
+                ru,
+                "{title} instructions: missing from {} (zam init --agent {arg})",
                 "Блок инструкции {title}: не найден в {} (zam init --agent {arg})",
                 self.wanted()
             ),
@@ -341,29 +420,37 @@ fn update_available(server: &str, client: &str) -> Option<String> {
 /// Строка версии клиента (M8.9 §6.3): «Клиент:   zam X», сервер новее — «… — доступна Y: zam
 /// update»; для платформы `platform` сборки не выпускаются — «… — доступна Y: обновите вручную»
 /// (совет — как итог `zam update` на ней).
-fn client_line(client: &str, update: Option<&str>, platform: &str) -> String {
+fn client_line(client: &str, update: Option<&str>, platform: &str, ru: bool) -> String {
     match update {
         Some(y) if super::update::platform_released(platform) => {
-            format!("Клиент:   zam {client} — доступна {y}: zam update")
+            localized!(
+                ru,
+                "Client:   zam {client} — {y} available, run zam update",
+                "Клиент:   zam {client} — доступна {y}: zam update"
+            )
         }
-        Some(y) => format!(
+        Some(y) => localized!(
+            ru,
+            "Client:   zam {client} — {y} available. No package for this platform. Update manually.",
             "Клиент:   zam {client} — доступна {y}: для этой платформы сборки zam не выпускаются \
              — обновите вручную"
         ),
-        None => format!("Клиент:   zam {client}"),
+        None => localized!(ru, "Client:   zam {client}", "Клиент:   zam {client}"),
     }
 }
 
 /// Сервер не ответил на `/health`: текстом — только версия клиента (версия сервера неизвестна)
 /// и посредник памяти (он локальный); у `--json` вывода нет, как раньше.
 fn offline_client_line(as_json: bool) {
+    let ru = russian();
     if !as_json {
         println!(
             "{}",
             client_line(
                 crate::client::client_version(),
                 None,
-                zam_core::version::PLATFORM
+                zam_core::version::PLATFORM,
+                ru
             )
         );
         print_proxy(&observe(&home_dir()));
@@ -372,7 +459,7 @@ fn offline_client_line(as_json: bool) {
 
 /// Строка посредника памяти и строки его аварийного состояния (M9.1, задача 11).
 fn print_proxy(p: &Observed) {
-    println!("{}", p.line());
+    println!("{}", p.status_line(russian()));
     for a in p.alarms() {
         println!("{a}");
     }
@@ -450,6 +537,7 @@ impl Report {
 
     /// Печать результата; токен — только маска. `problem` идёт в stderr (и в поле `error` JSON).
     fn print(&self, as_json: bool, problem: Option<&str>) {
+        let ru = russian();
         let mask = self.token.as_ref().map(|t| zam_core::mask_token(&t.value));
         let sol = self.solution.as_deref().map(Path::display);
         let file = self.sol.as_ref().and_then(|r| r.as_ref().ok());
@@ -503,65 +591,99 @@ impl Report {
             println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
             return;
         }
-        println!(
+        out_line!(
+            ru,
+            "Server:   {}  (version {}, git {})",
             "Сервер:   {}  (версия {}, git {})",
-            self.url.value, self.version, self.git
+            self.url.value,
+            self.version,
+            self.git
         );
-        println!("Источник: {}", self.url.source.describe());
+        out_line!(
+            ru,
+            "Source:   {}",
+            "Источник: {}",
+            source(&self.url.source, ru)
+        );
         println!(
             "{}",
             client_line(
                 &self.client,
                 self.update.as_deref(),
-                zam_core::version::PLATFORM
+                zam_core::version::PLATFORM,
+                ru
             )
         );
         match (&self.token, &mask) {
             (Some(t), Some(m)) => {
-                let access = self
-                    .access
-                    .as_deref()
-                    .map_or(String::new(), |a| format!("  (доступ {a})"));
-                println!("Токен:    {m}{access}");
-                println!("Источник токена: {}", t.source.describe());
+                let access = self.access.as_deref().map_or(String::new(), |a| {
+                    localized!(ru, "  (access {a})", "  (доступ {a})")
+                });
+                out_line!(ru, "Token:    {m}{access}", "Токен:    {m}{access}");
+                out_line!(
+                    ru,
+                    "Token source: {}",
+                    "Источник токена: {}",
+                    source(&t.source, ru)
+                );
             }
-            _ => println!("Токен:    не задан"),
+            _ => out_line!(ru, "Token:    not set", "Токен:    не задан"),
         }
         match &self.user {
-            Some((n, i)) => println!("Пользователь: {n} ({i})"),
-            None => println!("Пользователь: неизвестен"),
+            Some((n, i)) => out_line!(ru, "User:     {n} ({i})", "Пользователь: {n} ({i})"),
+            None => out_line!(ru, "User:     unknown", "Пользователь: неизвестен"),
         }
         match (sol, &self.sol) {
             (Some(d), Some(Ok(s))) => {
                 let note = match &self.registry_name {
-                    Some(_) => format!(" (в solution.toml — «{}»)", s.name),
+                    Some(_) => localized!(
+                        ru,
+                        " (solution.toml has “{}”)",
+                        " (в solution.toml — «{}»)",
+                        s.name
+                    ),
                     None => String::new(),
                 };
-                println!(
+                out_line!(
+                    ru,
+                    "Solution: “{}” ({}) — {d}{note}",
                     "Решение:  «{}» ({}) — {d}{note}",
                     name.unwrap_or(&s.name),
                     s.id
                 );
             }
-            (Some(d), Some(Err(e))) => println!("Решение:  {d} — не читается: {e}"),
-            _ => println!("Решение:  не найдено"),
+            (Some(d), Some(Err(e))) => out_line!(
+                ru,
+                "Solution: {d} — cannot read: {e}",
+                "Решение:  {d} — не читается: {e}"
+            ),
+            _ => out_line!(ru, "Solution: not found", "Решение:  не найдено"),
         }
         if let Some(r) = &self.role {
-            println!("Роль в решении: {r}");
+            out_line!(ru, "Solution role: {r}", "Роль в решении: {r}");
         }
         if let Some(n) = self.pending.filter(|n| *n > 0) {
-            println!("Ожидают подтверждения доступа: {n} (zam solution access requests)");
+            out_line!(
+                ru,
+                "Pending access requests: {n} (zam solution access requests)",
+                "Ожидают подтверждения доступа: {n} (zam solution access requests)"
+            );
         }
         if let Some((blocks, server)) = &self.block {
             for b in blocks {
-                println!("{}", b.line(*server));
+                println!("{}", b.line(*server, ru));
             }
         }
         if let Some(h) = &self.hooks {
-            println!("{}", h.line());
+            println!("{}", h.status_line(ru));
         }
         for (a, s) in &self.agent_memory {
-            println!("Встроенная память {a}: {}", s.line());
+            out_line!(
+                ru,
+                "{a} built-in memory: {}",
+                "Встроенная память {a}: {}",
+                s.status_line(ru)
+            );
         }
         print_proxy(&self.proxy);
         if let Some(p) = problem {
@@ -632,17 +754,17 @@ mod tests {
     #[test]
     fn client_line_advice_by_platform() {
         assert_eq!(
-            client_line("0.0.33", Some("0.0.34"), "windows-x64"),
+            client_line("0.0.33", Some("0.0.34"), "windows-x64", true),
             "Клиент:   zam 0.0.33 — доступна 0.0.34: zam update"
         );
         // совет — как итог `zam update` на платформе без выпусков (`Outcome::Unsupported`)
         assert_eq!(
-            client_line("0.0.33", Some("0.0.34"), "unknown"),
+            client_line("0.0.33", Some("0.0.34"), "unknown", true),
             "Клиент:   zam 0.0.33 — доступна 0.0.34: для этой платформы сборки zam не \
              выпускаются — обновите вручную"
         );
         assert_eq!(
-            client_line("0.0.33", None, "unknown"),
+            client_line("0.0.33", None, "unknown", true),
             "Клиент:   zam 0.0.33"
         );
     }
@@ -668,16 +790,16 @@ mod tests {
             found: found.map(|(f, v)| (f.to_string(), v)),
         };
         assert_eq!(
-            b(Agent::Codex, Some(("AGENTS.md", 9))).line(11),
+            b(Agent::Codex, Some(("AGENTS.md", 9))).line(11, true),
             "Блок ZeroAIMemory устарел у Codex (AGENTS.md: v9 → v11): обнови через `zam init \
              --agent codex` или WebUI"
         );
         assert_eq!(
-            b(Agent::Claude, Some(("CLAUDE.local.md", 11))).line(11),
+            b(Agent::Claude, Some(("CLAUDE.local.md", 11))).line(11, true),
             "Блок инструкции Claude Code: v11 в CLAUDE.local.md (актуален)"
         );
         assert_eq!(
-            b(Agent::Kimi, None).line(11),
+            b(Agent::Kimi, None).line(11, true),
             "Блок инструкции Kimi Code: не найден в AGENTS.md (zam init --agent kimi)"
         );
         assert_eq!(

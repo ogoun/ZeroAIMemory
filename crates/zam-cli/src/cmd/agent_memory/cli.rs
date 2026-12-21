@@ -14,7 +14,9 @@ use serde_json::{Value, json};
 use super::super::{Ctx, emit_json, home_dir, hook, solution_guid};
 use super::import::{self, Registry};
 use super::{Env, State, survey};
+use crate::cli_help::russian;
 use crate::client::CliError;
+use crate::cmd::copy;
 use crate::target::Loc;
 
 /// Окружение адаптеров для текущего каталога: корень проекта — как у хуков.
@@ -30,7 +32,10 @@ pub fn import(ctx: &Ctx, agent: Option<&str>, opts: import::Options) -> Result<(
     if let Some(s) = opts.min_score
         && !(s.is_finite() && (0.5..=1.0).contains(&s))
     {
-        return Err(CliError::input("--min-score: от 0.5 до 1"));
+        return Err(CliError::input(copy(
+            "--min-score must be between 0.5 and 1",
+            "--min-score: от 0.5 до 1",
+        )));
     }
     let dry_run = opts.dry_run;
     let guid = solution_guid(ctx, None)?;
@@ -56,8 +61,14 @@ pub fn import(ctx: &Ctx, agent: Option<&str>, opts: import::Options) -> Result<(
     } else if res.is_empty() {
         let who = agent
             .and_then(super::by_id)
-            .map_or("агентов".to_string(), |a| a.title().to_string());
-        println!("Встроенная память {who} для этого проекта не найдена.");
+            .map_or(copy("agents", "агентов").to_string(), |a| {
+                a.title().to_string()
+            });
+        out_line!(
+            russian(),
+            "No built-in memory found for {who} in this project.",
+            "Встроенная память {who} для этого проекта не найдена."
+        );
     } else {
         for r in res {
             for l in import::lines(r, dry_run) {
@@ -72,7 +83,9 @@ pub fn import(ctx: &Ctx, agent: Option<&str>, opts: import::Options) -> Result<(
     match errors.first() {
         Some((_, _, code)) => Err(CliError::new(
             *code,
-            format!(
+            localized!(
+                russian(),
+                "Import stopped after {} errors. Fix them and run zam agent-memory import again. Imported entries will be skipped.",
                 "перенос не завершён: ошибок {} — исправьте причину и повторите zam agent-memory \
                  import (перенесённое не повторится)",
                 errors.len()
@@ -102,7 +115,9 @@ fn status_line(env: &Env, reg: Option<&Registry>, f: &super::Found) -> (String, 
                 "transferred": done,
                 "skipped": read.skipped.len(),
             });
-            format!(
+            localized!(
+                russian(),
+                "memory in {}, {} entries, {} imported. ",
                 "память {} — записей {}, перенесено {}; ",
                 env.show(&s.dir),
                 read.items.len(),
@@ -117,7 +132,10 @@ fn status_line(env: &Env, reg: Option<&Registry>, f: &super::Found) -> (String, 
         "text": state.line(),
         "memory": mem,
     });
-    (format!("{}: {memory}{}", a.title(), state.line()), v)
+    (
+        format!("{}: {memory}{}", a.title(), state.status_line(russian())),
+        v,
+    )
 }
 
 /// `zam agent-memory status`.
@@ -125,7 +143,7 @@ pub fn status(agent: Option<&str>, as_json: bool) -> Result<(), CliError> {
     let env = env_here();
     let reg = Registry::load(&env.root);
     if let Err(e) = &reg {
-        eprintln!("предупреждение: {e}");
+        err_line!(russian(), "Warning: {e}", "предупреждение: {e}");
     }
     let rows: Vec<(String, Value)> = survey(&env, &[], agent)
         .iter()
@@ -138,7 +156,11 @@ pub fn status(agent: Option<&str>, as_json: bool) -> Result<(), CliError> {
         }));
     }
     if rows.is_empty() {
-        println!("Агентов со встроенной памятью в этом проекте не найдено.");
+        out_line!(
+            russian(),
+            "No agents with built-in memory found in this project.",
+            "Агентов со встроенной памятью в этом проекте не найдено."
+        );
     }
     for (l, _) in rows {
         println!("{l}");

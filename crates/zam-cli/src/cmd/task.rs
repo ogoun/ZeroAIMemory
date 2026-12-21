@@ -27,6 +27,7 @@ use super::{
     Ctx, LIST_LIMIT_MAX, Paging, agent_time, emit, emit_json, has_feature, list_entries,
     post_entry, solution_guid,
 };
+use crate::cli_help::russian;
 use crate::client::{CliError, EXIT_CONFLICT, read_json};
 // `k:<id>` / `e:<id>` / `t:<id>` … → голый id (буквы — общий источник `target`)
 use crate::target::bare_entry_id as bare_id;
@@ -37,8 +38,12 @@ const ACTIVE: &str = "open,in_progress,blocked";
 const FEATURE_SUBTASKS: &str = "task_subtasks";
 /// Код 1 у сервера без [`FEATURE_SUBTASKS`]: неизвестные параметры ленты он молча пропустил бы и
 /// вернул бы все задачи.
-const OLD_SERVER_SUBTASKS: &str =
-    "сервер не поддерживает подзадачи (--parent, --top): обновите zam-server";
+fn old_server_subtasks() -> &'static str {
+    super::copy(
+        "This server does not support subtasks (--parent, --top). Update zam-server.",
+        "сервер не поддерживает подзадачи (--parent, --top): обновите zam-server",
+    )
+}
 /// Строк подзадач в карточке; дальше — «… и ещё N: zam task list --parent `k:<id>`».
 const CARD_SUBTASKS_MAX: usize = 50;
 
@@ -52,7 +57,7 @@ fn progress(s: &Value) -> Option<String> {
 
 /// Строка ленты: `<id> [статус] «заголовок»`, у общей — прогресс подзадач, далее — шаг, блокер,
 /// длительность.
-fn line(e: &Value) -> String {
+fn line(e: &Value, ru: bool) -> String {
     let mut s = format!(
         "{} [{}] «{}»",
         e["id"].as_str().unwrap_or("?"),
@@ -64,15 +69,15 @@ fn line(e: &Value) -> String {
     }
     let d = &e["data"];
     if let Some(n) = d["next_step"].as_str() {
-        s.push_str(&format!(" · далее: {n}"));
+        s.push_str(&localized!(ru, " · next: {n}", " · далее: {n}"));
     }
     if e["status"] == "blocked"
         && let Some(b) = d["blocked_by"].as_str()
     {
-        s.push_str(&format!(" · блокер: {b}"));
+        s.push_str(&localized!(ru, " · blocked by: {b}", " · блокер: {b}"));
     }
     if let Some(m) = e["duration_min"].as_i64() {
-        s.push_str(&format!(" · {m} мин"));
+        s.push_str(&localized!(ru, " · {m} min", " · {m} мин"));
     }
     s
 }
@@ -81,13 +86,15 @@ fn line(e: &Value) -> String {
 /// обновлений N ч (последнее — <время>)» (`stale` сервера; часы — от `last_activity_at` до `now`,
 /// секунд Unix), у подзадачи — «часть: k:<общая> «…» (8/13)». Полей нет (сервер без
 /// `task_subtasks`) — пусто: карточка прежняя.
-fn subtask_head(e: &Value, now: i64) -> String {
+fn subtask_head(e: &Value, now: i64, ru: bool) -> String {
     let mut out = String::new();
     if e["stale"] == true
         && let Some(last) = e["last_activity_at"].as_str()
     {
         let hours = zam_core::time::unix_secs(last).map_or(0, |t| (now - t).max(0) / 3600);
-        out.push_str(&format!(
+        out.push_str(&localized!(
+            ru,
+            "in progress without updates for {hours} h (last update {})\n",
             "в работе без обновлений {hours} ч (последнее — {})\n",
             agent_time(last)
         ));
@@ -98,7 +105,9 @@ fn subtask_head(e: &Value, now: i64) -> String {
             .and_then(progress)
             .map(|x| format!(" ({x})"))
             .unwrap_or_default();
-        out.push_str(&format!(
+        out.push_str(&localized!(
+            ru,
+            "part of: k:{} «{}»{pr}\n",
             "часть: k:{} «{}»{pr}\n",
             p.get("id").and_then(Value::as_str).unwrap_or("?"),
             p.get("title").and_then(Value::as_str).unwrap_or("")
@@ -111,26 +120,46 @@ fn subtask_head(e: &Value, now: i64) -> String {
 /// 2, заблокировано 1, снято 1)» (все сняты — «подзадачи: снято N»), затем до
 /// [`CARD_SUBTASKS_MAX`] строк `k:<id> [статус] «заголовок»` в порядке шагов и «… и ещё N: zam
 /// task list --parent `k:<id>`». Сводки нет — пусто.
-fn subtask_list(e: &Value) -> String {
+fn subtask_list(e: &Value, ru: bool) -> String {
     let s = &e["subtasks"];
     let Some(total) = s["total"].as_u64() else {
         return String::new();
     };
     let n = |k: &str| s[k].as_u64().unwrap_or(0);
     let parts: Vec<String> = [
-        ("в работе", n("in_progress")),
-        ("открыто", n("open")),
-        ("заблокировано", n("blocked")),
-        ("снято", n("dropped")),
+        (
+            if ru { "в работе" } else { "in progress" },
+            n("in_progress"),
+        ),
+        (if ru { "открыто" } else { "open" }, n("open")),
+        (
+            if ru {
+                "заблокировано"
+            } else {
+                "blocked"
+            },
+            n("blocked"),
+        ),
+        (if ru { "снято" } else { "dropped" }, n("dropped")),
     ]
     .into_iter()
     .filter(|(_, c)| *c > 0)
     .map(|(w, c)| format!("{w} {c}"))
     .collect();
     let mut out = match progress(s) {
-        Some(p) if parts.is_empty() => format!("подзадачи: {p}\n"),
-        Some(p) => format!("подзадачи: {p} ({})\n", parts.join(", ")),
-        None => format!("подзадачи: снято {}\n", n("dropped")),
+        Some(p) if parts.is_empty() => localized!(ru, "subtasks: {p}\n", "подзадачи: {p}\n"),
+        Some(p) => localized!(
+            ru,
+            "subtasks: {p} ({})\n",
+            "подзадачи: {p} ({})\n",
+            parts.join(", ")
+        ),
+        None => localized!(
+            ru,
+            "subtasks: dropped {}\n",
+            "подзадачи: снято {}\n",
+            n("dropped")
+        ),
     };
     let items = s["items"].as_array().map_or(&[][..], Vec::as_slice);
     let shown = items.len().min(CARD_SUBTASKS_MAX);
@@ -144,7 +173,9 @@ fn subtask_list(e: &Value) -> String {
     }
     let rest = total.saturating_sub(shown as u64);
     if rest > 0 {
-        out.push_str(&format!(
+        out.push_str(&localized!(
+            ru,
+            "  … and {rest} more: zam task list --parent k:{}\n",
             "  … и ещё {rest}: zam task list --parent k:{}\n",
             e["id"].as_str().unwrap_or("?")
         ));
@@ -153,12 +184,14 @@ fn subtask_list(e: &Value) -> String {
 }
 
 /// Карточка задачи на момент `now` (секунд Unix — для «без обновлений N ч»).
-fn card(e: &Value, now: i64) -> String {
+fn card(e: &Value, now: i64, ru: bool) -> String {
     let d = &e["data"];
-    let mut out = format!("{}  rev{}\n", line(e), e["rev"]);
-    out.push_str(&subtask_head(e, now));
+    let mut out = format!("{}  rev{}\n", line(e, ru), e["rev"]);
+    out.push_str(&subtask_head(e, now, ru));
     if let Some(c) = d["claimed_by"].as_object() {
-        out.push_str(&format!(
+        out.push_str(&localized!(
+            ru,
+            "claimed by session {} until {}{}\n",
             "захвачена: сессия {} до {}{}\n",
             c.get("session").and_then(Value::as_str).unwrap_or("?"),
             agent_time(c.get("until").and_then(Value::as_str).unwrap_or("?")),
@@ -169,9 +202,16 @@ fn card(e: &Value, now: i64) -> String {
         ));
     }
     for (k, label) in [
-        ("started_at", "начата"),
-        ("done_at", "завершена"),
-        ("owner", "ведёт"),
+        ("started_at", if ru { "начата" } else { "started" }),
+        (
+            "done_at",
+            if ru {
+                "завершена"
+            } else {
+                "completed"
+            },
+        ),
+        ("owner", if ru { "ведёт" } else { "owner" }),
     ] {
         if let Some(x) = d[k].as_str() {
             // метки времени — в тексте агенту `yyyy-MM-dd HH:mm:ss` UTC, `owner` — как есть
@@ -179,12 +219,17 @@ fn card(e: &Value, now: i64) -> String {
         }
     }
     if let Some(n) = d["estimate_min"].as_i64() {
-        out.push_str(&format!("оценка: {n} мин\n"));
+        out.push_str(&localized!(ru, "estimate: {n} min\n", "оценка: {n} мин\n"));
     }
     for l in d["links"].as_array().into_iter().flatten() {
-        out.push_str(&format!("ссылка: {}\n", l.as_str().unwrap_or("")));
+        out.push_str(&localized!(
+            ru,
+            "link: {}\n",
+            "ссылка: {}\n",
+            l.as_str().unwrap_or("")
+        ));
     }
-    out.push_str(&subtask_list(e));
+    out.push_str(&subtask_list(e, ru));
     let body = e["body"].as_str().unwrap_or("").trim();
     if !body.is_empty() {
         out.push('\n');
@@ -210,7 +255,9 @@ fn explain_claimed(e: CliError) -> CliError {
     };
     CliError::with_problem(
         EXIT_CONFLICT,
-        format!(
+        localized!(
+            russian(),
+            "already claimed by session {} until {}",
             "задача уже захвачена сессией {} до {}",
             c["session"].as_str().unwrap_or("?"),
             agent_time(c["until"].as_str().unwrap_or("?"))
@@ -274,7 +321,7 @@ pub fn list(
             FEATURE_SUBTASKS,
         )
     {
-        return Err(CliError::config(OLD_SERVER_SUBTASKS));
+        return Err(CliError::config(old_server_subtasks()));
     }
     let v = list_entries(
         ctx,
@@ -287,8 +334,9 @@ pub fn list(
         return emit_json(&v);
     }
     let mut out = String::new();
+    let ru = russian();
     for e in v["items"].as_array().into_iter().flatten() {
-        out.push_str(&line(e));
+        out.push_str(&line(e, ru));
         out.push('\n');
     }
     emit(out.as_bytes())
@@ -303,7 +351,7 @@ pub fn show(ctx: &Ctx, id: &str) -> Result<(), CliError> {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
-    emit(card(&e, now).as_bytes())
+    emit(card(&e, now, russian()).as_bytes())
 }
 
 /// Параметры `zam task new`.
@@ -378,7 +426,7 @@ pub fn status_body(
     b
 }
 
-fn status_line(e: &Value) -> String {
+fn status_line(e: &Value, ru: bool) -> String {
     let mut out = format!(
         "k:{} [{}] · rev{}",
         e["id"].as_str().unwrap_or("?"),
@@ -386,7 +434,7 @@ fn status_line(e: &Value) -> String {
         e["rev"].as_i64().unwrap_or(0)
     );
     if let Some(next) = e["data"]["next_step"].as_str().filter(|s| !s.is_empty()) {
-        out.push_str(" · далее: ");
+        out.push_str(if ru { " · далее: " } else { " · next: " });
         out.push_str(next);
     }
     out
@@ -403,9 +451,15 @@ pub fn status(
     verbose: bool,
 ) -> Result<(), CliError> {
     let id = bare_id(id);
-    let rev = get_task(ctx, id)?["rev"]
-        .as_i64()
-        .ok_or_else(|| CliError::new(crate::client::EXIT_UNREACHABLE, "в ответе нет rev записи"))?;
+    let rev = get_task(ctx, id)?["rev"].as_i64().ok_or_else(|| {
+        CliError::new(
+            crate::client::EXIT_UNREACHABLE,
+            super::copy(
+                "the response is missing the entry revision (rev)",
+                "в ответе нет rev записи",
+            ),
+        )
+    })?;
     let r = ctx
         .client
         .patch_json_if(
@@ -417,7 +471,11 @@ pub fn status(
             if e.problem.as_ref().is_some_and(|p| p["status"] == 409) {
                 CliError::with_problem(
                     EXIT_CONFLICT,
-                    format!("запись изменилась (rev {rev}): перечитайте и повторите"),
+                    localized!(
+                        russian(),
+                        "the entry has changed (rev {rev}). Read it again and retry.",
+                        "запись изменилась (rev {rev}): перечитайте и повторите"
+                    ),
                     e.problem,
                 )
             } else {
@@ -429,7 +487,12 @@ pub fn status(
     if ctx.json {
         return emit_json(&e);
     }
-    let text = if verbose { line(&e) } else { status_line(&e) };
+    let ru = russian();
+    let text = if verbose {
+        line(&e, ru)
+    } else {
+        status_line(&e, ru)
+    };
     emit(format!("{text}\n").as_bytes())
 }
 
@@ -445,7 +508,14 @@ pub fn claim(ctx: &Ctx, id: &str, ttl: u32) -> Result<(), CliError> {
         return emit_json(&e);
     }
     let until = agent_time(e["data"]["claimed_by"]["until"].as_str().unwrap_or("?"));
-    emit(format!("{id} захвачена до {until}\n").as_bytes())
+    emit(
+        localized!(
+            russian(),
+            "claimed {id} until {until}\n",
+            "{id} захвачена до {until}\n"
+        )
+        .as_bytes(),
+    )
 }
 
 /// `zam task release`.
@@ -458,7 +528,7 @@ pub fn release(ctx: &Ctx, id: &str) -> Result<(), CliError> {
     if ctx.json {
         return emit_json(&e);
     }
-    emit(format!("{id} освобождена\n").as_bytes())
+    emit(localized!(russian(), "released {id}\n", "{id} освобождена\n").as_bytes())
 }
 
 #[cfg(test)]
@@ -484,16 +554,25 @@ mod tests {
                      "started_at": "2026-10-28T10:00:00.000000Z", "estimate_min": 90}
         });
         assert_eq!(
-            line(&e),
+            line(&e, true),
             "01A [blocked] «Миграция» · далее: дождаться ревью · блокер: ревью"
         );
         assert_eq!(
-            status_line(&e),
+            status_line(&e, true),
             "k:01A [blocked] · rev3 · далее: дождаться ревью"
         );
+        assert_eq!(
+            status_line(&e, false),
+            "k:01A [blocked] · rev3 · next: дождаться ревью"
+        );
+        let text = card(&e, 0, false);
+        assert!(text.contains("«Миграция» · next: дождаться ревью · blocked by: ревью"));
+        assert!(text.contains("claimed by session s1 until 2026-10-28 12:00:00 (claude)"));
+        assert!(text.contains("estimate: 90 min"));
+        assert!(text.ends_with("\nПлан.\n"));
         let without_next = json!({"id": "01C", "rev": 8, "status": "done", "data": {}});
-        assert_eq!(status_line(&without_next), "k:01C [done] · rev8");
-        let c = card(&e, 0);
+        assert_eq!(status_line(&without_next, true), "k:01C [done] · rev8");
+        let c = card(&e, 0, true);
         assert!(c.contains("rev3"), "{c}");
         assert!(
             c.contains("захвачена: сессия s1 до 2026-10-28 12:00:00 (claude)"),
@@ -510,7 +589,7 @@ mod tests {
         assert!(c.ends_with("\nПлан.\n"), "{c}");
         let d = json!({"id": "01B", "status": "done", "title": "T", "duration_min": 42,
                        "data": {}});
-        assert_eq!(line(&d), "01B [done] «T» · 42 мин");
+        assert_eq!(line(&d, true), "01B [done] «T» · 42 мин");
     }
 
     /// M7 §5.4 п. 4: прогресс `done/(total − dropped)`, все сняты — без прогресса; сводка
@@ -530,9 +609,12 @@ mod tests {
                        "subtasks": {"total": 60, "done": 8, "dropped": 1, "open": 46,
                                     "in_progress": 2, "blocked": 3, "items": items},
                        "stale": true, "last_activity_at": "2026-11-22T00:00:00Z"});
-        assert_eq!(line(&e), "01P [in_progress] «Этап» · 8/59");
+        assert_eq!(line(&e, true), "01P [in_progress] «Этап» · 8/59");
         let now = zam_core::time::unix_secs("2026-11-22T14:59:00Z").unwrap();
-        let c = card(&e, now);
+        let en = card(&e, now, false);
+        assert!(en.contains("subtasks: 8/59 (in progress 2, open 46, blocked 3, dropped 1)\n"));
+        assert!(en.contains("  … and 10 more: zam task list --parent k:01P\n"));
+        let c = card(&e, now, true);
         assert!(
             c.contains("подзадачи: 8/59 (в работе 2, открыто 46, заблокировано 3, снято 1)\n"),
             "{c}"
@@ -553,18 +635,18 @@ mod tests {
         // все выполнены — без частей; все сняты — «снято N»
         let done = json!({"id": "01D", "title": "Т", "status": "done", "data": {},
                           "subtasks": {"total": 2, "done": 2, "dropped": 0}});
-        assert!(card(&done, 0).contains("подзадачи: 2/2\n"));
+        assert!(card(&done, 0, true).contains("подзадачи: 2/2\n"));
         let gone = json!({"id": "01G", "title": "Т", "status": "dropped", "data": {},
                           "subtasks": {"total": 2, "done": 0, "dropped": 2}});
-        assert!(card(&gone, 0).contains("подзадачи: снято 2\n"));
+        assert!(card(&gone, 0, true).contains("подзадачи: снято 2\n"));
         // подзадача: часть общей с её прогрессом; без полей сервера — строк нет
         let step = json!({"id": "S1", "title": "Шаг", "status": "open", "data": {},
                           "parent": {"id": "01P", "title": "Этап", "status": "in_progress",
                                      "subtasks": {"total": 13, "done": 8, "dropped": 0}}});
-        assert!(card(&step, 0).contains("часть: k:01P «Этап» (8/13)\n"));
+        assert!(card(&step, 0, true).contains("часть: k:01P «Этап» (8/13)\n"));
         let old = json!({"id": "S1", "title": "Шаг", "status": "in_progress", "rev": 1,
                          "data": {}});
-        assert_eq!(card(&old, now), "S1 [in_progress] «Шаг»  rev1\n");
+        assert_eq!(card(&old, now, true), "S1 [in_progress] «Шаг»  rev1\n");
     }
 
     /// Параметры ленты: без `--status` — активные, с `--parent` — все статусы; `k:` снимается.

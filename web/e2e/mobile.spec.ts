@@ -114,6 +114,65 @@ const header = (page: Page) => page.locator('header.topbar');
 test.describe('телефон, сенсорный ввод', () => {
   test.use({ viewport: VIEWPORTS.phone, ...touch });
 
+  test('phone_note_reading_and_keyboard', async ({ page }, info) => {
+    const c = await pageCtx(page);
+    await open(page, `#/u/${c.user}/s/knowledge/n/${env('E2E_NOTE_MEDIA')}`);
+    const toc = page.locator('details.toc');
+    const summary = toc.locator('summary');
+    await expect(page.locator('.doc .mermaid-diagram svg')).toBeVisible({ timeout: 20_000 });
+    for (const width of [320, 360, 390]) {
+      await page.setViewportSize({ width, height: 720 });
+      await minTarget(page.locator('.tabs-row button, .docview .render-warnings summary'), 44);
+      await minTarget(summary, 44);
+      expect(await noHorizontalScroll(page)).toBe(true);
+      if (width === 360) {
+        const rows = await page.locator('.tabs-row .edit').evaluateAll((buttons) =>
+          buttons.map((b) => b.getBoundingClientRect().top));
+        expect(new Set(rows).size).toBe(1);
+        await page.screenshot({ path: info.outputPath('reader.png') });
+      }
+    }
+    await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight));
+    await expect(summary).toBeInViewport();
+    await summary.tap();
+    await minTarget(toc.getByRole('link'), 44);
+    await toc.getByRole('link', { name: 'Формулы' }).tap();
+    await expect(toc).not.toHaveAttribute('open');
+    const heading = page.locator('.doc h2').filter({ hasText: 'Формулы' });
+    await expect(heading).toBeInViewport();
+    expect((await heading.boundingBox())!.y).toBeGreaterThan(await toc.evaluate((e) => e.getBoundingClientRect().bottom));
+    await page.locator('button.search-btn').tap();
+    const q = page.getByRole('combobox', { name: 'Поиск по заметкам' });
+    await expect(q).toBeFocused();
+    // Simulate a keyboard which leaves the layout viewport unchanged, including a vertical pan.
+    await page.evaluate(() => {
+      const view = visualViewport!;
+      Object.defineProperties(view, { height: { value: 310 }, offsetTop: { value: 19 } });
+      view.dispatchEvent(new Event('resize'));
+    });
+    await q.fill('заметка');
+    await expect(page.getByRole('option').first()).toBeVisible();
+    const results = page.locator('#search-results');
+    expect(await results.evaluate((e) => e.clientHeight)).toBeGreaterThan(44);
+    expect(await results.evaluate((e) => e.getBoundingClientRect().bottom)).toBeLessThanOrEqual(329);
+    expect((await q.boundingBox())!.y).toBeGreaterThanOrEqual(19);
+    await page.screenshot({ path: info.outputPath('keyboard.png') });
+    await page.getByRole('button', { name: 'Закрыть поиск' }).tap();
+    await expect(q).toBeHidden();
+
+    await page.evaluate(() => localStorage.setItem('zero.appearance.v1', JSON.stringify({language: 'en', theme: 'dark'})));
+    await page.reload();
+    await expect(summary).toHaveText('Contents');
+    await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
+    expect(await noHorizontalScroll(page)).toBe(true);
+    await page.setViewportSize({ width: 844, height: 390 });
+    await page.locator('button.search-btn').tap();
+    await expect(page.locator('.search-close')).toBeInViewport();
+    await page.locator('.search-close').tap();
+    await expect(summary).toBeVisible();
+    expect(await noHorizontalScroll(page)).toBe(true);
+  });
+
   test('touch_emulation_pointer_coarse', async ({ page }) => {
     // способ эмуляции касания в Edge: hasTouch включает (pointer: coarse) без CDP (viewports.ts)
     await page.setContent('<meta name="viewport" content="width=device-width, initial-scale=1"><p>x</p>');

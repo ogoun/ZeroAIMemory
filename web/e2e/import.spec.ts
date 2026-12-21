@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { expect, test, type APIRequestContext, type Page, type Route } from '@playwright/test';
 import { loginChangingPassword } from './login';
 import { SOLUTION_GUID } from './seed';
-import { ADMIN_STATE } from './session';
+import { ADMIN_STATE, GUEST_STATE } from './session';
 import { VIEWPORTS, minGap, minTarget, noHorizontalScroll, touch } from './viewports';
 
 const env = (k: string) => {
@@ -278,7 +278,7 @@ test('import_menu_hidden_for_member', async ({ page, browser }) => {
   await call('POST', `admin/users/${member.user.id}/password`, { password: pass[0] });
 
   // участник: у своего Knowledge пункт есть, у чужого решения — нет
-  const uc = await browser.newContext({ storageState: { cookies: [], origins: [] } });
+  const uc = await browser.newContext({ storageState: GUEST_STATE });
   await loginChangingPassword(uc.request, base(), memberName, pass[0], pass[1]);
   const up = await uc.newPage();
   const uproblems = watch(up);

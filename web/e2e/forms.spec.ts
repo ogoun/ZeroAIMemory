@@ -619,8 +619,12 @@ if (!SNAP) {
             let d = await openRow(page, row);
             const url = page.url();
             const at = () => placeOf(page);
+            const backFromLayer = async () => {
+              await expect.poll(() => page.evaluate(() => history.state?.zamLayer)).toEqual(expect.any(Number));
+              await page.goBack({ waitUntil: 'commit' });
+            };
             // «Назад» закрывает окно, адрес прежний, страница под окном на месте
-            await page.goBack({ waitUntil: 'commit' });
+            await backFromLayer();
             await expect(d).toBeHidden();
             expect(page.url()).toBe(url);
             await expect(page.getByRole('button', { name: 'Поиск', exact: true })).toBeVisible();
@@ -632,7 +636,7 @@ if (!SNAP) {
             await expect(d).toBeVisible();
             await row.fill?.(page);
             const typed = await values(d);
-            await page.goBack({ waitUntil: 'commit' });
+            await backFromLayer();
             const ask = d.getByTestId('fd-ask');
             if (row.fill) {
               await expect(ask).toBeVisible();
@@ -640,7 +644,7 @@ if (!SNAP) {
               await ask.getByRole('button', { name: 'Продолжить правку' }).click();
               await expect(d).toBeVisible();
               expect(await values(d)).toEqual(typed);
-              await page.goBack({ waitUntil: 'commit' });
+              await backFromLayer();
               await expect(ask).toBeVisible();
               await ask.getByRole('button', { name: 'Закрыть без сохранения' }).click();
             }

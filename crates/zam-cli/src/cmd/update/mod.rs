@@ -541,7 +541,9 @@ impl Net {
     fn resolve(flags: &Flags, home: &Path) -> Result<Net, CliError> {
         let cwd = std::env::current_dir().unwrap_or_default();
         let r = locate::resolve(flags, &zam_env(), &cwd, home).map_err(CliError::config)?;
-        let url = r.url.ok_or_else(|| CliError::config(NO_URL))?;
+        let url = r
+            .url
+            .ok_or_else(|| CliError::config(super::copy(super::NO_URL_EN, NO_URL)))?;
         locate::check_url(&url.value).map_err(CliError::config)?;
         Ok(Net {
             url: url.value.trim_end_matches('/').to_string(),

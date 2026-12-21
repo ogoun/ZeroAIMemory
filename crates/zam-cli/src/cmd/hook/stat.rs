@@ -170,16 +170,30 @@ impl Summary {
 
     /// Строка `zam status`: «Хуки за 24 ч: вызовов N, срывов по сроку M (x %)» и самые частые виды
     /// срывов.
-    pub fn line(&self) -> String {
-        let mut s = format!(
-            "Хуки за 24 ч: вызовов {}, срывов по сроку {} ({:.1} %)",
-            self.calls,
-            self.timeouts,
-            self.share()
-        );
+    pub fn status_line(&self, ru: bool) -> String {
+        let mut s = if ru {
+            format!(
+                "Хуки за 24 ч: вызовов {}, срывов по сроку {} ({:.1} %)",
+                self.calls,
+                self.timeouts,
+                self.share()
+            )
+        } else {
+            format!(
+                "Hooks in 24 h: {} calls, {} timeouts ({:.1}%)",
+                self.calls,
+                self.timeouts,
+                self.share()
+            )
+        };
         if !self.top.is_empty() {
             let top: Vec<String> = self.top.iter().map(|(k, n)| format!("{k} {n}")).collect();
-            s.push_str(&format!("; чаще всего: {}", top.join(", ")));
+            s.push_str(if ru {
+                "; чаще всего: "
+            } else {
+                ", most common: "
+            });
+            s.push_str(&top.join(", "));
         }
         s
     }
@@ -347,13 +361,13 @@ mod tests {
             ]
         );
         assert_eq!(
-            s.line(),
+            s.status_line(true),
             "Хуки за 24 ч: вызовов 10, срывов по сроку 2 (20.0 %); чаще всего: prompt → \
              files/changed 1, session-start → recall(session_start) 1"
         );
         assert!(last_24h(&tmp("none"), now).is_none());
         assert_eq!(
-            Summary::default().line(),
+            Summary::default().status_line(true),
             "Хуки за 24 ч: вызовов 0, срывов по сроку 0 (0.0 %)"
         );
     }

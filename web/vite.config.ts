@@ -1,3 +1,4 @@
+import { localePlugin } from './localize.mjs';
 import { defineConfig } from 'vite';
 import { svelte } from '@sveltejs/vite-plugin-svelte';
 import license, { type Dependency } from 'rollup-plugin-license';
@@ -24,15 +25,16 @@ function notice(d: Dependency): string {
 }
 
 // Относительные пути ассетов: работает под любым base_path сервера.
-export default defineConfig({
+export default defineConfig(({mode}) => ({
   base: './',
   plugins: [
     svelte(),
+    localePlugin(),
     // строки стартовой загрузки size-limit (`start`, `api`, `start+api`) сверяются с тем, что
     // index.html грузит при старте: новый общий чанк старта вне строк — ошибка сборки (N1)
     startBudget(),
     // данные pdf.js (воркер, CMap, WebAssembly, ICC) для /viewer/pdf — без песочницы JS PDF
-    pdfjsAssets({ dir: PDFJS_DIR, version: PDFJS_VERSION, files: pdfjsFiles }),
+    mode !== 'ru' && pdfjsAssets({ dir: PDFJS_DIR, version: PDFJS_VERSION, files: pdfjsFiles }),
     // Тексты лицензий именно тех пакетов, код которых попал в бандл.
     license({
       thirdParty: {
@@ -61,7 +63,8 @@ export default defineConfig({
     }),
   ],
   build: {
-    outDir: 'dist',
+    outDir: mode === 'ru' ? 'dist/assets/ru' : 'dist',
+    copyPublicDir: mode !== 'ru',
     emptyOutDir: true,
     // Шрифты KaTeX — только файлами: data:-URI шрифтов запрещены CSP (font-src → default-src 'self').
     assetsInlineLimit: (file) => (/\.(woff2?|ttf|otf|eot)$/i.test(file) ? false : undefined),
@@ -80,4 +83,4 @@ export default defineConfig({
       },
     },
   },
-});
+}));

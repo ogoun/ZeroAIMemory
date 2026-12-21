@@ -115,6 +115,7 @@ use zam_core::agent_hooks::HookAgent;
 
 use super::hook;
 use super::{home_dir, missing_token, unbound_token_note, zam_env};
+use crate::cli_help::russian;
 use crate::client::{CliError, Client, read_json};
 use crate::locate::{self, Flags, Source};
 use crate::target::{self, Solution};
@@ -283,44 +284,63 @@ impl ProxyInit {
     /// итога и ошибка включения с `--proxy on` (без флага сбой — предупреждение).
     fn apply(&self, home: &Path, agent_ok: bool) -> (Vec<String>, &'static str, Option<CliError>) {
         use super::proxy::{agents, port_and_key};
+        let copy = |en, ru| if russian() { ru } else { en };
         if !self.on {
             let why = match self.flag {
-                _ if self.already => "уже включён",
-                Some(OnOff::Off) => "не включён",
-                _ => "не включён (умолчание сервера)",
+                _ if self.already => copy("already enabled", "уже включён"),
+                Some(OnOff::Off) => copy("disabled", "не включён"),
+                _ => copy(
+                    "disabled (server default)",
+                    "не включён (умолчание сервера)",
+                ),
             };
             return (Vec::new(), why, None);
         }
         let fail = |mut lines: Vec<String>, e: CliError| {
             if self.flag == Some(OnOff::On) {
-                return (lines, "не включён", Some(e));
+                return (lines, copy("disabled", "не включён"), Some(e));
             }
-            lines.push(format!(
+            lines.push(localized!(
+                russian(),
+                "{}memory proxy is off. {}",
                 "{}посредник памяти не включён: {}",
                 agents::WARN,
                 e.msg
             ));
-            (lines, "не включён", None)
+            (lines, copy("disabled", "не включён"), None)
         };
         if let Some(e) = &self.broken {
             return fail(Vec::new(), CliError::config(e.msg.clone()));
         }
         if self.already && self.restale.is_empty() {
-            return (Vec::new(), "уже включён", None);
+            return (Vec::new(), copy("already enabled", "уже включён"), None);
         }
         let mut lines: Vec<String> = self
             .missing
             .iter()
-            .map(|a| format!("{}: не найден на машине — не включён", agents::title(*a)))
+            .map(|a| {
+                localized!(
+                    russian(),
+                    "{} is unavailable on this machine. Proxy disabled.",
+                    "{}: не найден на машине — не включён",
+                    agents::title(*a)
+                )
+            })
             .collect();
         if self.todo.is_empty() && self.restale.is_empty() {
-            return (lines, "не включён", None);
+            return (lines, copy("disabled", "не включён"), None);
         }
         if !agent_ok {
             let why = if self.already {
-                "уже включён (адреса посредника не обновлены — повторите с --yes)"
+                copy(
+                    "already enabled (run again with --yes to update proxy addresses)",
+                    "уже включён (адреса посредника не обновлены — повторите с --yes)",
+                )
             } else {
-                "не включён — повторите с --yes"
+                copy(
+                    "disabled. Run again with --yes",
+                    "не включён — повторите с --yes",
+                )
             };
             return (lines, why, None);
         }
@@ -338,11 +358,11 @@ impl ProxyInit {
                 // только переписаны адреса включённых (M4): агенты подключения — как были;
                 // агент с прокси SOCKS не включён (§4.3)
                 let state = if self.todo.iter().any(|a| !done.refused.contains(a)) {
-                    "включён"
+                    copy("enabled", "включён")
                 } else if self.already {
-                    "уже включён"
+                    copy("already enabled", "уже включён")
                 } else {
-                    "не включён"
+                    copy("disabled", "не включён")
                 };
                 // агент подключения не включён (прокси SOCKS): с `--proxy on` — код 1 после
                 // итога, без флага — предупреждение уже в строках **[решение исполнителя M9.1]**
@@ -508,8 +528,14 @@ fn print_local_exclude(
     } = plan
     else {
         match plan {
-            url::LocalExclude::NotGit => println!("не git — исключать нечего"),
-            _ => eprintln!(
+            url::LocalExclude::NotGit => out_line!(
+                russian(),
+                "No Git repository. No exclusions needed.",
+                "не git — исключать нечего"
+            ),
+            _ => err_line!(
+                russian(),
+                "Warning: Git did not respond. Verify that Git ignores the connection files.",
                 "предупреждение: git не ответил — проверьте, что файлы подключения исключены из git"
             ),
         }
@@ -517,7 +543,11 @@ fn print_local_exclude(
     };
     let ex = rel(root, path);
     for t in tracked {
-        eprintln!("предупреждение: {t} отслеживается git — правка попадёт в репозиторий");
+        err_line!(
+            russian(),
+            "Warning: Git tracks {t}. Edits will be included in the repository.",
+            "предупреждение: {t} отслеживается git — правка попадёт в репозиторий"
+        );
     }
     let added: Vec<&str> = add
         .iter()
@@ -525,24 +555,37 @@ fn print_local_exclude(
         .filter(|r| ok && !failed.iter().any(|f| f == r))
         .collect();
     if !added.is_empty() {
-        println!("Внесены в {ex}: {}.", added.join(", "));
+        out_line!(
+            russian(),
+            "Added to {ex}: {}.",
+            "Внесены в {ex}: {}.",
+            added.join(", ")
+        );
     }
     if !add.is_empty() && !ok {
         let all: Vec<&str> = add.iter().map(|(r, _)| r.as_str()).collect();
-        eprintln!(
+        err_line!(
+            russian(),
+            "Warning: connection files were not added to {ex}: {}. Retry with --yes.",
             "предупреждение: файлы подключения не внесены в {ex}: {} — повторите с --yes",
             all.join(", ")
         );
     }
     for f in failed {
-        eprintln!(
+        err_line!(
+            russian(),
+            "Warning: added {f} to {ex}, but Git still includes it. Check for a ! rule in .gitignore.",
             "предупреждение: строка {f} дописана в {ex}, но git его не исключает (правило «!» в \
              .gitignore?)"
         );
     }
     let dir = ".zeroaimemory/";
     if done.iter().any(|d| d == dir) || added.contains(&dir) {
-        println!("GUID решения не в репозитории: в другом клоне — zam init --id {guid}");
+        out_line!(
+            russian(),
+            "The repository does not include the solution GUID. In another clone run zam init --id {guid}",
+            "GUID решения не в репозитории: в другом клоне — zam init --id {guid}"
+        );
     }
 }
 
@@ -642,7 +685,9 @@ fn solution(root: &Path, o: &Opts) -> Result<(Solution, PathBuf, bool), CliError
         if let Some(n) = &name
             && *n != s.name
         {
-            eprintln!(
+            err_line!(
+                russian(),
+                "Using the solution name from {} (“{}”). Use zam solution rename to change it.",
                 "имя решения берётся из {} («{}»); переименование — zam solution rename",
                 path.display(),
                 s.name
@@ -1419,12 +1464,18 @@ pub fn run(o: Opts) -> Result<(), CliError> {
         && proxy_files.is_empty())
         || o.yes
         || {
-            println!("Будут изменены файлы агента (чужие хуки и серверы сохраняются):");
+            out_line!(
+                russian(),
+                "The following agent files will change. Existing hooks and servers will be kept.",
+                "Будут изменены файлы агента (чужие хуки и серверы сохраняются):"
+            );
             for p in &agent_plan {
                 println!("  {}", rel(&root, &p.path));
             }
             if let Some(k) = kimi_write {
-                println!(
+                out_line!(
+                    russian(),
+                    "  {} (Kimi Code hooks apply to all your projects)",
                     "  {} (хуки Kimi Code — общие для всех проектов пользователя)",
                     k.path.display()
                 );
@@ -1435,13 +1486,19 @@ pub fn run(o: Opts) -> Result<(), CliError> {
                 }
             }
             for f in &proxy_files {
-                println!(
+                out_line!(
+                    russian(),
+                    "  {} (sets the model API address to the zam memory proxy for all your projects)",
                     "  {} (адрес API модели — посредник памяти zam; файл общий для всех проектов \
                      пользователя)",
                     f.display()
                 );
             }
-            ask("Записать?")
+            ask(if russian() {
+                "Записать?"
+            } else {
+                "Save changes?"
+            })
         };
     // порог сжатия Kimi Code (M8.5): пользовательский config.toml общий для всех проектов —
     // только с явным согласием (`--yes` или ответ на вопрос)
@@ -1451,7 +1508,9 @@ pub fn run(o: Opts) -> Result<(), CliError> {
     let kimi_compact_ok = match kimi_compact {
         Some(k) => {
             o.yes
-                || ask(&format!(
+                || ask(&localized!(
+                    russian(),
+                    "Set the Kimi Code compression threshold {} = {} for model {} in {}? This file applies to all your projects. A backup will be saved as config.toml.bak-zam.",
                     "Порог сжатия Kimi Code — {} = {} у модели {} в {} (файл общий для всех \
                      проектов пользователя, копия — config.toml.bak-zam). Записать?",
                     compact::KIMI_KEY,
@@ -1468,7 +1527,9 @@ pub fn run(o: Opts) -> Result<(), CliError> {
     ur.exclude_ok = match &ur.exclude {
         url::Exclude::Add { path, .. } => {
             o.yes
-                || ask(&format!(
+                || ask(&localized!(
+                    russian(),
+                    "Add {LOCAL_MD} to {} so Git will ignore {}?",
                     "Внести {LOCAL_MD} в {} ({} не попадёт в git)?",
                     rel(&root, path),
                     if block_local {
@@ -1484,7 +1545,9 @@ pub fn run(o: Opts) -> Result<(), CliError> {
         Some(url::LocalExclude::Plan { path, add, .. }) if !add.is_empty() => {
             let list: Vec<&str> = add.iter().map(|(r, _)| r.as_str()).collect();
             o.yes
-                || ask(&format!(
+                || ask(&localized!(
+                    russian(),
+                    "Add connection files to {}: {}?",
                     "Внести файлы подключения в {}: {}?",
                     rel(&root, path),
                     list.join(", ")
@@ -1551,31 +1614,56 @@ pub fn run(o: Opts) -> Result<(), CliError> {
     let (proxy_lines, proxy_state, proxy_err) = proxy_init.apply(&home, agent_ok);
 
     // итог
-    println!("Решение: {} ({})", sol.name, sol.id);
+    out_line!(
+        russian(),
+        "Solution: {} ({})",
+        "Решение: {} ({})",
+        sol.name,
+        sol.id
+    );
     if pending {
-        println!(
+        out_line!(
+            russian(),
+            "Another user owns the solution. Your access request is awaiting their approval.",
             "Решение принадлежит другому пользователю: запрос доступа ждёт подтверждения владельца."
         );
     }
     if report.is_empty() {
-        println!("Файлы проекта актуальны.");
+        out_line!(
+            russian(),
+            "Project files are up to date.",
+            "Файлы проекта актуальны."
+        );
     }
     for l in &report {
         println!("  {l}");
     }
     if skipped {
-        println!("Хуки и .mcp.json не записаны: повторите с --yes.");
+        out_line!(
+            russian(),
+            "Skipped hooks and .mcp.json. Retry with --yes.",
+            "Хуки и .mcp.json не записаны: повторите с --yes."
+        );
     }
     if let Some(k) = kimi_cfg.as_ref().filter(|k| agent_ok && k.hooks.is_some()) {
         if k.changes(true, false) {
-            println!(
+            out_line!(
+                russian(),
+                "Kimi hooks saved to {} for all your projects.",
                 "Хуки Kimi записаны в {} — они общие для всех проектов пользователя.",
                 k.path.display()
             );
         } else {
-            println!("Хуки Kimi в {} актуальны.", k.path.display());
+            out_line!(
+                russian(),
+                "Kimi hooks in {} are up to date.",
+                "Хуки Kimi в {} актуальны.",
+                k.path.display()
+            );
         }
-        println!(
+        out_line!(
+            russian(),
+            "Kimi hooks stay silent in projects without .zeroaimemory/ and solution.toml. Restart Kimi. Run kimi doctor to check settings.",
             "В проектах без памяти (нет .zeroaimemory/ и solution.toml) хуки Kimi молчат. \
              Перезапустите Kimi; проверка настроек — kimi doctor."
         );
@@ -1593,7 +1681,9 @@ pub fn run(o: Opts) -> Result<(), CliError> {
         );
     }
     if let Some(k) = kimi_cfg.as_ref().filter(|k| kimi_written && k.existed()) {
-        println!(
+        out_line!(
+            russian(),
+            "Backed up the previous file at {}.",
             "Копия прежнего файла — {}.",
             kimi::backup_path(&k.path).display()
         );
@@ -1606,14 +1696,22 @@ pub fn run(o: Opts) -> Result<(), CliError> {
         .collect::<Vec<_>>()
         .join(" и ");
     match &home_plan {
-        locate::HomePlan::Write { replaced: true, .. } => eprintln!(
+        locate::HomePlan::Write { replaced: true, .. } => err_line!(
+            russian(),
+            "Warning: replaced the token for {key} in ~/.zeroaimemory/config.toml with the one from --token",
             "предупреждение: в ~/.zeroaimemory/config.toml для {key} был другой токен — заменён на \
              заданный --token"
         ),
         locate::HomePlan::Write { .. } => {
-            println!("Токен сохранён в ~/.zeroaimemory/config.toml {keys} (его берут zam и хуки).")
+            out_line!(
+                russian(),
+                "Saved the token to ~/.zeroaimemory/config.toml {keys} for zam and hooks.",
+                "Токен сохранён в ~/.zeroaimemory/config.toml {keys} (его берут zam и хуки)."
+            )
         }
-        locate::HomePlan::Conflict(_) => eprintln!(
+        locate::HomePlan::Conflict(_) => err_line!(
+            russian(),
+            "Warning: kept a different token for {key} in ~/.zeroaimemory/config.toml. To replace it, run zam init --token <token>",
             "предупреждение: в ~/.zeroaimemory/config.toml для {key} другой токен — не заменён \
              (заменить: zam init --token <токен>)"
         ),
@@ -1621,21 +1719,32 @@ pub fn run(o: Opts) -> Result<(), CliError> {
     }
     // адрес блока с другим токеном не заменён и с --token (N-1)
     for a in &alias_state.other {
-        eprintln!(
+        err_line!(
+            russian(),
+            "Warning: kept the existing token for {a}. Projects pointing to this address will continue to use that token.",
             "предупреждение: под адресом {a} уже другой токен — не заменён; проект с блоком этого \
              адреса пойдёт с прежним токеном"
         );
     }
     if let Some(mask) = &unbound_left {
-        eprintln!("предупреждение: {}", unbound_token_note(mask, None));
+        err_line!(
+            russian(),
+            "Warning: {}",
+            "предупреждение: {}",
+            unbound_token_note(mask, None)
+        );
     }
     if let (Some((_, first)), Some(other)) = (&migrated, differs) {
-        eprintln!(
+        err_line!(
+            russian(),
+            "Warning: the tokens in {first} and {other} differ. Migrated the token from {first}.",
             "предупреждение: в блоках {first} и {other} разные токены — перенесён токен из {first}"
         );
     }
     if let Some((_, file)) = &migrated {
-        println!(
+        out_line!(
+            russian(),
+            "Removed the token from the old block in {file}. It was stored in a project file and may be in the repository. Issue a new token in the web UI and revoke the old one.",
             "Токен из прежнего блока {file} убран из файла. Он лежал в файле проекта (возможно, в \
              репозитории): выпустите новый токен в WebUI и отзовите старый."
         );
@@ -1646,13 +1755,17 @@ pub fn run(o: Opts) -> Result<(), CliError> {
     }
     if !o.no_mcp && claude && agent_ok {
         // M6 §7.1: stdio `zam mcp` — адрес, токен, решение и машина те же, что у zam и хуков
-        println!(
+        out_line!(
+            russian(),
+            "MCP (.mcp.json) uses the zam mcp stdio proxy with the same address, token and solution as zam and hooks. The session-start hook binds the agent session. Restart the agent.",
             "MCP (.mcp.json) — stdio-прокси zam mcp: адрес, токен и решение — как у zam и хуков; \
              сессию агента он берёт из привязки хука session-start. Перезапустите агента."
         );
     }
     if !o.no_mcp && o.agent.kimi() && agent_ok {
-        println!(
+        out_line!(
+            russian(),
+            "Kimi Code MCP (.kimi-code/mcp.json) uses the zam mcp stdio proxy. Kimi loads project settings only after you trust the project. In a project you trust, start kimi there and select “Trust and continue” (or KIMI_CODE_TRUST_WORKSPACE=1). Otherwise memory is available only through hooks and zam.",
             "MCP Kimi Code (.kimi-code/mcp.json) — stdio-прокси zam mcp; Kimi берёт файл проекта \
              только после доверия проекту: запустите kimi в каталоге проекта и выберите «Trust \
              and continue» (или KIMI_CODE_TRUST_WORKSPACE=1). Без доверия MCP памяти нет — память \
@@ -1663,7 +1776,9 @@ pub fn run(o: Opts) -> Result<(), CliError> {
     // пишется: они бывают общими для машин) — без него в PATH ни то, ни другое не заработает
     let uses_zam = agent_ok && ((!o.no_mcp && (claude || codex || o.agent.kimi())) || !o.no_hooks);
     if uses_zam && !in_path(std::env::var_os("PATH").as_deref()) {
-        eprintln!(
+        err_line!(
+            russian(),
+            "Warning: zam is missing from PATH. The agent cannot run hooks or zam mcp. Add the zam directory to PATH and restart the agent.",
             "предупреждение: zam не найден в PATH — агент не запустит хуки и zam mcp. Добавьте \
              каталог zam в PATH и перезапустите агента."
         );
@@ -1671,14 +1786,22 @@ pub fn run(o: Opts) -> Result<(), CliError> {
     // MCP Codex (M8.10 §17.4): в `.codex/config.toml` проекта; уже в файле пользователя — не
     // пишется
     if !o.no_mcp && codex && codex_mcp_user {
-        println!("MCP Codex уже в ~/.codex/config.toml");
+        out_line!(
+            russian(),
+            "Codex MCP is already configured in ~/.codex/config.toml",
+            "MCP Codex уже в ~/.codex/config.toml"
+        );
     } else if let Some(why) = codex_mcp_skip.as_deref().filter(|_| !o.no_mcp && codex) {
-        eprintln!(
+        err_line!(
+            russian(),
+            "Warning: Codex MCP is disconnected. {why}. Fix the file and rerun zam init --agent codex",
             "предупреждение: MCP Codex не подключён — {why}; поправьте файл и повторите zam init \
              --agent codex"
         );
     } else if !o.no_mcp && codex && agent_ok {
-        println!(
+        out_line!(
+            russian(),
+            "Codex MCP (.codex/config.toml) uses the zam mcp stdio proxy. Codex loads the project file only in trusted projects. Restart the agent.",
             "MCP Codex (.codex/config.toml) — stdio-прокси zam mcp; Codex читает файл проекта \
              только в доверенном проекте. Перезапустите агента."
         );
@@ -1689,13 +1812,17 @@ pub fn run(o: Opts) -> Result<(), CliError> {
         let codex_dir = codex_mcp::codex_home(&home);
         match codex_mcp::trust(&codex_dir, &root) {
             codex_mcp::Trust::Trusted => {}
-            codex_mcp::Trust::Untrusted => eprintln!(
+            codex_mcp::Trust::Untrusted => err_line!(
+                russian(),
+                "Warning: Codex marks this project as untrusted (trust_level = \"untrusted\" in {}). It will skip hooks and memory MCP in the project's .codex/ directory. If you trust this project, set the value to \"trusted\" and restart Codex.",
                 "предупреждение: Codex: проект отмечен недоверенным (trust_level = \"untrusted\" \
                  в {}) — хуки и MCP памяти из .codex/ проекта Codex не загрузит. Смените на \
                  \"trusted\" и перезапустите Codex.",
                 codex_dir.join("config.toml").display()
             ),
-            codex_mcp::Trust::Unknown => eprintln!(
+            codex_mcp::Trust::Unknown => err_line!(
+                russian(),
+                "Warning: Codex does not yet trust project {}. Hooks and memory MCP in .codex/ will be skipped. Using only zam commands costs more. If you trust the project, run codex there and confirm trust (or use codex exec --trust).",
                 "предупреждение: Codex ещё не доверяет проекту {} — хуки и MCP памяти из .codex/ \
                  проекта он не загрузит, а память через одни команды zam дороже. Запустите codex \
                  в каталоге проекта и подтвердите доверие (или codex exec --trust).",
@@ -1706,17 +1833,25 @@ pub fn run(o: Opts) -> Result<(), CliError> {
     // встроенная память агентов (M8.7 §7.2): перенос, выключение, советы
     if let Some(m) = &memory_out {
         if !m.lines.is_empty() {
-            println!("Встроенная память агентов:");
+            out_line!(
+                russian(),
+                "Built-in agent memory",
+                "Встроенная память агентов:"
+            );
             for l in &m.lines {
                 println!("  {l}");
             }
         }
         for w in &m.warnings {
-            eprintln!("предупреждение: {w}");
+            err_line!(russian(), "Warning: {w}", "предупреждение: {w}");
         }
     }
     super::proxy::print_lines(&proxy_lines);
-    println!("Посредник памяти: {proxy_state}");
+    out_line!(
+        russian(),
+        "Memory proxy: {proxy_state}",
+        "Посредник памяти: {proxy_state}"
+    );
     if let Some(e) = proxy_err {
         return Err(e);
     }
@@ -1735,17 +1870,25 @@ fn print_compact(
 ) {
     if o.agent.claude() {
         if agent_ok {
-            println!(
+            out_line!(
+                russian(),
+                "Claude Code compression threshold: {} = {n} in .claude/settings.json.",
                 "Порог сжатия Claude Code: {} = {n} в .claude/settings.json.",
                 compact::CLAUDE_KEY
             );
         } else {
-            println!("Порог сжатия Claude Code не записан: повторите с --yes.");
+            out_line!(
+                russian(),
+                "Skipped the Claude Code compression threshold. Retry with --yes.",
+                "Порог сжатия Claude Code не записан: повторите с --yes."
+            );
         }
     }
     if o.agent.codex() {
         if agent_ok {
-            println!(
+            out_line!(
+                russian(),
+                "Codex compression threshold: {} = {n}, {} = {} %, {} in .codex/config.toml (Codex loads it in trusted projects).",
                 "Порог сжатия Codex: {} = {n}, {} = {} %, {} — в .codex/config.toml (Codex читает \
                  его в доверенном проекте).",
                 compact::CODEX_LIMIT_KEY,
@@ -1754,30 +1897,42 @@ fn print_compact(
                 compact::CODEX_PROMPT_KEY
             );
             if codex_prompt_custom {
-                println!(
+                out_line!(
+                    russian(),
+                    "Kept the custom compact_prompt. To use the zam prompt, remove this key and retry.",
                     "compact_prompt — свой текст, оставлен; чтобы поставить текст zam, удалите \
                      ключ и повторите"
                 );
             }
         } else {
-            println!("Порог сжатия Codex не записан: повторите с --yes.");
+            out_line!(
+                russian(),
+                "Skipped the Codex compression threshold. Retry with --yes.",
+                "Порог сжатия Codex не записан: повторите с --yes."
+            );
         }
     }
     if let Some(k) = kimi_cfg.as_ref().filter(|k| k.compact.is_some()) {
         let alias = k.alias.as_deref().unwrap_or("?");
         match (kimi_asked, kimi_ok) {
-            (false, _) => println!(
+            (false, _) => out_line!(
+                russian(),
+                "The Kimi Code compression threshold ({} = {n}, model {alias}) in {} is up to date.",
                 "Порог сжатия Kimi Code ({} = {n}, модель {alias}) в {} актуален.",
                 compact::KIMI_KEY,
                 k.path.display()
             ),
-            (true, true) => println!(
+            (true, true) => out_line!(
+                russian(),
+                "Kimi Code compression threshold: {} = {n} for model {alias} in {}. This applies to all your projects.",
                 "Порог сжатия Kimi Code: {} = {n} у модели {alias} в {} — общий для всех \
                  проектов пользователя.",
                 compact::KIMI_KEY,
                 k.path.display()
             ),
-            (true, false) => println!(
+            (true, false) => out_line!(
+                russian(),
+                "Skipped the Kimi Code compression threshold. Changing this shared file requires your consent. Retry with --yes.",
                 "Порог сжатия Kimi Code не записан (нужно согласие: файл общий для всех проектов) \
                  — повторите с --yes."
             ),

@@ -14,6 +14,8 @@ export default defineConfig({
   timeout: 60_000,
   use: {
     channel: 'msedge',
+    storageState: `${tmp}guest-state.json`,
+    launchOptions: { args: process.env.E2E_CPU ? ['--disable-gpu'] : [] },
     headless: true,
     trace: 'retain-on-failure',
   },

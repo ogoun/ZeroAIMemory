@@ -112,34 +112,21 @@
 
 {#if !ready}
   <p class="muted boot" role="status">{unreachable ? UNREACHABLE_TEXT : 'Загрузка…'}</p>
-{:else if session?.must_change_password}
-  <main class="login-page">
-    <div class="forced">
-      <Account me={session} forced onchanged={refresh} onexpired={() => (session = null)} />
-      <p><button type="button" onclick={onLogout}>Выйти</button></p>
-    </div>
-  </main>
-{:else if session}
+{:else if session && !session.must_change_password}
   <Shell me={session} onlogout={onLogout} onexpired={() => (expired ??= EXPIRED_TEXT)} />
   {#if expired}
     <Login onLogin={onRelogin} {expired} user={session.login} />
   {/if}
 {:else}
   <main class="login-page">
-    <Login {onLogin} notice={loggedOut ? LOGGED_OUT_TEXT : ''} />
+    <zero-appearance class="guest"></zero-appearance>
+    {#if session}
+      <div class="forced">
+        <Account me={session} forced onchanged={refresh} onexpired={() => (session = null)} />
+        <p><button type="button" onclick={onLogout}>Выйти</button></p>
+      </div>
+    {:else}
+      <Login {onLogin} notice={loggedOut ? LOGGED_OUT_TEXT : ''} />
+    {/if}
   </main>
 {/if}
-
-<style>
-  .boot {
-    text-align: center;
-    margin-top: 20vh;
-  }
-  .login-page {
-    padding: 24px 16px;
-  }
-  .forced {
-    max-width: 420px;
-    margin: 10vh auto 0;
-  }
-</style>

@@ -40,7 +40,9 @@ use serde_json::{Value, json};
 use super::super::init::{read_opt, write_project_file};
 use super::super::{Ctx, has_feature, insight};
 use super::{Env, Found, Item, Skipped};
+use crate::cli_help::russian;
 use crate::client::{CliError, EXIT_UNREACHABLE, MCP_RECV_RESPONSE, read_json};
+use crate::cmd::copy;
 
 /// Ожидание ответа проверки похожих: как у долгих инструментов MCP (решение владельца «сроки —
 /// предел, результат не терять», i:01M8ZW5RVWEVZBBY0QA6J3FWZD; замер: 64–73 с на файл памяти).
@@ -319,8 +321,14 @@ impl Check {
     /// Строка итога о проверке (одна на перенос).
     pub fn line(self) -> Option<&'static str> {
         match self {
-            Check::Unsupported => Some(OLD_SERVER),
-            Check::Degraded => Some(DEGRADED),
+            Check::Unsupported => Some(copy(
+                "Upgrade zam-server to 0.0.28 or later for similarity checks. Duplicates were checked against the import registry and on write only.",
+                OLD_SERVER,
+            )),
+            Check::Degraded => Some(copy(
+                "Similarity checks used titles and words because no embedding model was available. They may miss paraphrases.",
+                DEGRADED,
+            )),
             _ => None,
         }
     }
@@ -642,19 +650,24 @@ fn link(id: &str) -> String {
 /// Вид insight для человека.
 fn insight_word(kind: Option<&str>) -> &'static str {
     match kind {
-        Some("decision") => "решение",
-        Some("gotcha") => "ловушка",
-        Some("discovery") => "находка",
-        Some("experiment") => "эксперимент",
-        Some("failure") => "неудача",
-        Some("pattern") => "приём",
-        _ => "запись",
+        Some("decision") => copy("decision", "решение"),
+        Some("gotcha") => copy("gotcha", "ловушка"),
+        Some("discovery") => copy("discovery", "находка"),
+        Some("experiment") => copy("experiment", "эксперимент"),
+        Some("failure") => copy("failure", "неудача"),
+        Some("pattern") => copy("pattern", "приём"),
+        _ => copy("entry", "запись"),
     }
 }
 
 /// Число с запятой: `0,83`.
 fn num(s: f64) -> String {
-    format!("{s:.2}").replace('.', ",")
+    let text = format!("{s:.2}");
+    if russian() {
+        text.replace('.', ",")
+    } else {
+        text
+    }
 }
 
 /// Почему кандидат похож — по признаку-причине сервера (`reason`) и его числу.
@@ -662,29 +675,49 @@ fn score_text(c: &Value) -> String {
     let s = c["score"].as_f64();
     let unit = c["features"]["unit_text"].as_str().unwrap_or("");
     match (c["reason"].as_str(), s) {
-        (Some("title"), _) | (_, None) => "тот же заголовок".into(),
+        (Some("title"), _) | (_, None) => copy("same title", "тот же заголовок").into(),
         (Some("unit"), Some(s)) => {
             let u = super::files::cut(unit, UNIT_SHOWN);
-            format!("сходство с пунктом «{u}» {}", num(s))
+            localized!(
+                russian(),
+                "similarity to “{u}” {}",
+                "сходство с пунктом «{u}» {}",
+                num(s)
+            )
         }
-        (Some("jaccard"), Some(s)) => format!("почти дословно, общих фраз {:.0} %", s * 100.0),
-        (Some("rerank"), Some(s)) => format!("оценка кросс-энкодера {}", num(s)),
-        (Some("words"), Some(s)) => format!("общие ключевые слова {:.0} %", s * 100.0),
-        (_, Some(s)) => format!("сходство {}", num(s)),
+        (Some("jaccard"), Some(s)) => localized!(
+            russian(),
+            "near match, {:.0}% shared phrases",
+            "почти дословно, общих фраз {:.0} %",
+            s * 100.0
+        ),
+        (Some("rerank"), Some(s)) => localized!(
+            russian(),
+            "cross-encoder score {}",
+            "оценка кросс-энкодера {}",
+            num(s)
+        ),
+        (Some("words"), Some(s)) => localized!(
+            russian(),
+            "{:.0}% shared keywords",
+            "общие ключевые слова {:.0} %",
+            s * 100.0
+        ),
+        (_, Some(s)) => localized!(russian(), "similarity {}", "сходство {}", num(s)),
     }
 }
 
 /// Кандидат проверки похожих одной строкой: что это и где, заголовок, сходство, ссылка.
 pub fn candidate_line(c: &Value) -> String {
     let place = match c["space"].as_str() {
-        Some("knowledge") => "в Knowledge",
-        _ => "в решении",
+        Some("knowledge") => copy("in Knowledge", "в Knowledge"),
+        _ => copy("in solution", "в решении"),
     };
     let title = c["title"].as_str().unwrap_or("");
     let path = c["path"].as_str().unwrap_or("");
     let what = match c["kind"].as_str() {
-        Some("rule") => format!("правило Rules/{path}"),
-        Some("note") => format!("заметка {path} {place}"),
+        Some("rule") => localized!(russian(), "rule Rules/{path}", "правило Rules/{path}"),
+        Some("note") => localized!(russian(), "note {path} {place}", "заметка {path} {place}"),
         _ => format!("{} {place}", insight_word(c["insight_kind"].as_str())),
     };
     let r = c["ref"].as_str().unwrap_or("");
@@ -696,7 +729,9 @@ fn written_anyway(out: &mut Vec<String>, d: &Done) {
     if d.similar.is_empty() {
         return;
     }
-    out.push(format!(
+    out.push(localized!(
+        russian(),
+        "      similar entries ({}) included with --include-similar",
         "      похожее ({}), переносится по --include-similar:",
         d.similar.len()
     ));
@@ -710,11 +745,13 @@ fn written_anyway(out: &mut Vec<String>, d: &Done) {
 /// Итог переноса одного агента (строки для stdout); `dry_run` — план.
 pub fn lines(r: &AgentResult, dry_run: bool) -> Vec<String> {
     let (verb, n) = if dry_run {
-        ("будет перенесено", r.planned.len())
+        (copy("Planned", "будет перенесено"), r.planned.len())
     } else {
-        ("перенесено", r.moved.len())
+        (copy("Imported", "перенесено"), r.moved.len())
     };
-    let mut out = vec![format!(
+    let mut out = vec![localized!(
+        russian(),
+        "Built-in memory for {} ({}). {verb} {n}, possible duplicates {}, duplicates {}, skipped {}, errors {}.",
         "Встроенная память {} ({}): {verb} {n}, возможных дублей {}, дублей {}, пропущено {}, \
          ошибок {}.",
         r.title,
@@ -729,7 +766,7 @@ pub fn lines(r: &AgentResult, dry_run: bool) -> Vec<String> {
             let place = if d.global {
                 "Knowledge"
             } else {
-                "решение"
+                copy("solution", "решение")
             };
             out.push(format!(
                 "  + «{}» → insight {kind}, {place} ← {}",
@@ -740,7 +777,9 @@ pub fn lines(r: &AgentResult, dry_run: bool) -> Vec<String> {
     } else {
         for d in &r.moved {
             let place = if d.global { ", Knowledge" } else { "" };
-            out.push(format!(
+            out.push(localized!(
+                russian(),
+                "  imported {} “{}”{place} ← {}",
                 "  перенесено: {} «{}»{place} ← {}",
                 link(&d.id),
                 d.title,
@@ -750,9 +789,12 @@ pub fn lines(r: &AgentResult, dry_run: bool) -> Vec<String> {
         }
     }
     for d in &r.similar {
-        out.push(format!(
+        out.push(localized!(
+            russian(),
+            "  possible duplicate “{}” ← {} resembles",
             "  возможный дубль: «{}» ← {} — похоже на:",
-            d.title, d.source
+            d.title,
+            d.source
         ));
         out.extend(
             d.similar
@@ -762,10 +804,12 @@ pub fn lines(r: &AgentResult, dry_run: bool) -> Vec<String> {
     }
     for (d, by) in &r.dups {
         let by = match by {
-            DupBy::Registry => "уже перенесено",
-            DupBy::Server => "похожая запись уже есть",
+            DupBy::Registry => copy("already imported", "уже перенесено"),
+            DupBy::Server => copy("similar entry already exists", "похожая запись уже есть"),
         };
-        out.push(format!(
+        out.push(localized!(
+            russian(),
+            "  duplicate “{}” ← {} — {by} {}",
             "  дубль: «{}» ← {} — {by}: {}",
             d.title,
             d.source,
@@ -773,13 +817,21 @@ pub fn lines(r: &AgentResult, dry_run: bool) -> Vec<String> {
         ));
     }
     for (src, why) in &r.skipped {
-        out.push(format!("  пропущено: {src} — {why}"));
+        out.push(localized!(
+            russian(),
+            "  skipped {src} — {why}",
+            "  пропущено: {src} — {why}"
+        ));
     }
     for (src, why, _) in &r.errors {
-        out.push(format!("  ошибка: {src} — {why}"));
+        out.push(localized!(
+            russian(),
+            "  error {src} — {why}",
+            "  ошибка: {src} — {why}"
+        ));
     }
     if !r.similar.is_empty() {
-        out.push(format!("  {HINT}"));
+        out.push(format!("  {}", copy("Possible duplicates were skipped. Compare the matches first. To import them anyway, run zam agent-memory import --include-similar.", HINT)));
     }
     out
 }

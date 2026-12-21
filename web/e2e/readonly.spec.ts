@@ -16,7 +16,7 @@ import { fileURLToPath } from 'node:url';
 import { loginChangingPassword } from './login';
 import { pageCtx, userSession } from './mobile-pages';
 import { TIDY_RETRACT, tidyRetractCard } from './seed-internal';
-import { ADMIN_STATE } from './session';
+import { ADMIN_STATE, GUEST_STATE } from './session';
 import { VIEWPORTS, noHorizontalScroll, touch } from './viewports';
 
 const env = (k: string) => {
@@ -112,7 +112,7 @@ async function participant(browser: Browser, page: Page, guid: string, access: '
   const pass = ['e2e', 'readonly', 'pass', '1'].join('-');
   const pass2 = ['e2e', 'readonly', 'pass', '2'].join('-');
   const u = await admin<{ user: { id: string }; token: { plaintext: string } }>('POST', 'admin/users', { name });
-  const ctx = await browser.newContext({ storageState: { cookies: [], origins: [] } });
+  const ctx = await browser.newContext({ storageState: GUEST_STATE });
   const req = await ctx.request.post(`${base()}api/v1/solutions`, {
     headers: { Authorization: `Bearer ${u.token.plaintext}` },
     data: { agent_solution_id: guid, name: SOLUTION },

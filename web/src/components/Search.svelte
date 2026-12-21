@@ -444,13 +444,12 @@
     font-size: 12px;
   }
   /* телефон: поиск во весь экран, результаты прокручиваются внутри */
-  @media (max-width: 719px) {
+  @media (max-width: 719px), (pointer: coarse) and (max-height: 540px) {
     :global(.dialog.search) {
-      inset: 0;
+      inset: var(--visual-top, 0px) 0 auto;
       transform: none;
       width: 100%;
-      height: 100vh;
-      height: 100dvh;
+      height: var(--app-h);
       max-height: none;
       display: flex;
       flex-direction: column;
@@ -464,10 +463,23 @@
       display: inline-grid;
       place-items: center;
     }
+    .qrow {
+      flex: none;
+    }
+    .hint {
+      display: none;
+    }
+    .notices, .error {
+      max-height: calc(var(--app-h) * 0.25);
+      overflow: auto;
+      overflow-wrap: anywhere;
+    }
     .results {
       flex: 1;
       min-height: 0;
       max-height: none;
+      overscroll-behavior: contain;
+      overflow-wrap: anywhere;
     }
   }
 </style>
