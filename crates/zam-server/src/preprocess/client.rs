@@ -169,6 +169,13 @@ impl<'a> WorksModel<'a> {
         self.p.route.external
     }
 
+    /// Interactive memory search returns Markdown instead of the planner's JSON.
+    pub(crate) fn for_dialog(mut self) -> Self {
+        self.p.conn.body_extra.remove("response_format");
+        self.p.conn.max_tokens = self.p.conn.max_tokens.min(1600);
+        self
+    }
+
     fn update(&self, f: impl FnOnce(&mut Stats)) {
         f(&mut self.stats.lock().unwrap_or_else(|e| e.into_inner()));
     }

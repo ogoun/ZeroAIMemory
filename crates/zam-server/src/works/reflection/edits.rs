@@ -272,6 +272,14 @@ pub fn rule_draft(source: &str) -> Option<Plan> {
     (!edits.is_empty()).then_some(Plan { edits })
 }
 
+/// Never let a model paraphrase unique claims, instructions, or code when
+/// compacting a journal entry. Check the original again when the user applies it.
+pub(crate) fn valid_compaction(source: &str, text: &str) -> bool {
+    safe_source(source)
+        && safe_source(text)
+        && zam_store::tidy::compact_prose(source).as_deref() == Some(text.trim())
+}
+
 pub fn safe_source(source: &str) -> bool {
     !source.trim().is_empty()
         && source.len() <= MAX

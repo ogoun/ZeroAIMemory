@@ -105,6 +105,61 @@ async fn finds_note_and_reports_degraded() {
 }
 
 #[tokio::test]
+async fn dialog_root_includes_human_and_all_projects_but_project_is_isolated() {
+    let a = api("dialog-scope", |_| {}).await;
+    corpus(&a).await;
+    let other = zam_core::SolutionGuid::new_v7().to_string();
+    let r = a
+        .t(
+            Method::POST,
+            "/api/v1/solutions",
+            Some(json!({"id":other,"name":"Other"})),
+        )
+        .await;
+    assert!(r.status.is_success(), "{}", r.text());
+    a.note(&other, "Other", "Скрипты второго проекта").await;
+    let path = "/api/v1/search/dialog";
+    let q = json!({"query":"скрипты"});
+    let r = a.adm(Method::POST, path, Some(q.clone()), None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let j = r.json();
+    assert_eq!(j["model"], "links");
+    assert!(j["answer_html"].is_null());
+    for expected in [
+        "Правила",
+        "Сборка",
+        "Дневник",
+        "Инструменты/Bash скрипты",
+        "Other",
+    ] {
+        assert!(paths(&j).iter().any(|p| p == expected), "{expected}: {j}");
+    }
+    let scoped = a
+        .adm(
+            Method::POST,
+            path,
+            Some(json!({"query":"скрипты","solution": GUID})),
+            None,
+        )
+        .await;
+    assert_eq!(paths(&scoped.json()), ["Сборка"]);
+    for invalid in [
+        json!({"query":" "}),
+        json!({"query":"скрипты","solution":"human"}),
+        json!({"query":"скрипты","sources":["injected"]}),
+    ] {
+        assert_eq!(
+            a.adm(Method::POST, path, Some(invalid), None).await.status,
+            StatusCode::BAD_REQUEST
+        );
+    }
+    assert_eq!(
+        a.t(Method::POST, path, Some(q)).await.status,
+        StatusCode::FORBIDDEN
+    );
+}
+
+#[tokio::test]
 async fn human_only_for_admin_with_include_human() {
     let a = api("search-human", |_| {}).await;
     corpus(&a).await;

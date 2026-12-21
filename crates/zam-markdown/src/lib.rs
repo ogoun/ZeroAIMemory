@@ -12,7 +12,7 @@ mod chunk;
 mod code;
 mod doc;
 mod frontmatter;
-pub use zero_markdown::highlight;
+pub use zero_markdown::{chat, highlight};
 mod levels;
 pub use zero_markdown::options;
 mod patch;

@@ -1163,6 +1163,72 @@ async fn tidy_apply_merge_with_text() {
     assert_eq!(n2.certainty, Some(zam_store::Certainty::Axiom));
 }
 
+#[tokio::test]
+async fn tidy_dialog_compact_preserves_trigger_and_refuses_fact_changes() {
+    let _g = SERIAL.lock().await;
+    let a = server("compact", |_| {}).await;
+    let sentence = "Check that the build cache has been cleared.";
+    let compact = format!("{sentence} Never remove version 42.");
+    let body = format!("{sentence} {compact}");
+    let tr = json!([{"type":"keyword","pattern":"cache"}]);
+    let x = insight(&a, "Cache", json!({"body":body,"triggers":tr})).await;
+    night(&a, 0).await;
+    let items = last_items(&a).await;
+    let item = find(&items, &[&x]).unwrap();
+    assert_eq!(item.kind, "repetition");
+    do_work(
+        &a,
+        json!([{"n":item.n,"op":"compact","target":x,"text":compact,"reason":REASON}]),
+    )
+    .await;
+    let card = card_of(&a, &x).await;
+    let id = card["id"].as_str().unwrap();
+    let changed = accept(&a, id, Some(json!({"text":compact.replace("42","43")}))).await;
+    ok(&changed, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(entry(&a, &x).await.body, body);
+    ok(&accept(&a, id, None).await, StatusCode::OK);
+    let after = entry(&a, &x).await;
+    assert_eq!(after.body, compact);
+    assert_eq!(after.rev, 2);
+    assert_eq!(
+        zam_store::entry_triggers(&db(&a).await, after.id)
+            .await
+            .unwrap()[0]
+            .pattern,
+        "cache"
+    );
+}
+
+#[tokio::test]
+async fn tidy_identical_without_embeddings_preserves_both_trigger_sets() {
+    let _g = SERIAL.lock().await;
+    let a = server("identical", |_| {}).await;
+    let text = "Regenerate the manifest before packaging.";
+    let extra = |word: &str| json!({"body":text,"triggers":[{"type":"keyword","pattern":"shared"},{"type":"keyword","pattern":word}]});
+    let x = insight(&a, "Manifest", extra("packaging")).await;
+    let y = insight(&a, "Package", extra("regenerate")).await;
+    insight(&a, "Different scope", json!({"body":text,"area":"another"})).await;
+    night(&a, 0).await;
+    let items = last_items(&a).await;
+    assert_eq!(items.len(), 1);
+    let n = find(&items, &[&x, &y]).unwrap().n;
+    do_work(
+        &a,
+        json!([{"n":n,"op":"merge","keep":x,"drop":y,"text":text,"reason":REASON}]),
+    )
+    .await;
+    let card = card_of(&a, &x).await;
+    let accepted = accept(&a, card["id"].as_str().unwrap(), None).await;
+    ok(&accepted, StatusCode::OK);
+    let result = entry(&a, accepted.json()["result"].as_str().unwrap()).await;
+    let triggers = zam_store::entry_triggers(&db(&a).await, result.id)
+        .await
+        .unwrap();
+    let mut patterns: Vec<_> = triggers.iter().map(|t| t.pattern.as_str()).collect();
+    patterns.sort();
+    assert_eq!(patterns, ["packaging", "regenerate", "shared"]);
+}
+
 /// §8.7 п. 3: `merge` без текста — `drop` отзывается «дубль i:<keep>», `keep` не меняется.
 #[tokio::test]
 async fn tidy_apply_merge_without_text() {

@@ -1409,9 +1409,9 @@ async fn accept_tidy(
         ));
     }
     let text = text.map(|t| t.trim().to_string());
-    if text.is_some() && !matches!(kind, Op::Merge | Op::Append) {
+    if text.is_some() && !matches!(kind, Op::Merge | Op::Append | Op::Compact) {
         return Err(ApiError::BadRequest(
-            "text — правка текста у merge и append".into(),
+            "text — правка текста у merge, append или compact".into(),
         ));
     }
     if let Some(t) = &text {
@@ -1463,11 +1463,17 @@ async fn accept_tidy(
                             ApiError::Internal(format!("предложение o:{}: {drop}", x.id))
                         })?)
                         .await?;
-                        let triggers: Vec<Value> = zam_store::entry_triggers(db, k.id)
-                            .await?
-                            .into_iter()
-                            .map(|t| json!({"type": t.kind, "pattern": t.pattern, "tools": t.tools}))
-                            .collect();
+                        // Validate the union as a whole via supersede. Exceeding the
+                        // limit must leave both originals active, never truncate it.
+                        let mut triggers = Vec::new();
+                        for id in [k.id, d.id] {
+                            for t in zam_store::entry_triggers(db, id).await? {
+                                let value = json!({"type": t.kind, "pattern": t.pattern, "tools": t.tools});
+                                if !triggers.contains(&value) {
+                                    triggers.push(value);
+                                }
+                            }
+                        }
                         let mut req = json!({
                             "title": k.title, "body": body, "data": k.data, "tags": k.tags,
                             "area": k.area, "triggers": triggers, "message": o.message,
@@ -1507,6 +1513,11 @@ async fn accept_tidy(
             Op::Triggers => {
                 let fields = json!({"triggers": op["triggers"]});
                 o.patch(&target, rev(&target)?, &reason, fields).await?;
+                target
+            }
+            Op::Compact => {
+                let body = text.clone().unwrap_or_else(|| field("text"));
+                o.patch(&target, rev(&target)?, &reason, json!({"body": body})).await?;
                 target
             }
             Op::Append => {

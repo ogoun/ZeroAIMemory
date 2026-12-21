@@ -42,6 +42,24 @@ The web interface defaults to English and follows your system theme. Select **EN
 
 On phones, tap **☰** to open the tree and select a note. For notes with three or more headings, tap **Contents** to jump to a section. In portrait view it stays at the top as you scroll. Search results scroll above the on-screen keyboard.
 
+## Search memory
+
+Choose **Search** at the top of the tree to ask about all your projects and sections,
+including Human, Knowledge, Rules and accessible Team materials. Use the first item
+inside a project to limit results to that project. Enter submits, Shift+Enter inserts
+a line break and Esc closes the dialog. Each question is searched independently.
+
+Search uses the agent's prompt retrieval path. It returns up to 12 sources. Open any
+link to check the original. If an eligible local model is available, the dialog also
+shows a Markdown answer based on the excerpts. When the model is unavailable the
+links still work. This dialog does not grant agents access to Human.
+
+Scheduled reflection reviews notes and rules. Nightly cleanup separately proposes
+changes to insights (including gotchas and failures) and terms. It finds exact
+duplicates even without embeddings. Review a proposed merge or removal of repeated
+sentences in **Proposals**. Inspect the sources and triggers before applying it.
+Journal changes require approval. Tasks, questions and reports remain searchable records.
+
 ## Connect an agent
 
 Open the agent connection page in the web interface. Choose an agent, issue a dedicated token with the access it needs and install the client using the generated instructions. Keep tokens out of the project, chat and shared terminal logs.
