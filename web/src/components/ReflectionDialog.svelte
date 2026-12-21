@@ -8,7 +8,7 @@
   type Schedule = { mode: Mode; period_days: number; iterations: number; token_id: string | null };
   type Status = { schedule: Schedule; next_at: string; last_at: string | null;
     outcome: string; running: boolean; awaiting_review: boolean; completed?: number };
-  type State = { status: Status | null; rule: boolean; allowed: boolean; rev: number; audit?: Audit };
+  type State = { status: Status | null; rule: boolean; allowed: boolean; untrusted?: boolean; rev: number; audit?: Audit };
   const related = { conflict: 'Сверить ограничения', duplicate: 'Точный повтор', similar: 'Похожее правило' };
   type Audit = { count: number; tokens: number; heavy: boolean; duplicates: number; merges: number;
     matches: { id: string; space: string; kind: keyof typeof related }[];
@@ -102,7 +102,9 @@
       </div>
     </section>
   {/if}
-  {#if info?.rule}
+  {#if info?.untrusted}
+    <p>Саморефлексия недоступна для заметок с меткой tainted. Заметку можно найти и прочитать вручную.</p>
+  {:else if info?.rule}
     <p>Можно объединить соседние одинаковые абзацы и точные повторы в простом списке. Область действия остаётся прежней.</p>
     {#if audit}
       <section>

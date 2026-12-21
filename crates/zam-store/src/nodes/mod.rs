@@ -205,6 +205,21 @@ pub struct Node {
     pub verified_at: Option<String>,
 }
 
+impl Node {
+    /// Imported content is searchable, but cannot be used for automatic consolidation.
+    pub fn marked_untrusted(&self) -> bool {
+        self.frontmatter
+            .as_ref()
+            .and_then(|fm| fm.get("tags"))
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|tags| {
+                tags.iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .any(|tag| tag.eq_ignore_ascii_case("tainted"))
+            })
+    }
+}
+
 /// Новая заметка.
 #[derive(Debug, Clone)]
 pub struct NewNote {

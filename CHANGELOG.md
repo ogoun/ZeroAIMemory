@@ -5,6 +5,20 @@
 
 ## [Unreleased]
 
+## [0.0.44] - 2026-12-21
+
+### English
+
+- Reflection skips notes tagged `tainted`, including imported text awaiting review. Searches still find these notes. The web interface explains why reflection is unavailable. Jobs started before a note was marked can no longer overwrite it.
+- Rule checks read the revision they inspected, even if a rule changes while the check is running.
+- The [documentation index](https://github.com/ogoun/ZeroAIMemory/blob/v0.0.44/docs/README.md) links to the English and Russian guides. Upgrading from 0.0.43 requires no database migration.
+
+### Русский
+
+- Саморефлексия пропускает заметки с меткой `tainted`, в том числе импортированные материалы до проверки. Они остаются доступны для поиска и чтения. Интерфейс объясняет ограничение. Если метку добавили во время обработки, её результат не перезапишет заметку.
+- Проверка правил читает выбранную ревизию, даже если правило изменилось во время проверки.
+- В [оглавлении документации](https://github.com/ogoun/ZeroAIMemory/blob/v0.0.44/docs/README.md) есть ссылки на русские и английские руководства. При обновлении с 0.0.43 миграция базы не требуется.
+
 ## [0.0.43] - 2026-12-21
 
 ### English

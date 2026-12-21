@@ -85,7 +85,8 @@ async fn owner(st: &AppState, p: &Principal, h: &HeaderMap, request: Request) ->
         return Err(ApiError::NotFound);
     }
     let rule = reflection::rule(s.space.kind, &s.node.path);
-    let allowed = reflection::allowed(st, rule).await?;
+    let untrusted = s.node.marked_untrusted();
+    let allowed = !untrusted && reflection::allowed(st, rule).await?;
     match request {
         Request::Status { .. } => {}
         Request::Disable { rev, .. } => jobs::set(&s.db, id, s.space.id, rev, None).await?,
@@ -135,13 +136,14 @@ async fn owner(st: &AppState, p: &Principal, h: &HeaderMap, request: Request) ->
         }
         _ => return Err(invalid()),
     }
-    let audit = if rule && matches!(request, Request::Status { .. }) {
+    let audit = if rule && !untrusted && matches!(request, Request::Status { .. }) {
         Some(reflection::audit::owner_report(st, &s).await?)
     } else {
         None
     };
     Ok(
-        json!({"status":jobs::get(&s.db,id).await?,"rev":s.node.current_rev,"rule":rule,"allowed":allowed,"audit":audit}),
+        json!({"status":jobs::get(&s.db,id).await?,"rev":s.node.current_rev,"rule":rule,
+            "allowed":allowed,"untrusted":untrusted,"audit":audit}),
     )
 }
 

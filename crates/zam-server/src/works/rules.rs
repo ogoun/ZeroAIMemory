@@ -361,7 +361,7 @@ impl RuleTarget {
         };
         let mut out = Vec::with_capacity(nodes.len());
         for n in nodes {
-            match zam_store::node_content(db, n.id, None).await {
+            match zam_store::node_content(db, n.id, Some(n.current_rev)).await {
                 Ok((_, text)) => out.push((n, text)),
                 Err(StoreError::NotFound) => {}
                 Err(e) => return Err(e),

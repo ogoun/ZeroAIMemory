@@ -369,6 +369,7 @@
   "Админ": "Admin",
   "Администратор запретил отправку на этот адрес:": "The administrator blocked sending to this address:",
   "Администратор отключил запись правил агентами.": "The administrator has disabled rule writing by agents.",
+  "Саморефлексия недоступна для заметок с меткой tainted. Заметку можно найти и прочитать вручную.": "Self-reflection is unavailable for notes tagged tainted. You can still find and read the note manually.",
   "Администрирование": "Administration",
   "Адрес": "Address",
   "Адрес (ссылка)": "Address (link)",

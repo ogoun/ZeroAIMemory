@@ -1,12 +1,12 @@
 # ZeroAIMemory
 
-**English** · [Русский](README.ru.md)
+**English** · [Русский](README.ru.md) · [Documentation](docs/README.md)
 
 [![CI](https://github.com/ogoun/ZeroAIMemory/actions/workflows/ci.yml/badge.svg)](https://github.com/ogoun/ZeroAIMemory/actions/workflows/ci.yml)
 
 ZeroAIMemory is a self-hosted memory service for AI agents. It keeps decisions, tasks, project notes, code references and previous findings available across sessions. Agents retrieve what they need through tools and hooks. You can inspect and edit the same records in a browser.
 
-**Early development.** The API and storage format may change before 1.0. See the [releases](https://github.com/ogoun/ZeroAIMemory/releases), [changelog](CHANGELOG.md) and [project status](docs/status.md). The default branch and published packages may differ.
+**Early development.** The API and storage format may change before 1.0. See the [releases](https://github.com/ogoun/ZeroAIMemory/releases), [changelog](CHANGELOG.md) and [project status](docs/en/status.md). The default branch and published packages may differ.
 
 [Install](#install-the-server) · [Connect](#connect-an-agent) · [ZeroAgent](#zeroagent) · [Use memory](#work-with-memory) · [Maintenance](#maintenance) · [Reference](#reference)
 
@@ -34,7 +34,7 @@ Download a matching archive from [GitHub Releases](https://github.com/ogoun/Zero
 4. Start the server with `zam-server serve --config config.toml`. On the same machine, open [the local web interface](http://127.0.0.1:7700/). Use your configured URL if the host or port differs. Use HTTPS for remote connections.
 5. Sign in as `admin` and create a personal user under administration. Run `zam-server doctor --config config.toml` to check storage, migrations, indexes, models and backups.
 
-Use `zam-server service install` for a persistent Windows service or systemd unit. See the [installation guide](deploy/README-install.md) for service permissions, reverse proxy configuration, offline packages and recovery.
+Use `zam-server service install` for a persistent Windows service or systemd unit. See the [installation guide](docs/en/install.md) for service permissions, reverse proxy configuration, offline packages and recovery.
 
 ### Language and theme
 
@@ -129,7 +129,7 @@ To measure savings, compare complete runs on equivalent tasks, including retries
 
 ## Reference
 
-[Installation and operation](deploy/README-install.md) · [CLI, MCP and REST](docs/cli-reference.md) · [API compatibility](docs/api-compat.md) · [Context schema](docs/context-v2.schema.json) · [Features](docs/features.md) · [Architecture](docs/architecture.md) · [Build and test](docs/development.md)
+[Installation and operation](docs/en/install.md) · [CLI, MCP and REST](docs/en/cli-reference.md) · [API compatibility](docs/en/api-compat.md) · [Context schema](docs/context-v2.schema.json) · [Features](docs/en/features.md) · [Architecture](docs/en/architecture.md) · [Build and test](docs/en/development.md)
 
 ## License and third-party components
 

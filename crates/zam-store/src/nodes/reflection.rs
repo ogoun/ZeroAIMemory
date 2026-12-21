@@ -100,6 +100,9 @@ pub async fn set(db: &Db, id: Id, space: Id, rev: i64, setting: Option<Schedule>
         let node=eligible(c,id)?;
         if node.space_id!=space{return Err(StoreError::NotFound);}
         if node.current_rev!=rev{return Err(StoreError::StaleRevision{expected:rev,current:node.current_rev});}
+        if setting.is_some() && node.marked_untrusted() {
+            return Err(StoreError::BadInput("Саморефлексия недоступна для заметок с меткой tainted".into()));
+        }
         c.execute("DELETE FROM reflection_jobs WHERE node_id=?1",[id])?;
         if let Some(s)=setting{
             if !(1..=365).contains(&s.period_days) || !(1..=5).contains(&s.iterations)
@@ -159,6 +162,17 @@ pub async fn claim(db: &Db, id: Id, space: Option<Id>, token: Option<Id>) -> Res
         if space.is_some_and(|space| space != node.space_id) {
             return Ok(None);
         }
+        // Older schedules and notes retagged since scheduling must not reach
+        // either model. Discard any drafts and make room in the bounded due queue.
+        if node.marked_untrusted() {
+            let next = at
+                .checked_add(SignedDuration::from_hours(
+                    i64::from(s.schedule.period_days) * 24,
+                ))
+                .unwrap_or(at);
+            clear(c, id, "invalid", at, next)?;
+            return Ok(None);
+        }
         let (base, plan, working): (Option<i64>, Option<String>, Option<String>) = c.query_row(
             "SELECT base_rev,plan,working_plan FROM reflection_jobs
              WHERE node_id=?1 AND space_id=?2 AND path=?3",
@@ -201,6 +215,9 @@ pub async fn current(db: &Db, id: Id, lease: Id, token: Option<Id>) -> Result<Jo
             return Err(StoreError::NotFound);
         }
         let node = eligible(c, id)?;
+        if node.marked_untrusted() {
+            return Err(StoreError::NotFound);
+        }
         let plan = c
             .query_row(
                 "SELECT plan FROM reflection_jobs WHERE node_id=?1 AND lease=?2 AND space_id=?3
@@ -229,6 +246,9 @@ pub async fn checkpoint(db: &Db, id: Id, lease: Id, completed: u8, draft: String
     }
     db.write(move |c| {
         let node = eligible(c, id)?;
+        if node.marked_untrusted() {
+            return Err(StoreError::NotFound);
+        }
         let changed = c.execute(
             "UPDATE reflection_jobs SET completed=?3,working_plan=?4
              WHERE node_id=?1 AND lease=?2 AND lease_until>?5
@@ -290,6 +310,8 @@ pub async fn finish(
             clear(c,id,"stale",at,at)?;
             return Ok("stale");
         }
+        // Also cover leases issued before upgrading.
+        let decision=if node.marked_untrusted(){Decision::Invalid}else{decision};
         let outcome=match decision{
             Decision::Review(plan)=>{
                 if token.is_some() || s.schedule.mode!=Mode::Review || plan.len()>128*1024 || plan.is_empty(){
