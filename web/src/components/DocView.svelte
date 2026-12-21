@@ -37,7 +37,7 @@
   import { hydrateRendered } from '../lib/hydrate/render';
   import { anchorId, go, href, parse } from '../lib/router';
   import { onTabKey } from '../lib/tabs';
-  import { revealSelected } from '../lib/viewport.svelte';
+  import { revealSelected, viewport } from '../lib/viewport.svelte';
   import { READ_ONLY_LINE, readOnlyHint } from '../lib/spaceAccess';
   import { canWrite, rightIn, spaceIn, spaceRights } from '../lib/spaceAccess.svelte';
   import { hasFeature } from '../lib/features.svelte';
@@ -258,6 +258,11 @@
     e.preventDefault();
     const r = parse(raw);
     if (r.name === 'node' && r.user === user && r.node === node) {
+      const toc = a.closest<HTMLDetailsElement>('details.toc');
+      if (toc && viewport.current === 'phone') {
+        toc.open = false;
+        toc.querySelector('summary')?.focus({ preventScroll: true });
+      }
       // тот же документ: якорь в адресе и прокрутка, без перезагрузки
       jump(r.anchor);
     } else {
@@ -593,17 +598,6 @@
   .tabs-row .tabs + .edit {
     margin-left: auto;
   }
-  /* телефон: две кнопки («Экспорт…» и «Править») — строкой над вкладками, вкладкам — вся ширина
-     (иначе на 360 px видна одна вкладка); ширина — BP_TABLET (layout.ts) */
-  @media (max-width: 719px) {
-    .tabs-row:has(.edit + .edit) {
-      flex-wrap: wrap;
-    }
-    .tabs-row:has(.edit + .edit) .tabs {
-      order: 1;
-      flex: 1 1 100%;
-    }
-  }
   .tabs-row {
     display: flex;
     align-items: flex-end;
@@ -665,5 +659,72 @@
   }
   .toc a:hover {
     color: var(--accent);
+  }
+  @media (max-width: 719px) {
+    .docview {
+      overflow-wrap: anywhere;
+    }
+    .tabs-row {
+      flex-wrap: wrap;
+      margin-top: 8px;
+    }
+    .tabs-row .tabs {
+      order: 1;
+      flex: 1 1 100%;
+    }
+    .tabs-row .edit {
+      margin: 0;
+      padding: 4px 6px;
+      font-size: 13px;
+      flex: 1 1 auto;
+      max-width: 100%;
+    }
+    .tabs button {
+      padding: 6px;
+      font-size: 13px;
+      flex-grow: 1;
+    }
+    .doc-head, .render-warnings, .toc {
+      margin-bottom: 10px;
+    }
+    .render-warnings, .toc {
+      padding: 0 12px;
+    }
+    summary, .toc a {
+      min-height: 44px;
+      padding: 11px 0;
+      line-height: 22px;
+    }
+    .toc a {
+      display: block;
+    }
+    .toc li + li {
+      border-top: 1px solid var(--border);
+    }
+  }
+  /* The list floats over the note so expanding it keeps the reading position. */
+  @media screen and (max-width: 719px) and (min-height: 420px) {
+    .toc {
+      position: sticky;
+      top: var(--header-h);
+      z-index: 4;
+      background: var(--panel);
+    }
+    .toc ul {
+      position: absolute;
+      inset: 100% -1px auto;
+      margin: 0;
+      padding: 0 12px;
+      max-height: min(60vh, calc(var(--app-h) - var(--header-h) - 60px));
+      overflow: auto;
+      overscroll-behavior: contain;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 0 0 8px 8px;
+      box-shadow: 0 8px 20px rgb(0 0 0 / 0.12);
+    }
+    .toc + .doc :global([id]) {
+      scroll-margin-top: calc(var(--header-h) + 56px);
+    }
   }
 </style>

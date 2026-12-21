@@ -40,6 +40,8 @@ Use `zam-server service install` for a persistent Windows service or systemd uni
 
 The web interface defaults to English and follows your system theme. Select **EN** or **РУ** before or after signing in. Choose English or Russian and **System**, **Light** or **Dark**. The theme previews immediately. Escape cancels the preview and **Apply** saves it for this browser origin. Save drafts before changing languages because the page reloads. `zam` and `zam-server` help, the `zam status` summary and the default language for `zam init` and `zam guide` are English. For Russian, set `ZAM_LANG=ru` in the shell, for example `$env:ZAM_LANG='ru'` in PowerShell. `--lang en` or `--lang ru` overrides the language for the generated instructions. Browser preferences are separate.
 
+On phones, tap **☰** to open the tree and select a note. For notes with three or more headings, tap **Contents** to jump to a section. In portrait view it stays at the top as you scroll. Search results scroll above the on-screen keyboard.
+
 ## Connect an agent
 
 Open the agent connection page in the web interface. Choose an agent, issue a dedicated token with the access it needs and install the client using the generated instructions. Keep tokens out of the project, chat and shared terminal logs.

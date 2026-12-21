@@ -295,28 +295,6 @@
     }
   }
 
-  /** Заголовок текущего раздела — в шапке телефона (разделы там — в панели). */
-  let sectionTitle = $derived.by(() => {
-    const r = route;
-    if (routeUser(r)) return 'Заметки';
-    if (isAdmin(r)) return 'Администрирование';
-    const titles: Partial<Record<Route['name'], string>> = {
-      index: 'Индекс',
-      mysolutions: 'Мои решения',
-      account: 'Аккаунт',
-      agentsetup: 'Подключение агента',
-      models: 'Локальные модели',
-      cache: 'Кэш выжимок',
-      sessions: 'Сессии',
-      works: 'Внутренние работы',
-      check: 'Проверка памяти',
-      proposals: 'Предложения',
-      team: teamState?.name ?? 'Команда',
-      adminteam: 'Команда',
-    };
-    return titles[r.name] ?? 'Заметки';
-  });
-
   /** Открытых предложений своего пользователя («Предложения N»: кандидаты в Rules, §6.7 п. 5, и
    * уборки, M7.5 §8.8 п. 1). */
   let candidates = $derived(proposalsOpen(proposalCounts.get(me.user_id, 'rules')));
@@ -328,29 +306,42 @@
 
   let sectionList = $derived.by((): Section[] => {
     const r = route;
+    type SimpleRoute = Extract<Route, { name: 'team' | 'index' | 'mysolutions' | 'account' | 'agentsetup' | 'models' | 'cache' | 'sessions' | 'check' }>;
+    function section(key: SimpleRoute['name'], label: string, short?: string): Section {
+      return { key, to: { name: key }, label, short, current: r.name === key };
+    }
     const list: Section[] = [{ key: 'home', to: { name: 'home', user: me.user_id }, label: 'Заметки', current: !!routeUser(r) }];
-    if (teamState) list.push({ key: 'team', to: { name: 'team' }, label: teamState.name, short: 'Команда', current: r.name === 'team' });
+    if (teamState) list.push(section('team', teamState.name, 'Команда'));
     if (admin) {
       list.push(
-        { key: 'index', to: { name: 'index' }, label: 'Индекс', current: r.name === 'index' },
+        section('index', 'Индекс'),
         { key: 'admin', to: { name: 'admin' }, label: 'Администрирование', short: 'Админ', current: isAdmin(r) },
       );
     } else {
       list.push(
-        { key: 'mysolutions', to: { name: 'mysolutions' }, label: 'Мои решения', short: 'Решения', current: r.name === 'mysolutions' },
-        { key: 'account', to: { name: 'account' }, label: 'Аккаунт', current: r.name === 'account' },
+        section('mysolutions', 'Мои решения', 'Решения'),
+        section('account', 'Аккаунт'),
       );
     }
     list.push(
-      { key: 'agentsetup', to: { name: 'agentsetup' }, label: 'Подключение агента', short: 'Агент', current: r.name === 'agentsetup' },
+      section('agentsetup', 'Подключение агента', 'Агент'),
       // M8.10 §17.6г п. 7: подключения моделей и модель у каждой задачи — сразу после «Подключения агента»
-      { key: 'models', to: { name: 'models' }, label: 'Локальные модели', short: 'Модели', current: r.name === 'models' },
-      { key: 'cache', to: { name: 'cache' }, label: 'Кэш выжимок', short: 'Кэш', current: r.name === 'cache' },
-      { key: 'sessions', to: { name: 'sessions' }, label: 'Сессии', current: r.name === 'sessions' },
-      { key: 'check', to: { name: 'check' }, label: 'Проверка', current: r.name === 'check' },
+      section('models', 'Локальные модели', 'Модели'),
+      section('cache', 'Кэш выжимок', 'Кэш'),
+      section('sessions', 'Сессии'),
+      section('check', 'Проверка'),
       { key: 'proposals', to: { name: 'proposals', proposal: null }, label: 'Предложения', current: r.name === 'proposals' },
     );
     return list;
+  });
+
+  /** На телефоне показываем полную подпись раздела, даже если его ссылка в меню. */
+  let sectionTitle = $derived.by(() => {
+    if (route.name === 'check') return 'Проверка памяти';
+    if (route.name === 'works') return 'Внутренние работы';
+    if (route.name === 'account') return 'Аккаунт';
+    if (route.name === 'team') return teamState?.name ?? 'Команда';
+    return sectionList.find((item) => item.current)?.label ?? 'Заметки';
   });
 
   /** Точка у подписи раздела: «Проверка» — регрессия ночной проверки (§6.9 п. 2),

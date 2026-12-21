@@ -10,12 +10,14 @@
 ### English
 
 - Choose **EN ◐** on the sign-in screen or in the app to switch between English and Russian. English is the default. Choose **System**, **Light** or **Dark** to preview the theme. Press Esc to cancel or **Apply** to save the settings in this browser for this server. Save drafts before switching languages as the page reloads.
+- On phones, tap **☰** to open the tree and select a note. For notes with three or more headings, tap **Contents** to jump to a section. In portrait view it stays at the top as you scroll. Search results scroll above the on-screen keyboard.
 - Help for `zam` and `zam-server`, setup instructions and common command summaries now default to English. Set `ZAM_LANG=ru` for Russian. Some diagnostic messages remain in Russian. Your notes, task text and JSON data keep their original content.
 - The [English](https://github.com/ogoun/ZeroAIMemory/blob/v0.0.43/README.md) and [Russian](https://github.com/ogoun/ZeroAIMemory/blob/v0.0.43/README.ru.md) guides explain how to choose a language. Updating from 0.0.42 requires no new database migration.
 
 ### Русский
 
 - На экране входа или в самом приложении нажмите **EN ◐**, выберите **Русский** и нажмите **Apply**. По умолчанию интерфейс открывается на английском. Для темы доступны «Как в системе», «Светлая» и «Тёмная». Esc отменяет предпросмотр. Браузер запоминает выбор для этого сервера. Перед сменой языка сохраните черновики, так как страница перезагрузится.
+- На телефоне нажмите **☰**, откройте дерево и выберите заметку. Если в ней три заголовка или больше, нажмите **Содержание** для перехода к разделу. В книжной ориентации оглавление остаётся сверху при прокрутке. Результаты поиска прокручиваются над экранной клавиатурой.
 - Справка `zam` и `zam-server`, инструкции по настройке и сводки основных команд по умолчанию выводятся на английском. Для русского языка задайте `ZAM_LANG=ru`. Часть диагностических сообщений остаётся на русском. Язык заметок, текст задач и данные JSON сохраняются.
 - Настройки описаны в [русском](https://github.com/ogoun/ZeroAIMemory/blob/v0.0.43/README.ru.md) и [английском](https://github.com/ogoun/ZeroAIMemory/blob/v0.0.43/README.md) руководствах. Переход с 0.0.42 не требует новых миграций базы.
 

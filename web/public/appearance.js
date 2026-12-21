@@ -1,6 +1,21 @@
 // Run before application modules and the first paint. No network or cookies.
 (() => {
   const root = document.documentElement;
+  // Some mobile browsers pan the visual viewport over an unchanged layout
+  // when the keyboard opens. Keep zoom and normal desktop sizing native.
+  const view = window.visualViewport;
+  if (view) {
+    const fit = () => {
+      const reduced = Math.abs(view.scale - 1) < 0.01 && view.height > 0 &&
+        (view.height < innerHeight - 1 || view.offsetTop > 0);
+      root.style.setProperty('--visual-h', reduced ? view.height + 'px' : '');
+      root.style.setProperty('--visual-top', reduced ? view.offsetTop + 'px' : '');
+    };
+    view.addEventListener('resize', fit);
+    view.addEventListener('scroll', fit);
+    window.addEventListener('resize', fit);
+    fit();
+  }
   const scheme = matchMedia('(prefers-color-scheme: dark)');
   const key = 'zero.appearance.v1';
   const read = () => {
