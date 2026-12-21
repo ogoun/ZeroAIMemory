@@ -525,11 +525,15 @@ fn load(
             continue;
         }
         let current = &records[records.len() - 1];
+        // A short answer such as "enabled" can describe unrelated subjects.
+        // Require an identical title as well when the body is that short.
+        let body = e.body.trim();
         let key = (
             e.space_id,
             current.insight_kind.clone(),
             current.area.clone(),
-            e.body.trim(),
+            body,
+            (body.chars().nth(31).is_none()).then(|| e.title.trim()),
         );
         if let Some(first) = identical.get(&key).copied() {
             let first: &TidyRecord = &records[first];

@@ -1203,6 +1203,9 @@ async fn tidy_dialog_compact_preserves_trigger_and_refuses_fact_changes() {
 async fn tidy_identical_without_embeddings_preserves_both_trigger_sets() {
     let _g = SERIAL.lock().await;
     let a = server("identical", |_| {}).await;
+    // Identical short answers about different subjects must not add another pair.
+    insight(&a, "Backups", json!({"body":"enabled"})).await;
+    insight(&a, "Logging", json!({"body":"enabled"})).await;
     let text = "Regenerate the manifest before packaging.";
     let extra = |word: &str| json!({"body":text,"triggers":[{"type":"keyword","pattern":"shared"},{"type":"keyword","pattern":word}]});
     let x = insight(&a, "Manifest", extra("packaging")).await;
