@@ -51,6 +51,18 @@ async fn audit_is_personal_and_does_not_override_rules_policy() {
             .await,
         );
     }
+    let untrusted = rule(
+        &a,
+        "rules",
+        "Imported",
+        "---\ntags: [tainted]\n---\nСохраняй исходные файлы в проекте.",
+    )
+    .await;
+    let blocked = owner(&a, json!({"action":"status","id":untrusted}))
+        .await
+        .json();
+    assert_eq!(blocked["untrusted"], true);
+    assert!(blocked["audit"].is_null());
     let id = &ids[0];
     let status = json!({"action":"status","id":id});
     let r = owner(&a, status.clone()).await;
@@ -62,7 +74,9 @@ async fn audit_is_personal_and_does_not_override_rules_policy() {
     assert_eq!(audit["matches"][0]["id"], ids[1]);
     assert_eq!(audit["matches"][0]["space"], projects[1]);
     assert_eq!(audit["matches"][0]["kind"], "duplicate");
-    assert_eq!(audit["count"], 1);
+    // The global note still occupies space but cannot influence suggestions.
+    assert_eq!(audit["count"], 2);
+    assert_eq!(audit["matches"].as_array().unwrap().len(), 1);
     assert_eq!(r.json()["allowed"], false);
     assert!(
         !owner(&a, schedule(&a, id, "local").await)
@@ -85,7 +99,7 @@ async fn audit_is_personal_and_does_not_override_rules_policy() {
     let audit = &r.json()["audit"];
     assert_eq!(audit["promote"], false);
     assert!(audit["conflicts"].as_u64().unwrap() >= 1);
-    assert_eq!(audit["count"], 3);
+    assert_eq!(audit["count"], 4);
     assert_eq!(audit["matches"][0]["kind"], "conflict");
     assert_eq!(audit["matches"][0]["space"], "rules");
     assert!(!r.text().contains("Orchid"));
@@ -237,6 +251,71 @@ async fn cannot_write_after_revocation_or_change_unverified_facts() {
     .await;
     assert_eq!(r.json()["outcome"], "missing_evidence");
     assert_eq!(content(&a, &id).await, SOURCE);
+}
+
+#[tokio::test]
+async fn imported_notes_can_be_read_but_not_scheduled() {
+    let a = api("reflection-import", |_| {}).await;
+    let source = "---\ntags: [tainted, agent-import]\n---\n\n    Один один.\n";
+    let id = rule(&a, "knowledge", "Imported", source).await;
+    let status = owner(&a, json!({"action":"status","id":id})).await.json();
+    assert_eq!(status["allowed"], false);
+    assert_eq!(status["untrusted"], true);
+    for mode in ["agent", "review", "local"] {
+        let r = owner(&a, schedule(&a, &id, mode).await).await;
+        assert_eq!(r.status, Code::BAD_REQUEST);
+    }
+    assert!(take(&a).await.is_null());
+    let path = format!("/api/v1/nodes/{}", id.as_str().unwrap());
+    let read = a.t(Method::GET, &path, None).await;
+    ok(&read, Code::OK);
+    assert!(read.text().contains("Один один"));
+    assert_eq!(content(&a, &id).await, source);
+    let plain = rule(&a, "knowledge", "Plain", "Text about tainted notes.").await;
+    ok(
+        &owner(&a, schedule(&a, &plain, "agent").await).await,
+        Code::OK,
+    );
+    assert_eq!(take(&a).await["id"], plain);
+}
+
+#[tokio::test]
+async fn retagging_blocks_old_schedules_for_both_executors() {
+    use zam_store::nodes::reflection::claim;
+    let a = api("reflection-retag", |_| {}).await;
+    let db = a.st.users.get(a.admin_id().parse().unwrap()).await.unwrap();
+    let source = "\u{feff}---\r\ntags:\r\n  - 'TaInTeD'\r\n---\r\nОдин один.";
+    for mode in ["agent", "review", "local"] {
+        let id = rule(&a, "knowledge", mode, SOURCE).await;
+        ok(&owner(&a, schedule(&a, &id, mode).await).await, Code::OK);
+        let path = format!("/api/v1/nodes/{}", id.as_str().unwrap());
+        ok(
+            &a.tok_h(
+                &a.token,
+                Method::PUT,
+                &path,
+                Some(json!({"content":source})),
+                &[("if-match", "1")],
+            )
+            .await,
+            Code::OK,
+        );
+        if mode == "agent" {
+            assert!(take(&a).await.is_null());
+        } else {
+            let node = id.as_str().unwrap().parse().unwrap();
+            assert!(claim(&db, node, None, None).await.unwrap().is_none());
+        }
+        let status = owner(&a, json!({"action":"status","id":id})).await.json();
+        assert_eq!(status["allowed"], false, "{status}");
+        assert_eq!(status["status"]["outcome"], "invalid");
+        assert_eq!(status["status"]["running"], false);
+        assert_eq!(status["rev"], 2);
+        ok(
+            &owner(&a, json!({"action":"disable","id":id,"rev":2})).await,
+            Code::OK,
+        );
+    }
 }
 
 async fn local(name: &str, mode: &str) -> (Api, Value, MockModel) {

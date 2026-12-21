@@ -135,6 +135,9 @@ pub(crate) async fn owner_report(st: &AppState, s: &NodeScope) -> Result<Audit, 
                 duplicate = true;
                 continue;
             }
+            if n.marked_untrusted() {
+                continue;
+            }
             let kind = if source.trim() == text.trim() {
                 duplicate = true;
                 report.duplicates += 1;

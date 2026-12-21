@@ -98,16 +98,19 @@ pub enum CandidateType {
     NearDuplicate,
     /// Шумная запись.
     Noisy,
+    /// An insight with repeated prose. Review after higher-priority issues.
+    Repetition,
 }
 
 impl CandidateType {
     /// Все типы в порядке среза.
-    pub const ALL: [CandidateType; 5] = [
+    pub const ALL: [CandidateType; 6] = [
         CandidateType::Contradiction,
         CandidateType::ProbeFail,
         CandidateType::Stale,
         CandidateType::NearDuplicate,
         CandidateType::Noisy,
+        CandidateType::Repetition,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -117,6 +120,7 @@ impl CandidateType {
             CandidateType::Stale => "stale",
             CandidateType::NearDuplicate => "near_duplicate",
             CandidateType::Noisy => "noisy",
+            CandidateType::Repetition => "repetition",
         }
     }
 
@@ -136,6 +140,7 @@ pub enum Op {
     Triggers,
     Term,
     Append,
+    Compact,
     /// Подтвердить гипотезу (M7.7 §13.3, доработка 10): `hypothesis` → `theorem` с
     /// доказательством-ссылкой на более позднюю связанную запись `theorem`/`axiom`.
     Confirm,
@@ -143,13 +148,14 @@ pub enum Op {
 }
 
 impl Op {
-    pub const ALL: [Op; 8] = [
+    pub const ALL: [Op; 9] = [
         Op::Merge,
         Op::Retract,
         Op::Revisit,
         Op::Triggers,
         Op::Term,
         Op::Append,
+        Op::Compact,
         Op::Confirm,
         Op::Keep,
     ];
@@ -162,6 +168,7 @@ impl Op {
             Op::Triggers => "triggers",
             Op::Term => "term",
             Op::Append => "append",
+            Op::Compact => "compact",
             Op::Confirm => "confirm",
             Op::Keep => "keep",
         }
@@ -247,6 +254,8 @@ pub fn ops_for(t: CandidateType, records: &[TidyRecord]) -> Vec<Op> {
         CandidateType::NearDuplicate if insights => vec![Op::Merge, Op::Retract],
         CandidateType::NearDuplicate => vec![Op::Term, Op::Retract],
         CandidateType::Noisy => vec![Op::Triggers, Op::Retract, Op::Revisit],
+        CandidateType::Repetition if insights && records.len() == 1 => vec![Op::Compact],
+        CandidateType::Repetition => Vec::new(),
     };
     if !(insights && records.len() == 2) {
         out.retain(|o| *o != Op::Merge);
@@ -394,6 +403,49 @@ pub struct Collect {
 struct Loaded {
     records: Vec<TidyRecord>,
     keys: HashMap<Id, String>,
+    textual: Vec<TidyCandidate>,
+}
+
+// Use the full body for comparison. Matching prefixes in L1 do not imply
+// matching conditions, numbers or commands at the end of the record.
+pub fn compact_prose(body: &str) -> Option<String> {
+    if body.len() > 7200
+        || body.chars().count() > 1800
+        || body.contains('`')
+        || body.contains("~~~")
+    {
+        return None;
+    }
+    let mut out = String::new();
+    for line in body.split_inclusive('\n') {
+        let mut previous = "";
+        let mut rest = line;
+        // A period inside a URL, a filename or a version is not a sentence boundary.
+        // Keep paragraph breaks and never collapse repeated commands or list items.
+        for (i, end) in line.match_indices(['.', '!', '?']) {
+            let after = &line[i + end.len()..];
+            if !after.is_empty() && !after.starts_with(char::is_whitespace) {
+                continue;
+            }
+            let sentence = &rest[..rest.len() - after.len()];
+            rest = after;
+            let current = sentence.trim();
+            if current == previous
+                && current.chars().count() >= 32
+                && current.starts_with(char::is_uppercase)
+                && current
+                    .chars()
+                    .all(|c| c.is_alphabetic() || " ,.!?-".contains(c))
+                && !line.starts_with([' ', '\t', '-', '+', '*', '#', '>'])
+            {
+                continue;
+            }
+            previous = current;
+            out.push_str(sentence);
+        }
+        out.push_str(rest);
+    }
+    (out != body).then(|| out.trim().to_owned())
 }
 
 /// Записи сбора пространств `spaces` (`None` — любых) или только записи `only`.
@@ -427,7 +479,9 @@ fn load(
     )?;
     let mut records = Vec::with_capacity(entries.len());
     let mut keys = HashMap::new();
-    for e in entries {
+    let mut identical = HashMap::new();
+    let mut textual = Vec::new();
+    for e in &entries {
         // Общий вход для отбора, связанных фактов и повторной проверки ответа.
         if e.marked_untrusted() {
             continue;
@@ -467,8 +521,52 @@ fn load(
             created_at: e.created_at,
             updated_at: e.updated_at,
         });
+        if only.is_some() || e.kind != EntryKind::Insight || e.body.trim().is_empty() {
+            continue;
+        }
+        let current = &records[records.len() - 1];
+        // A short answer such as "enabled" can describe unrelated subjects.
+        // Require an identical title as well when the body is that short.
+        let body = e.body.trim();
+        let key = (
+            e.space_id,
+            current.insight_kind.clone(),
+            current.area.clone(),
+            body,
+            (body.chars().nth(31).is_none()).then(|| e.title.trim()),
+        );
+        if let Some(first) = identical.get(&key).copied() {
+            let first: &TidyRecord = &records[first];
+            textual.push(TidyCandidate {
+                ctype: CandidateType::NearDuplicate,
+                space: e.space_id,
+                records: vec![first.clone(), current.clone()],
+                signals: vec![sig("identical_body", "true")],
+                related: Vec::new(),
+            });
+        } else {
+            identical.insert(key, records.len() - 1);
+        }
+        if current.certainty != Some(Certainty::Axiom)
+            && e.data.pointer("/origin/run").is_none()
+            && compact_prose(&e.body).is_some()
+        {
+            let mut full = current.clone();
+            full.l1 = e.body.clone();
+            textual.push(TidyCandidate {
+                ctype: CandidateType::Repetition,
+                space: e.space_id,
+                records: vec![full],
+                signals: Vec::new(),
+                related: Vec::new(),
+            });
+        }
     }
-    Ok(Loaded { records, keys })
+    Ok(Loaded {
+        records,
+        keys,
+        textual,
+    })
 }
 
 /// Действующие записи `ids` владельца `owner` в виде записей кандидата (проверка итога работы и
@@ -919,6 +1017,7 @@ pub async fn collect(db: &Db, p: Collect) -> Result<Vec<TidyCandidate>, StoreErr
         })
         .await?;
     cands.extend(probe_fails(db, &loaded.records).await?);
+    cands.extend(loaded.textual);
     // почти-дубли insight: окно, векторы из кэша, курсор
     match (near_window(p.dedup_threshold), p.model.as_deref()) {
         (None, _) => {
@@ -1205,8 +1304,29 @@ mod tests {
 
     /// Порядок среза — противоречия, непроходящие пробы, устаревшие, почти-дубли, шумные.
     #[test]
+    fn compact_preserves_boundaries_and_structured_data() {
+        let prose = "Сначала проверьте настройки проекта.";
+        let repeated = format!("{prose} {prose} {prose}");
+        assert_eq!(
+            compact_prose(&format!("{repeated}\n\nФакт 42.")),
+            Some(format!("{prose}\n\nФакт 42."))
+        );
+        for input in [
+            format!("{prose}\n\n{prose}"),
+            format!("- {repeated}"),
+            format!("    {repeated}"),
+            repeated.replace("настройки", "параметр=путь"),
+            repeated.replace("настройки", "настройки 42"),
+            repeated.replace(". ", ".log "),
+        ] {
+            assert_eq!(compact_prose(&input), None);
+        }
+    }
+
+    #[test]
     fn cut_order_of_types() {
         let mut v = vec![
+            CandidateType::Repetition,
             CandidateType::Noisy,
             CandidateType::NearDuplicate,
             CandidateType::Stale,

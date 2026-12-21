@@ -366,6 +366,48 @@ async fn settings_and_model_test() {
 /// (повторный запрос сессии выданные фрагменты не предлагает и модель не спрашивает), журнал
 /// работ, тело запроса к модели.
 #[tokio::test]
+async fn dialog_local_markdown_and_fallback() {
+    let a = server("dialog").await;
+    let m = MockModel::start();
+    connect(&a, &m, json!({})).await;
+    let path = "/api/v1/search/dialog";
+    let q = json!({"query":"квазарус"});
+    let r = a.adm(Method::POST, path, Some(q.clone()), None).await;
+    ok(&r, StatusCode::OK);
+    assert_eq!(r.json()["items"], json!([]));
+    assert_eq!(m.count(), 0);
+    memory(&a).await;
+    m.push(MockReply::chat("**Build** [1]\n\n- target/q1\n- cache\n\n<script>bad()</script>\n\n![test](https://invalid.example/a)"));
+    let r = a.adm(Method::POST, path, Some(q.clone()), None).await;
+    ok(&r, StatusCode::OK);
+    let j = r.json();
+    assert_eq!(j["model"], "answered", "{j}");
+    let html = j["answer_html"].as_str().unwrap();
+    assert!(
+        html.contains("<strong>Build</strong>") && html.contains("<li>"),
+        "{html}"
+    );
+    assert!(
+        !html.contains("<script") && !html.contains("<img"),
+        "{html}"
+    );
+    let request = m.requests()[0].json();
+    let prompt = request["messages"][1]["content"].as_str().unwrap();
+    assert!(
+        prompt.contains("квазарус") && prompt.contains("target/q1"),
+        "{prompt}"
+    );
+    assert!(request.get("response_format").is_none());
+    m.set_default(MockReply::raw(500, "{}"));
+    let r = a.adm(Method::POST, path, Some(q), None).await;
+    ok(&r, StatusCode::OK);
+    let j = r.json();
+    assert_eq!(j["model"], "unavailable");
+    assert!(j["answer_html"].is_null());
+    assert!(j["items"][0]["node_id"].is_string() || j["items"][0]["entry_id"].is_string());
+}
+
+#[tokio::test]
 async fn deep_select_verbatim() {
     let a = server("loop").await;
     let m = MockModel::start();

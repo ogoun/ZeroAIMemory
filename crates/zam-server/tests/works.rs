@@ -90,13 +90,13 @@ async fn patch(a: &Api, body: Value) -> Resp {
     a.adm(Method::PATCH, SETTINGS, Some(body), None).await
 }
 
-/// Общий режим исполнителя администратора; настоящие виды (`probes`, `rules`) — `off`: тесты
+/// Общий режим исполнителя администратора; настоящие виды (`probes`, `rules`, `tidy`) — `off`: тесты
 /// файла — на виде `echo`, а сборщики настоящих видов ставили бы свои работы (задача 4).
 async fn set_mode(a: &Api, mode: &str) {
     ok(
         &patch(
             a,
-            json!({"works": {"mode": mode, "kinds": {"probes": "off", "rules": "off"}}}),
+            json!({"works": {"mode": mode, "kinds": {"probes": "off", "rules": "off", "tidy": "off"}}}),
         )
         .await,
         StatusCode::OK,
@@ -124,7 +124,7 @@ async fn connect(a: &Api, m: &MockModel) {
         a,
         models::with(
             models::add_all(&conn),
-            json!({"works": {"mode": "model", "kinds": {"probes": "off", "rules": "off"}}}),
+            json!({"works": {"mode": "model", "kinds": {"probes": "off", "rules": "off", "tidy": "off"}}}),
         ),
     )
     .await;

@@ -65,6 +65,7 @@
   }
 
   let { users, ownId, heading = 'Пользователи', route, reveal, refresh = null, onchange, onexpired }: Props = $props();
+  let dialogScope = $state<{ user: string; project?: Space } | null>(null);
 
   // Ключи состояния: `u|<user>` — пространства пользователя, `sol|<user>` — группа решений,
   // `s|<user>|<ref>` — корень пространства, `n|<user>|<ref>|<path>` — папка, `t|<user>` — корзина.
@@ -768,6 +769,21 @@
   </ul>
 {/snippet}
 
+{#snippet searchRow(user: string, depth: number, project?: Space)}
+  <div class="tree-row" style:--depth={depth}>
+    <span class="twisty"></span>
+    <button type="button" class="label memory-link" aria-haspopup="dialog"
+      aria-label={project ? 'Поиск в проекте' + ' · ' + project.name : 'Поиск по всей памяти'}
+      onclick={() => (dialogScope = { user, project })}>
+      <svg class="ico" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+        stroke-width="2" stroke-linecap="round" aria-hidden="true">
+        <circle cx="10.5" cy="10.5" r="7" /><path d="m16 16 5 5" />
+      </svg>
+      <span class="name">Поиск</span>
+    </button>
+  </div>
+{/snippet}
+
 {#snippet spaceRow(uid: string, s: Space, depth: number)}
   {@const ref = spaceRef(s)}
   {@const k = kSpace(uid, ref)}
@@ -825,6 +841,9 @@
     {/if}
     {#if open[k]}
       {@const js = journalsOf(s.kind)}
+      {#if s.kind === 'solution'}
+        {@render searchRow(uid, depth + 1, s)}
+      {/if}
       {#if s.kind === 'rules' && rules[uid]?.warning === 'rules_heavy'}
         <div class="tree-note heavy" role="note" style:--depth={depth + 1}>
           {rulesHeavyText(rules[uid]!)} <a href={rulesSettingsHref(uid === ownId ? null : uid)}>Настройки</a>
@@ -868,6 +887,7 @@
 <nav class="tree" aria-label="Дерево заметок">
   <div class="tree-heading">{heading}</div>
   <ul>
+    <li>{@render searchRow(ownId, 0)}</li>
     {#each users as u (u.id)}
       {@const k = kUser(u.id)}
       <li>
@@ -971,6 +991,16 @@
   </div>
 </nav>
 
+{#if dialogScope}
+  {#await import('./MemorySearch.svelte') then module}
+    <module.default {...dialogScope} {onexpired} onclose={() => (dialogScope = null)} />
+  {:catch error}
+    <LazyFail {error} label="Окно не загрузилось">
+      <button type="button" onclick={() => (dialogScope = null)}>Закрыть</button>
+    </LazyFail>
+  {/await}
+{/if}
+
 {#if menu}
   <ContextMenu x={menu.x} y={menu.y} items={menu.items} onclose={() => (menu = null)} />
 {/if}
@@ -1053,6 +1083,10 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+  .label.memory-link {
+    color: var(--accent);
+    font-weight: 600;
   }
   .ico {
     flex: none;

@@ -232,6 +232,7 @@
 //! WARN в журнал, `warnings: ["solution unavailable"]`, элементы этой цели убираются из
 //! выдачи, ответ строится по остальным целям. Сбой личной базы — ошибка запроса, как в M2.
 mod cache_step;
+pub(crate) mod dialog;
 pub mod graph;
 pub mod merge;
 pub mod targets;

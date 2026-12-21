@@ -51,30 +51,32 @@ pub const REASON_CHARS: RangeInclusive<usize> = 20..=2000;
 /// Инструкция вида (ru), ≤ 300 токенов (M7.7 §13.3: конкретный довод, слабые сигналы, поздние
 /// записи, `confirm`).
 pub const INSTRUCTION_RU: &str = "Каждая запись пакета — кандидат уборки памяти: kind — тип \
-     (contradiction, probe_fail, stale, near_duplicate, noisy), в тексте — записи кандидата, \
+     (contradiction, probe_fail, stale, near_duplicate, noisy, repetition), в тексте — записи, \
      сигналы (у stale — файлы, время записи и изменения), related — связанные записи и ops. \
      Выбери одну операцию из ops и довод reason (20–2000 символов) — конкретный: что изменилось \
      и что проверить, без «могло измениться». merge {keep, drop, text?}; retract {target}; \
      revisit {target}; triggers {target, triggers}; term {target?, title, definition, aliases}; \
-     append {target, text} — готовое уточнение; confirm {target, evidence} — гипотезу \
+     compact {target,text} — убери только соседние повторы предложений; \
+     append {target, text} — уточнение; confirm {target, evidence} — гипотезу \
      подтверждает поздняя related theorem/axiom; keep. У failure и при stale_weak изменение \
      файлов обычно — исправление: чаще keep. Поздняя запись уточняет или опровергает деталь — \
      append со ссылкой на неё. Ссылки — только из кандидата и related; удаления нет; «решение \
      человека» — только при явной ошибке. Применяет человек.";
 /// Инструкция вида (en), ≤ 300 токенов.
 pub const INSTRUCTION_EN: &str = "Each package record is a memory tidy candidate: kind is its \
-     type (contradiction, probe_fail, stale, near_duplicate, noisy), the text holds its records, \
+     type (contradiction, probe_fail, stale, near_duplicate, noisy, repetition), the text holds its records, \
      signals (for stale — files, record and change times), related records and ops. Pick one \
      operation from ops with a concrete reason (20–2000 characters): what changed and what to \
      check, not “may have changed”. merge {keep, drop, text?}; retract {target}; revisit \
-     {target}; triggers {target, triggers}; term {target?, title, definition, aliases}; append \
+     {target}; triggers {target, triggers}; term {target?, title, definition, aliases}; \
+     compact {target,text} removes adjacent repeated sentences only; append \
      {target, text} — a ready clarification; confirm {target, evidence} — a later related \
      theorem/axiom confirms the hypothesis; keep. For failure and stale_weak a file change is \
      usually the fix: prefer keep. A later record refines or refutes a detail — append citing \
      it. References only from the candidate and related; there is no delete; change a “human \
      decision” only for a clear error. A human applies it.";
 // Схема итога вида.
-pub const SCHEMA: &str = r#"{"items": [{"n": 1, "op": "merge|retract|revisit|triggers|term|append|confirm|keep", "keep": "i:…", "drop": "i:…", "target": "i:…", "text": "…", "evidence": "i:…", "triggers": [{"type": "keyword", "pattern": "…"}], "title": "…", "definition": "…", "aliases": ["…"], "reason": "…"}], "skip": "<причина>"?}"#;
+pub const SCHEMA: &str = r#"{"items": [{"n": 1, "op": "merge|retract|revisit|triggers|term|append|compact|confirm|keep", "keep": "i:…", "drop": "i:…", "target": "i:…", "text": "…", "evidence": "i:…", "triggers": [{"type": "keyword", "pattern": "…"}], "title": "…", "definition": "…", "aliases": ["…"], "reason": "…"}], "skip": "<причина>"?}"#;
 
 /// Сигнал элемента пакета: допустимые операции кандидата.
 pub const SIGNAL_OPS: &str = "ops";
@@ -117,6 +119,7 @@ pub(crate) fn type_title(t: CandidateType) -> &'static str {
         CandidateType::Stale => "Возможно устарело",
         CandidateType::NearDuplicate => "Почти-дубли",
         CandidateType::Noisy => "Шумная подсказка: показывается, но не открывается",
+        CandidateType::Repetition => "Повторяющийся текст",
     }
 }
 
@@ -465,9 +468,9 @@ pub fn check_op(
                 }
             }
         }
-        Op::Append => {
+        Op::Append | Op::Compact => {
             let r = rec("target")?;
-            json!({"op": "append", "target": r.target,
+            json!({"op": op.as_str(), "target": r.target,
                    "text": check_text(st, "text", item.get("text"))?})
         }
         Op::Confirm => {
@@ -628,6 +631,20 @@ pub(crate) async fn check_retention(db: &Db, op: &Value, edit: Option<&str>) -> 
     };
     let from_run = |e: &zam_store::Entry| e.data.pointer("/origin/run").is_some();
     match op["op"].as_str() {
+        Some("compact") => {
+            let entry = source("target").await?;
+            let text = edit.or_else(|| op["text"].as_str()).unwrap_or_default();
+            if entry.kind != EntryKind::Insight
+                || from_run(&entry)
+                || entry.certainty == Some(Certainty::Axiom)
+                || !super::reflection::edits::valid_compaction(&entry.body, text)
+            {
+                return Err(Reject::new(
+                    "compact: можно убрать только соседние повторы, сохранив условия и факты",
+                ));
+            }
+            return Ok(());
+        }
         Some("merge") => {}
         Some("retract") if from_run(&source("target").await?) => {
             return Err(Reject::new(
@@ -638,10 +655,8 @@ pub(crate) async fn check_retention(db: &Db, op: &Value, edit: Option<&str>) -> 
     }
     let k = source("keep").await?;
     let d = source("drop").await?;
-    if !from_run(&k) && !from_run(&d) {
-        return Ok(());
-    }
-    if !from_run(&k) {
+    let protected = from_run(&k) || from_run(&d);
+    if protected && !from_run(&k) {
         return Err(Reject::new(
             "merge: оставьте запись запуска основной для сохранения происхождения",
         ));
@@ -651,13 +666,13 @@ pub(crate) async fn check_retention(db: &Db, op: &Value, edit: Option<&str>) -> 
     let block = |s: &str| format!("\n{}\n", s.replace("\r\n", "\n").trim_matches('\n'));
     let result = block(body);
     for (field, entry) in [("keep", &k), ("drop", &d)] {
-        if !result.contains(&block(&entry.body)) {
+        if protected && !result.contains(&block(&entry.body)) {
             return Err(Reject::new(format!(
                 "merge: текст {field} сохранён не полностью, добавьте его целиком или выберите keep"
             )));
         }
     }
-    if k.title != d.title && !result.contains(&d.title) {
+    if protected && k.title != d.title && !result.contains(&d.title) {
         return Err(Reject::new(
             "merge: утрачен заголовок drop, включите его в текст",
         ));
@@ -685,6 +700,9 @@ pub(crate) async fn check_retention(db: &Db, op: &Value, edit: Option<&str>) -> 
         return Err(Reject::new(
             "merge: потеряется ссылка drop на файл или символ",
         ));
+    }
+    if !protected && (edit.is_some() || op["text"].is_string()) {
+        return Ok(());
     }
     let triggers = zam_store::entry_triggers(db, k.id)
         .await

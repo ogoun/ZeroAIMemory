@@ -476,6 +476,7 @@ fn service_routes(cfg: &ServerConfig) -> Router<AppState> {
             post(recognize::attach),
         )
         .route("/api/v1/search", post(search::search))
+        .route("/api/v1/search/dialog", post(search::dialog::ask))
         .route("/api/v1/read", post(read::read))
         // подсказки пишут только `usage` и `session_seen`, не память (R12)
         .route("/api/v1/recall", post(recall::recall))

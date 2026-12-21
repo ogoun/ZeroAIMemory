@@ -808,7 +808,7 @@
             {#if human}<p class="warn small" role="note" data-testid="tidy-human">{human}</p>{/if}
             <h3>Операция</h3>
             <p class="op" data-testid="tidy-op">{opText(tidy)}</p>
-            {#if tidy.op?.op === 'append' && tidy.op.text}<pre class="rule" data-testid="tidy-op-text">{tidy.op.text}</pre>{/if}
+            {#if (tidy.op?.op === 'append' || tidy.op?.op === 'compact') && tidy.op.text}<pre class="rule" data-testid="tidy-op-text">{tidy.op.text}</pre>{/if}
             {#if diff}
               <h3>Различия</h3>
               <p class="muted small" data-testid="tidy-diff-caption">{diff.caption}</p>

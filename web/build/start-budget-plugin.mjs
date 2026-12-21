@@ -15,7 +15,8 @@ export function startBudget() {
     configResolved(config) {
       outDir = config.build.outDir;
     },
-    closeBundle() {
+    // closeBundle also runs on failed transforms and hides translation errors.
+    writeBundle() {
       const files = readdirSync(outDir + '/assets').map((f) => `dist/assets/${f}`);
       const lines = JSON.parse(readFileSync('.size-limit.json', 'utf8'));
       const errors = checkStart(readFileSync(outDir + '/index.html', 'utf8'), lines, files);

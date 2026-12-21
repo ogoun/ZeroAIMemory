@@ -14,9 +14,9 @@ import { kindNoun, type FileFact } from './recordTools.ts';
 import type { RuleScope } from './projectRules';
 
 /** Тип кандидата сборщика (`zam_store::tidy::CandidateType`). */
-export type TidyCandidate = 'contradiction' | 'probe_fail' | 'stale' | 'near_duplicate' | 'noisy';
+export type TidyCandidate = 'contradiction' | 'probe_fail' | 'stale' | 'near_duplicate' | 'noisy' | 'repetition';
 /** Операция кандидата (`zam_store::tidy::Op`); удаления нет. */
-export type TidyOpName = 'merge' | 'retract' | 'revisit' | 'triggers' | 'term' | 'append' | 'confirm' | 'keep';
+export type TidyOpName = 'merge' | 'retract' | 'revisit' | 'triggers' | 'term' | 'append' | 'confirm' | 'keep' | 'compact';
 
 /** Запись кандидата (`payload.records`): ссылка и ревизия на момент предложения, L1. */
 export interface TidyRecord {
@@ -125,6 +125,7 @@ export const CANDIDATE_TITLE: Record<string, string> = {
   stale: 'Возможно устарело',
   near_duplicate: 'Почти-дубли',
   noisy: 'Шумная подсказка',
+  repetition: 'Повтор в тексте',
 };
 
 /** Что значит тип кандидата — строка под заголовком карточки. */
@@ -134,6 +135,7 @@ export const CANDIDATE_NOTE: Record<string, string> = {
   stale: 'Изменились файлы, на которые ссылается запись, или она давно на пересмотре.',
   near_duplicate: 'Записи почти совпадают по смыслу или по имени термина.',
   noisy: 'Подсказку часто показывают, но агент её не открывает и полезной не отмечает.',
+  repetition: 'Подряд повторяются одинаковые предложения.',
 };
 
 export const candidateTitle = (c: string): string => CANDIDATE_TITLE[c] ?? c;
@@ -196,6 +198,7 @@ export const OP_TITLE: Record<string, string> = {
   triggers: 'Заменить триггеры',
   term: 'Термин',
   append: 'Дописать',
+  compact: 'Убрать повторы',
   confirm: 'Подтвердить гипотезу',
   keep: 'Оставить как есть',
 };
@@ -234,6 +237,8 @@ export function opText(f: Pick<TidyFields, 'op' | 'records'> & Partial<Pick<Tidy
       return op.target
         ? `Псевдонимы к термину ${label(op.target)}: ${(op.aliases ?? []).join(', ')}.`
         : `Новый термин «${op.title ?? ''}»: ${op.definition ?? ''}${op.aliases?.length ? ` Псевдонимы: ${op.aliases.join(', ')}.` : ''}`;
+    case 'compact':
+      return 'Убрать повторяющиеся предложения и сохранить историю.';
     case 'append':
       return `Дописать к ${label(op.target)} текст ниже.`;
     case 'confirm':
@@ -463,7 +468,7 @@ export function appliedText(op: TidyOp | null, withText: boolean, warnings: stri
                 : 'термин создан'
               : op?.op === 'append'
                 ? 'текст дописан'
-                : 'готово';
+                : op?.op === 'compact' ? 'повторы убраны' : 'готово';
   const warn = warnings.length ? ` Внимание: ${warnings.join('; ')}.` : '';
   return `Применено: ${what} от вашего имени, в истории записи — «из предложения».${warn} Результат — `;
 }
@@ -537,6 +542,12 @@ export function decisionButtons(f: Pick<TidyFields, 'op' | 'records' | 'candidat
         applyVerify: false,
       };
     }
+    case 'compact':
+      return {
+        apply: { label: 'Убрать повторы', consequence: 'уникальные фразы сохранятся в новой ревизии' },
+        decline: plainDecline('Оставить прежний текст'),
+        applyVerify: false,
+      };
     case 'append':
       return {
         apply: { label: `Дописать в ${acc}`, consequence: `текст допишется в конец новой ревизией${verifyTail}` },
@@ -592,6 +603,8 @@ export function decidedLine(f: Pick<TidyFields, 'op' | 'records'>, how: 'apply' 
       const d = recordOf(f, op.drop);
       return `Объединено: ${title}${d ? ` и «${d.title}»` : ''}.`;
     }
+    case 'compact':
+      return `Повторы убраны в записи ${title}.`;
     case 'append':
       return `Дописано: ${title}.`;
     case 'triggers':

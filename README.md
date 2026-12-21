@@ -1,12 +1,12 @@
 # ZeroAIMemory
 
-**English** · [Русский](README.ru.md)
+**English** · [Русский](README.ru.md) · [Documentation](docs/README.md)
 
 [![CI](https://github.com/ogoun/ZeroAIMemory/actions/workflows/ci.yml/badge.svg)](https://github.com/ogoun/ZeroAIMemory/actions/workflows/ci.yml)
 
 ZeroAIMemory is a self-hosted memory service for AI agents. It keeps decisions, tasks, project notes, code references and previous findings available across sessions. Agents retrieve what they need through tools and hooks. You can inspect and edit the same records in a browser.
 
-**Early development.** The API and storage format may change before 1.0. See the [releases](https://github.com/ogoun/ZeroAIMemory/releases), [changelog](CHANGELOG.md) and [project status](docs/status.md). The default branch and published packages may differ.
+**Early development.** The API and storage format may change before 1.0. See the [releases](https://github.com/ogoun/ZeroAIMemory/releases), [changelog](CHANGELOG.md) and [project status](docs/en/status.md). The default branch and published packages may differ.
 
 [Install](#install-the-server) · [Connect](#connect-an-agent) · [ZeroAgent](#zeroagent) · [Use memory](#work-with-memory) · [Maintenance](#maintenance) · [Reference](#reference)
 
@@ -34,13 +34,31 @@ Download a matching archive from [GitHub Releases](https://github.com/ogoun/Zero
 4. Start the server with `zam-server serve --config config.toml`. On the same machine, open [the local web interface](http://127.0.0.1:7700/). Use your configured URL if the host or port differs. Use HTTPS for remote connections.
 5. Sign in as `admin` and create a personal user under administration. Run `zam-server doctor --config config.toml` to check storage, migrations, indexes, models and backups.
 
-Use `zam-server service install` for a persistent Windows service or systemd unit. See the [installation guide](deploy/README-install.md) for service permissions, reverse proxy configuration, offline packages and recovery.
+Use `zam-server service install` for a persistent Windows service or systemd unit. See the [installation guide](docs/en/install.md) for service permissions, reverse proxy configuration, offline packages and recovery.
 
 ### Language and theme
 
 The web interface defaults to English and follows your system theme. Select **EN** or **РУ** before or after signing in. Choose English or Russian and **System**, **Light** or **Dark**. The theme previews immediately. Escape cancels the preview and **Apply** saves it for this browser origin. Save drafts before changing languages because the page reloads. `zam` and `zam-server` help, the `zam status` summary and the default language for `zam init` and `zam guide` are English. For Russian, set `ZAM_LANG=ru` in the shell, for example `$env:ZAM_LANG='ru'` in PowerShell. `--lang en` or `--lang ru` overrides the language for the generated instructions. Browser preferences are separate.
 
 On phones, tap **☰** to open the tree and select a note. For notes with three or more headings, tap **Contents** to jump to a section. In portrait view it stays at the top as you scroll. Search results scroll above the on-screen keyboard.
+
+## Search memory
+
+Choose **Search** at the top of the tree to ask about all your projects and sections,
+including Human, Knowledge, Rules and accessible Team materials. Use the first item
+inside a project to limit results to that project. Enter submits, Shift+Enter inserts
+a line break and Esc closes the dialog. Each question is searched independently.
+
+Search uses the agent's prompt retrieval path. It returns up to 12 sources. Open any
+link to check the original. If an eligible local model is available, the dialog also
+shows a Markdown answer based on the excerpts. When the model is unavailable the
+links still work. This dialog does not grant agents access to Human.
+
+Scheduled reflection reviews notes and rules. Nightly cleanup separately proposes
+changes to insights (including gotchas and failures) and terms. It finds exact
+duplicates even without embeddings. Review a proposed merge or removal of repeated
+sentences in **Proposals**. Inspect the sources and triggers before applying it.
+Journal changes require approval. Tasks, questions and reports remain searchable records.
 
 ## Connect an agent
 
@@ -129,7 +147,7 @@ To measure savings, compare complete runs on equivalent tasks, including retries
 
 ## Reference
 
-[Installation and operation](deploy/README-install.md) · [CLI, MCP and REST](docs/cli-reference.md) · [API compatibility](docs/api-compat.md) · [Context schema](docs/context-v2.schema.json) · [Features](docs/features.md) · [Architecture](docs/architecture.md) · [Build and test](docs/development.md)
+[Installation and operation](docs/en/install.md) · [CLI, MCP and REST](docs/en/cli-reference.md) · [API compatibility](docs/en/api-compat.md) · [Context schema](docs/context-v2.schema.json) · [Features](docs/en/features.md) · [Architecture](docs/en/architecture.md) · [Build and test](docs/en/development.md)
 
 ## License and third-party components
 
