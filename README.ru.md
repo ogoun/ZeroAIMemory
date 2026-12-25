@@ -43,9 +43,9 @@
 
 ### Установка агента
 
-Выберите свою ОС и скопируйте блок целиком. Команды скачивают [ZeroAgent 0.0.1](https://github.com/ogoun/ZeroAgent/releases/tag/v0.0.1), сверяют SHA-256, добавляют `bfg` в пользовательский `PATH` и выводят `bfg 0.0.1`. Это первая установка под обычным пользователем. Если уже есть другая версия, сначала проверьте `Get-Command bfg` или `command -v bfg`.
+Выберите свою ОС и скопируйте блок целиком. Команды скачивают [ZeroAgent 0.0.3](https://github.com/ogoun/ZeroAgent/releases/tag/v0.0.3), сверяют SHA-256, добавляют `bfg` в пользовательский `PATH` и выводят `bfg 0.0.3`. Это первая установка под обычным пользователем. Если уже есть другая версия, сначала проверьте `Get-Command bfg` или `command -v bfg`.
 
-Для дополнительной [проверки подписи](https://github.com/ogoun/ZeroAgent/blob/v0.0.1/docs/release.md) уберите строку `bfg --version` из блока и выполните её после проверки.
+Для дополнительной [проверки подписи](https://github.com/ogoun/ZeroAgent/blob/v0.0.3/docs/release.md) уберите строку `bfg --version` из блока и выполните её после проверки.
 
 <details>
 <summary><strong>Windows x64 · PowerShell 5.1 или новее</strong></summary>
@@ -55,15 +55,15 @@
 ```powershell
 & {
   $ErrorActionPreference = 'Stop'
-  $pkg = 'ZeroAgent-0.0.1-windows-x86_64'
-  $url = 'https://github.com/ogoun/ZeroAgent/releases/download/v0.0.1'
+  $pkg = 'ZeroAgent-0.0.3-windows-x86_64'
+  $url = 'https://github.com/ogoun/ZeroAgent/releases/download/v0.0.3'
   $root = Join-Path $env:LOCALAPPDATA 'Programs'
   $bin = Join-Path $root $pkg
   $zip = Join-Path $env:TEMP "$pkg.zip"
   if (Test-Path -LiteralPath $bin) { throw 'Already installed' }
   curl.exe -fL --retry 2 "$url/$pkg.zip" -o $zip
   if ($LASTEXITCODE -ne 0) { throw 'Download failed' }
-  if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne '93ee50ec6fb0766d77843a915756919be639b689abe1095d6d78e04ac384a8b4') { throw 'SHA256' }
+  if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne '2ab26a1662da575104e7d9ab49014ca2dbd24d1e3d7e3912f20dab5dceaa758d') { throw 'SHA256' }
   Expand-Archive -LiteralPath $zip -DestinationPath $root
   $old = [Environment]::GetEnvironmentVariable('Path', 'User')
   if ($bin -notin ($old -split ';')) {
@@ -85,25 +85,31 @@
 export PATH="$HOME/.local/bin:$PATH"
 (
   set -eu
-  pkg=ZeroAgent-0.0.1-linux-x86_64
-  url=https://github.com/ogoun/ZeroAgent/releases/download/v0.0.1
+  pkg=ZeroAgent-0.0.3-linux-x86_64
+  url=https://github.com/ogoun/ZeroAgent/releases/download/v0.0.3
   mkdir -p "$HOME/.local/opt"
   cd "$HOME/.local/opt"
-  if [ -e "$HOME/.local/bin/bfg" ] || [ -e "$pkg" ]; then
+  dist="$HOME/.local/bin/versions/0.0.3"
+  if [ -e "$HOME/.local/bin/bfg" ] || [ -L "$HOME/.local/bin/bfg" ] || [ -e "$dist" ]; then
     echo 'Already installed' >&2
     exit 1
   fi
   curl -fL --retry 2 "$url/$pkg.tar.gz" -o "$pkg.tar.gz"
-  echo "c83bdc22c58354d9c4235ef7b2ae80d699e08a76a2c2a8acf38b0e1b078a2237  $pkg.tar.gz" | sha256sum -c -
-  tar -xzf "$pkg.tar.gz"
-  install -Dm755 "$pkg/bfg" "$HOME/.local/bin/bfg"
+  echo "34d1ab8adba21cecb4e13886f2a8d047a96d9540f0fe7c08faee84a43ea8d8d2  $pkg.tar.gz" | sha256sum -c -
+  mkdir -p "$HOME/.local/bin/versions"
+  mkdir -m 755 "$dist"
+  tar -xzf "$pkg.tar.gz" --strip-components=1 -C "$dist"
+  install -m755 "$dist/bfg" "$HOME/.local/bin/bfg"
   line='export PATH="$HOME/.local/bin:$PATH"'
+  touch "$HOME/.bashrc"
   grep -qxF "$line" "$HOME/.bashrc" 2>/dev/null || echo "$line" >> "$HOME/.bashrc"
   bfg --version
 )
 ```
 
 </details>
+
+Сохраните папку установки в Windows и `~/.local/bin/versions/0.0.3` в Linux. Там находятся подписанные пакеты Оператора для обеих ОС.
 
 **Первый запуск.** Откройте терминал в папке проекта. Если локальный сервер llama.cpp уже работает на `http://127.0.0.1:8080`, агент использует его по умолчанию. Для диалога нужна модель с поддержкой вызова инструментов. Для настройки узлов и памяти модель можно пока не запускать.
 
@@ -113,17 +119,60 @@ bfg ui
 
 Оставьте терминал открытым. Перейдите по ссылке из него и введите одноразовый код. Для работы в консоли запустите `bfg` вместо `bfg ui`. Проверьте инструкции проекта перед подтверждением доверия. Первая задача для проверки — «Прочитай README и скажи, как запустить тесты».
 
+### Обновление из браузера
+
+Начиная с **0.0.3**, запустите `bfg ui` и войдите на компьютере, где работает агент. Когда выйдет новая стабильная версия, нажмите **↑ Обновить до** слева от «Готов к работе». Во время загрузки можно продолжать работу. Если идёт задача или нужно ответить на вопрос, обновление подождёт. Повторным нажатием во время ожидания можно отменить перезапуск. Сначала отправьте или снимите вложения и закройте терминалы узлов.
+
+ZeroAgent проверит подписи обоих пакетов Оператора, сохранит прежний файл в `versions/<версия>/previous` рядом с `bfg` и перезапустится по тому же адресу. Во вкладке восстановятся проект, диалог и текстовые черновики. Приостановленные задачи останутся на паузе. Если новый интерфейс не запустится, агент попробует вернуться к прежней версии. Отдельный relay обновляйте отдельно.
+
+При открытии вкладки владельца и раз в час, пока она видна, агент проверяет релизы на GitHub. Проект, сообщения и ключи моделей туда не передаются. Отключить проверку можно через `ZA_NO_UPDATE_CHECK=1` до запуска. [Подробнее об обновлении и восстановлении](https://github.com/ogoun/ZeroAgent/blob/v0.0.3/docs/release.md).
+
+<details>
+<summary><strong>Как перейти с 0.0.1 или 0.0.2</strong></summary>
+
+Дождитесь окончания работы и закройте экземпляры агента. Сохраните профиль. В Windows выполните блок установки выше. Он добавит новую папку в начало пользовательского PATH. Проверьте путь через `Get-Command bfg`. Если в Linux вы устанавливали агент в `~/.local/bin`, используйте этот блок вместо первой установки. Он сохранит прежний файл в `versions/0.0.3/previous`.
+
+```bash
+(
+  set -eu
+  bin="$HOME/.local/bin"
+  test -f "$bin/bfg" && test ! -L "$bin/bfg" || exit 1
+  case "$("$bin/bfg" --version)" in
+    "bfg 0.0.1"|"bfg 0.0.2") ;;
+    *) echo 'Check the installed version' >&2; exit 1 ;;
+  esac
+  pkg=ZeroAgent-0.0.3-linux-x86_64.tar.gz
+  dist="$bin/versions/0.0.3"
+  mkdir -p "$bin/versions"
+  mkdir -m 755 "$dist"
+  curl -fL --retry 2 "https://github.com/ogoun/ZeroAgent/releases/download/v0.0.3/$pkg" -o "$dist/$pkg"
+  echo "34d1ab8adba21cecb4e13886f2a8d047a96d9540f0fe7c08faee84a43ea8d8d2  $dist/$pkg" | sha256sum -c -
+  tar -xzf "$dist/$pkg" --strip-components=1 -C "$dist"
+  test "$("$dist/bfg" --version)" = "bfg 0.0.3"
+  install -Dm755 "$bin/bfg" "$dist/previous/bfg"
+  install -m755 "$dist/bfg" "$dist/next"
+  mv -T "$dist/next" "$bin/bfg"
+  "$bin/bfg" --version
+)
+```
+
+</details>
+
 ### Установка оператора
+
+**Через SSH в актуальной сборке** откройте **Настройки → Узлы → Установить по SSH**. На узком экране при наличии узлов сначала нажмите **Добавить узел**. Введите IP, логин и пароль или укажите ключ Ed25519. Сверьте отпечаток и подтвердите установку. Агент настроит запуск Оператора при загрузке узла, запустит его и проверит связь после закрытия SSH. Приём подключений к `0.0.0.0:7744` включается при старте агента. Для Debian x86-64 с Windows нужна сборка со встроенным Linux-оператором. [Подробнее об установке и запуске](https://github.com/ogoun/ZeroAgent/blob/v0.0.3/README.ru.md#установить-по-ssh). После подключения [проверьте узел из чата](https://github.com/ogoun/ZeroAgent/blob/v0.0.3/README.ru.md#поручение-из-чата).
+
+**Вручную с приглашением**
 
 **На узле** выполните блок из раздела [Установка агента](#установка-агента) для ОС узла до проверки версии включительно. Оператор встроен в тот же `bfg`. На узле не нужны `bfg ui`, модель или токен памяти. Например, для агента на Windows и узла на Debian выполните на Debian только блок Linux.
 
-**На машине агента** замените во всех примерах `192.168.1.10` на её IP, доступный узлу. Разрешите входящий TCP на порт `7744` только с адреса узла. В первом терминале запустите приём подключений и оставьте его открытым.
+**На машине агента** замените во всех примерах `192.168.1.10` на её IP, доступный узлу. Разрешите входящий TCP на порт `7744` только с адреса узла. Если агент уже слушает порт, пропустите следующую команду. Иначе в первом терминале запустите приём подключений и оставьте его открытым.
 
 ```sh
 bfg operator serve --listen 192.168.1.10:7744
 ```
 
-Вместо этой команды можно включить приём в **Настройки → Узлы** в `bfg ui` на том же адресе. Во втором терминале агента под тем же пользователем выпустите приглашение для узла с уникальным именем.
+Адрес приёма в `bfg ui` можно проверить в **Настройки → Узлы**. Во втором терминале агента под тем же пользователем выпустите приглашение для узла с уникальным именем.
 
 ```sh
 bfg operator invite node-1
@@ -136,7 +185,7 @@ bfg operator invite node-1
 ```powershell
 & {
   $ticket = Read-Host 'bfg invite' -AsSecureString
-  [Net.NetworkCredential]::new('', $ticket).Password | bfg operator join --agent 192.168.1.10:7744
+  [Net.NetworkCredential]::new('', $ticket).Password | bfg operator join --agent 192.168.1.10:7744 --autostart
 }
 ```
 
@@ -146,20 +195,20 @@ bfg operator invite node-1
 (
   IFS= read -rs -p 'bfg invite > ' ticket
   echo
-  printf '%s\n' "$ticket" | bfg operator join --agent 192.168.1.10:7744
+  printf '%s\n' "$ticket" | bfg operator join --agent 192.168.1.10:7744 --autostart
 )
 ```
 
-На узле проверьте связь первой командой. Если проверка прошла успешно, запустите оператор второй командой. Для остановки нажмите Ctrl+C.
+На узле параметр `--autostart` регистрирует запуск при загрузке и сразу запускает Оператор. В Linux нужен systemd, в Windows нужны права на создание задачи при загрузке. Проверьте обе настройки на узле. Для каждой ожидается `enabled`.
 
 ```sh
-bfg operator run --once
-bfg operator run
+bfg operator autostart status
+bfg operator updates status
 ```
 
-**На агенте** выполните `bfg operator list`. Рядом с `node-1` должно появиться время последнего ответа. Чтобы разрешить отчёты о слушающих TCP-портах, запускайте на узле `bfg operator run --allow-listeners`. Доступ доверенного проекта к узлу выдаётся в **Настройки → Узлы**.
+**На агенте** выполните `bfg operator list`. Рядом с `node-1` должно появиться время последнего ответа. В разделе **Оператор** проверьте версию. Если вы запускали отдельный `operator serve`, после перезапуска используйте тот же адрес. После подключения Оператор сам получает новую подписанную версию во время простоя. Для групповых заданий дайте доверенному проекту доступ к узлам.
 
-После перезапуска снова включите приём на прежнем адресе и выполните на узле `bfg operator run`. Повторная регистрация не нужна. Для отключения остановите оператор, выполните `bfg operator revoke node-1` на агенте и `bfg operator forget node-1` на узле.
+Для ручного запуска без службы при первой регистрации уберите `--autostart`, затем выполните на узле `bfg operator run`. Уже зарегистрированному узлу достаточно `bfg operator autostart enable`. Для отключения остановите Оператор, выполните `bfg operator revoke node-1` на агенте и `bfg operator forget node-1` на узле.
 
 ### Подключение к серверу ZeroAIMemory
 
@@ -168,21 +217,21 @@ bfg operator run
 <details>
 <summary><strong>Если сервера ещё нет · установить ZeroAIMemory на Windows или Linux</strong></summary>
 
-Выполните один блок на машине сервера. Он скачает [ZeroAIMemory 0.0.44 для CPU](https://github.com/ogoun/ZeroAIMemory/releases/tag/v0.0.44), проверит SHA-256 и запустит сервер с полнотекстовым поиском. Когда появится запрос, задайте пароль `admin`. В `config.toml` попадёт только его хеш. Сервер доступен с этой машины. Для удалённого доступа настройте HTTPS через обратный прокси.
+Выполните один блок на машине сервера. Он скачает [ZeroAIMemory 0.0.45 для CPU](https://github.com/ogoun/ZeroAIMemory/releases/tag/v0.0.45), проверит SHA-256 и запустит сервер с полнотекстовым поиском. Когда появится запрос, задайте пароль `admin`. В `config.toml` попадёт только его хеш. Сервер доступен с этой машины. Для удалённого доступа настройте HTTPS через обратный прокси.
 
 **Windows x64 · PowerShell**
 
 ```powershell
 & {
   $ErrorActionPreference = 'Stop'
-  $pkg = 'zam-server-0.0.44-windows-x64-cpu'
-  $url = 'https://github.com/ogoun/ZeroAIMemory/releases/download/v0.0.44'
+  $pkg = 'zam-server-0.0.45-windows-x64-cpu'
+  $url = 'https://github.com/ogoun/ZeroAIMemory/releases/download/v0.0.45'
   $zip = Join-Path $env:TEMP "$pkg.zip"
   $dir = Join-Path $env:LOCALAPPDATA $pkg
   if (Test-Path -LiteralPath $dir) { throw 'Already installed' }
   curl.exe -fL --retry 2 "$url/$pkg.zip" -o $zip
   if ($LASTEXITCODE -ne 0) { throw 'Download failed' }
-  if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne '61a0ddebb3d26d544653cf73faf9589dd9c10ebe4a08daf1e90440f4c578c557') { throw 'SHA256' }
+  if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne 'daae19beb0787ceb975d1023e9751017d4d46313d70b8eb7d71cdfe9321dd01e') { throw 'SHA256' }
   Expand-Archive -LiteralPath $zip -DestinationPath $env:LOCALAPPDATA
   Set-Location -LiteralPath $dir
   $hash = .\zam-server.exe hash-password
@@ -199,15 +248,15 @@ bfg operator run
 (
   set -eu
   umask 077
-  pkg=zam-server-0.0.44-linux-x64-cpu
-  url=https://github.com/ogoun/ZeroAIMemory/releases/download/v0.0.44
+  pkg=zam-server-0.0.45-linux-x64-cpu
+  url=https://github.com/ogoun/ZeroAIMemory/releases/download/v0.0.45
   cd "$HOME"
   if [ -e "$pkg" ]; then
     echo 'Already installed' >&2
     exit 1
   fi
   curl -fL --retry 2 "$url/$pkg.tar.gz" -o "$pkg.tar.gz"
-  echo "d2bf5982f1b73db18bced7fe0429de0cecea5622fb81a915c04760c07cc53c88  $pkg.tar.gz" | sha256sum -c -
+  echo "51beeb240252089226e7a6120082a8f4d6c60e77546e6fd742de12baa9ae422b  $pkg.tar.gz" | sha256sum -c -
   tar -xzf "$pkg.tar.gz"
   cd "$pkg"
   hash=$(./zam-server hash-password)
@@ -223,14 +272,14 @@ bfg operator run
 **Windows**
 
 ```powershell
-Set-Location -LiteralPath "$env:LOCALAPPDATA\zam-server-0.0.44-windows-x64-cpu"
+Set-Location -LiteralPath "$env:LOCALAPPDATA\zam-server-0.0.45-windows-x64-cpu"
 .\zam-server.exe serve --config config.toml
 ```
 
 **Linux**
 
 ```bash
-cd "$HOME/zam-server-0.0.44-linux-x64-cpu" && ./zam-server serve --config config.toml
+cd "$HOME/zam-server-0.0.45-linux-x64-cpu" && ./zam-server serve --config config.toml
 ```
 
 </details>
