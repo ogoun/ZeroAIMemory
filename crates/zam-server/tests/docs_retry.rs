@@ -344,12 +344,19 @@ async fn retry_is_idempotent() {
     let n = note(&a, "knowledge", "повтор/дважды").await;
     upload(&a, &a.token, &n, "t.csv", &csv("гравитон")).await;
     let d = wait_done(&a, user, &n, "t.csv").await;
+    // wait_done видит коммит раньше, чем обработчик отпускает блоб.
+    // Сначала займём его сами, затем воспроизведём ошибку разбора.
+    let hold = tokio::time::timeout(LIMIT, async {
+        loop {
+            if let Some(guard) = a.st.docs.hold_blob(user, &d.blob_sha256) {
+                break guard;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("после разбора обработчик должен освободить блоб");
     fail_doc(&a, user, &d, "parse_timeout").await;
-    // блоб «разбирается в другом слоте»: документ остаётся `pending`
-    let hold =
-        a.st.docs
-            .hold_blob(user, &d.blob_sha256)
-            .expect("блоб свободен");
     let body = json!({"ids": [d.id]});
     let j = retry_ok(&a, "knowledge", body.clone()).await;
     assert_eq!(j["queued"], 1, "{j}");
