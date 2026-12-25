@@ -65,7 +65,7 @@
   }
 
   let { users, ownId, heading = 'Пользователи', route, reveal, refresh = null, onchange, onexpired }: Props = $props();
-  let dialogScope = $state<{ user: string; project?: Space } | null>(null);
+  let dialogScope = $state<{ user: string; project?: Space; journal?: boolean } | null>(null);
 
   // Ключи состояния: `u|<user>` — пространства пользователя, `sol|<user>` — группа решений,
   // `s|<user>|<ref>` — корень пространства, `n|<user>|<ref>|<path>` — папка, `t|<user>` — корзина.
@@ -843,6 +843,16 @@
       {@const js = journalsOf(s.kind)}
       {#if s.kind === 'solution'}
         {@render searchRow(uid, depth + 1, s)}
+        {#if uid === ownId && s.agent_solution_id}
+          <div class="tree-row" style:--depth={depth + 1}>
+            <span class="twisty"></span>
+            <button type="button" class="label memory-link" aria-haspopup="dialog"
+              aria-label={'В работе' + ' · ' + s.name} onclick={() => (dialogScope = { user: uid, project: s, journal: true })}>
+              {@render icon('j-tasks')}
+              <span class="name">В работе</span>
+            </button>
+          </div>
+        {/if}
       {/if}
       {#if s.kind === 'rules' && rules[uid]?.warning === 'rules_heavy'}
         <div class="tree-note heavy" role="note" style:--depth={depth + 1}>
@@ -992,7 +1002,7 @@
 </nav>
 
 {#if dialogScope}
-  {#await import('./MemorySearch.svelte') then module}
+  {#await import('./MemoryDialog.svelte') then module}
     <module.default {...dialogScope} {onexpired} onclose={() => (dialogScope = null)} />
   {:catch error}
     <LazyFail {error} label="Окно не загрузилось">

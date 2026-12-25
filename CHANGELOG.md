@@ -5,6 +5,22 @@
 
 ## [Unreleased]
 
+## [0.0.45] - 2026-12-25
+
+### English
+
+- In a project, open **Work in progress** to review separate ZeroAgent conversations, snapshots and saved actions. Follow a session link to open it in a new tab. Older clients may only have a snapshot.
+- ZeroAgent 0.0.3 can record masked steps in trusted projects with `/memory full`, write access and session logging. On the original computer, type **Continue** to resume a compatible paused task. A second device can read the journal.
+- Memory search offers a spelling correction when the visible results support a single alternative. You can edit the query before running it.
+- No database migration is needed when upgrading from 0.0.44.
+
+### Русский
+
+- В проекте откройте **В работе**. Здесь видны отдельные диалоги ZeroAgent, снимки и сохранённые действия. Ссылка открывает сеанс в отдельной вкладке. Для старых клиентов может быть доступен только снимок.
+- ZeroAgent 0.0.3 записывает шаги после маскирования в доверенных проектах при режиме `/memory full`, праве записи и включённом журнале сеансов. На исходном компьютере команда **Продолжай** позволяет вернуться к совместимой задаче на паузе. С другого устройства можно читать журнал.
+- Поиск по памяти предлагает исправить опечатку, если в видимых результатах найден единственный подходящий вариант. Перед отправкой запрос можно отредактировать.
+- При обновлении с 0.0.44 миграция базы не требуется.
+
 ## [0.0.44] - 2026-12-21
 
 ### English

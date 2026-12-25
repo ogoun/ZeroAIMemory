@@ -13,6 +13,28 @@ import {
   sessionEnd,
   type TreeSession,
 } from '../src/lib/sessionTree.ts';
+import { groupWork, topSessions, workTitle, type WorkEntry } from '../src/lib/workJournal.ts';
+
+test('work separates projects, areas, legacy and parallel conversations', () => {
+  const branch = '019b37bf-250b-7518-be12-0ec2c480221b';
+  function make(id: string, key: string, area = 'a', prompt = 'continue'): WorkEntry {
+    return { session: { id, agent: 'zero-agent', solution: 'one', agent_type: 'top', area },
+      first: { agent: 'zero-agent', turn_key: key, prompt }, incomplete: false } as WorkEntry;
+  }
+  const rows = [make('r2', branch), make('r1', branch, 'a', 'original goal'), make('r3', branch, 'b'),
+    make('r4', '1'), make('r5', '1'), make('r6', branch.replace('019b','019c'))];
+  const groups = groupWork(rows);
+  assert.equal(groups.length, 5);
+  assert.equal(workTitle(groups[0]), 'original goal');
+  const resume = make('r7', branch, 'a', 'Продолжай!');
+  resume.snap = { data: { prompts: ['Продолжай!'], compact_summary:
+    'Selected memory task ZeroAIMemory: [in_progress] Проверка отчёта — далее: Сверить итог\nGoal Продолжай!' } } as WorkEntry['snap'];
+  assert.equal(workTitle([resume]), 'Проверка отчёта');
+  assert.equal(workTitle([rows[0]]), 'r2');
+  const ok = rows[0].session;
+  assert.deepEqual(topSessions([ok, { ...ok, agent: 'other' }, { ...ok, solution: 'two' },
+    { ...ok, parent_id: 'p' }, { ...ok, agent_type: 'child' }], 'one'), [ok]);
+});
 
 /** Сессия: id, родитель, начало и последнее обращение (минуты от 00:00 одной даты). */
 function s(id: string, parent: string | null, start: number, last = start): TreeSession {

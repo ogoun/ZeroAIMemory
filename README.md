@@ -379,6 +379,12 @@ Run `bfg ui` in the project and enter the code printed by the terminal. Open the
 
 Keep a valid `.zeroaimemory/solution.toml`. If the project already exists on the server, choose it in the UI or use `/memory bind ID` in a trusted folder. Use `/memory init` for a new solution. Confirm the result with `/memory status`. Choose `/memory` for hints, `/memory read` for retrieval or `/memory full` for authorized writes and snapshots. In the terminal, pass the token through `ZA_MEMORY_TOKEN`.
 
+### ZeroAgent work history
+
+Open your project and select **Work in progress**. Expand a conversation to see its snapshots, then select **Conversation and actions** to read the saved steps. A link opens the session in a separate tab. Use **Refresh** to check for changes. The view covers up to 500 recent sessions in the project. Older clients may only provide a snapshot. An open session can also indicate a disconnected client.
+
+To record steps, use a version of bfg with journal support, a trusted project, `/memory full`, write access and session logging. The agent stores masked messages and action summaries. Raw tool output stays on the original device. On that device, type **Continue** to resume a compatible paused run. From another device you can review saved steps. Verify outstanding Operator jobs before making changes.
+
 ## Work with memory
 
 Use search to locate records, then open the ones relevant to the task. Long notes support summaries, outlines and focused retrieval. Session recall can avoid returning unchanged content. Inspect the sources and revision before recording a decision.
