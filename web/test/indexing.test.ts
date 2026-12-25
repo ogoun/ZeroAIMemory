@@ -3,6 +3,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { warningText } from '../src/lib/indexing.ts';
+import './searchSuggestion.test.ts';
 
 test('warningText: предупреждения поиска переведены, неизвестное — как есть', () => {
   // строки сервера: `WARN_*` в crates/zam-server/src (api/search, index_state, rerank)

@@ -336,6 +336,10 @@ including Human, Knowledge, Rules and accessible Team materials. Use the first i
 inside a project to limit results to that project. Enter submits, Shift+Enter inserts
 a line break and Esc closes the dialog. Each question is searched independently.
 
+For a possible typo, the dialog can suggest a revised query using words from at
+least two of the returned sources. Select it to edit the draft. Only you can
+submit the new query. The original results stay visible.
+
 Search uses the agent's prompt retrieval path. It returns up to 12 sources. Open any
 link to check the original. If an eligible local model is available, the dialog also
 shows a Markdown answer based on the excerpts. When the model is unavailable the

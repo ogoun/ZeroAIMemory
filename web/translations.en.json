@@ -10,6 +10,7 @@
   "Поиск в проекте": "Search this project",
   "Поиск по всей памяти": "Search all memory",
   "Поиск по памяти": "Search memory",
+  "Возможно, вы искали": "Did you mean",
   "Все проекты и разделы, включая Human": "All projects and sections, including Human",
   "Что найти в памяти?": "What would you like to find?",
   "Откройте найденные материалы по ссылкам. Если подключена локальная модель, она также подготовит ответ.": "Open the sources using the links. A connected local model will also draft an answer.",

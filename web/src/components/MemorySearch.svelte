@@ -4,6 +4,7 @@
   import { JOURNAL_OF_KIND } from '../lib/journals';
   import { href } from '../lib/router';
   import { snippetParts } from '../lib/snippet';
+  import { searchSuggestion } from '../lib/searchSuggestion';
   import { spaceLabel } from '../lib/spaceNames';
 
   let { user, project, onclose, onexpired }: {
@@ -14,7 +15,7 @@
   } = $props();
 
   type Result = { items: SearchItem[]; answer_html: string | null; model: 'links' | 'answered' | 'unavailable' };
-  type Turn = { question: string; result?: Result; error?: string };
+  type Turn = { question: string; result?: Result; error?: string; suggestion?: string | null };
   let turns = $state<Turn[]>([]);
   let query = $state('');
   let field = $state<HTMLTextAreaElement>();
@@ -44,7 +45,8 @@
   function cancel() {
     pending?.abort();
     pending = undefined;
-    query = turns.pop()?.question ?? '';
+    const cancelled = turns.pop();
+    if (!query) query = cancelled?.question ?? '';
     field?.focus();
   }
 
@@ -62,7 +64,10 @@
     try {
       const result = await call<Result>('POST', 'search/dialog',
         { query: question, solution: project ? spaceRef(project) : undefined }, user, controller.signal);
-      if (!controller.signal.aborted) turn.result = result;
+      if (!controller.signal.aborted) {
+        turn.result = result;
+        turn.suggestion = searchSuggestion(question, result.items);
+      }
     } catch (e) {
       if (controller.signal.aborted) return;
       if (e instanceof ApiError && e.status === 401) onexpired();
@@ -95,6 +100,15 @@
               <p class="error" role="alert">{turn.error}</p>
             {:else if turn.result}
               {@const result = turn.result}
+              {#if turn.suggestion && turn === turns[turns.length - 1] && !query && !pending}
+                <button class="suggestion" type="button" onclick={() => {
+                  if (query || pending || !turn.suggestion) return;
+                  query = turn.suggestion;
+                  field?.focus();
+                }}>
+                  <span>Возможно, вы искали</span> <strong>{turn.suggestion}</strong>
+                </button>
+              {/if}
               {#if !result.items.length}
                 <p class="muted">Совпадений нет. Попробуйте другие слова.</p>
               {:else}
@@ -158,6 +172,7 @@
   .history { overflow-y: auto; overscroll-behavior: contain; padding: 20px; overflow-wrap: anywhere; }
   .empty { margin: 12vh auto 0; text-align: center; max-width: 410px; line-height: 1.55; }
   .empty strong { font-size: 21px; }
+  .suggestion { display: block; max-width: 100%; margin: 12px 0; white-space: normal; overflow-wrap: anywhere; text-align: left; min-height: 44px; }
   .empty p, small { color: var(--muted); }
   article + article { border-top: 1px solid var(--border); margin-top: 20px; padding-top: 20px; }
   .question { width: fit-content; max-width: 88%; margin: 0 0 18px auto; padding: 10px 14px;
