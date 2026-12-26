@@ -43,9 +43,9 @@
 
 ### Установка агента
 
-Выберите свою ОС и скопируйте блок целиком. Команды скачивают [ZeroAgent 0.0.6](https://github.com/ogoun/ZeroAgent/releases/tag/v0.0.6), сверяют SHA-256, добавляют `bfg` в пользовательский `PATH` и выводят `bfg 0.0.6`. Это первая установка под обычным пользователем. Если уже есть другая версия, сначала проверьте `Get-Command bfg` или `command -v bfg`.
+Выберите свою ОС и скопируйте блок целиком. Команды скачивают [ZeroAgent 0.0.7](https://github.com/ogoun/ZeroAgent/releases/tag/v0.0.7), сверяют SHA-256, добавляют `bfg` в пользовательский `PATH` и выводят `bfg 0.0.7`. Это первая установка под обычным пользователем. Если уже есть другая версия, сначала проверьте `Get-Command bfg` или `command -v bfg`.
 
-Для дополнительной [проверки подписи](https://github.com/ogoun/ZeroAgent/blob/v0.0.6/docs/release.md) уберите строку `bfg --version` из блока и выполните её после проверки.
+Для дополнительной [проверки подписи](https://github.com/ogoun/ZeroAgent/blob/v0.0.7/docs/release.md) уберите строку `bfg --version` из блока и выполните её после проверки.
 
 <details>
 <summary><strong>Windows x64 · PowerShell 5.1 или новее</strong></summary>
@@ -55,15 +55,15 @@
 ```powershell
 & {
   $ErrorActionPreference = 'Stop'
-  $pkg = 'ZeroAgent-0.0.6-windows-x86_64'
-  $url = 'https://github.com/ogoun/ZeroAgent/releases/download/v0.0.6'
+  $pkg = 'ZeroAgent-0.0.7-windows-x86_64'
+  $url = 'https://github.com/ogoun/ZeroAgent/releases/download/v0.0.7'
   $root = Join-Path $env:LOCALAPPDATA 'Programs'
   $bin = Join-Path $root $pkg
   $zip = Join-Path $env:TEMP "$pkg.zip"
   if (Test-Path -LiteralPath $bin) { throw 'Already installed' }
   curl.exe -fL --retry 2 "$url/$pkg.zip" -o $zip
   if ($LASTEXITCODE -ne 0) { throw 'Download failed' }
-  if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne 'ade1042400861a4cdecc83d8b48fe5eeea39ec70ae855ef168716f855647f013') { throw 'SHA256' }
+  if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne '8386a64a7a2d855004d465938c93b2b2bafc92efbef2e403a3575fa85365898f') { throw 'SHA256' }
   Expand-Archive -LiteralPath $zip -DestinationPath $root
   $old = [Environment]::GetEnvironmentVariable('Path', 'User')
   if ($bin -notin ($old -split ';')) {
@@ -85,17 +85,17 @@
 export PATH="$HOME/.local/bin:$PATH"
 (
   set -eu
-  pkg=ZeroAgent-0.0.6-linux-x86_64
-  url=https://github.com/ogoun/ZeroAgent/releases/download/v0.0.6
+  pkg=ZeroAgent-0.0.7-linux-x86_64
+  url=https://github.com/ogoun/ZeroAgent/releases/download/v0.0.7
   mkdir -p "$HOME/.local/opt"
   cd "$HOME/.local/opt"
-  dist="$HOME/.local/bin/versions/0.0.6"
+  dist="$HOME/.local/bin/versions/0.0.7"
   if [ -e "$HOME/.local/bin/bfg" ] || [ -L "$HOME/.local/bin/bfg" ] || [ -e "$dist" ]; then
     echo 'Already installed' >&2
     exit 1
   fi
   curl -fL --retry 2 "$url/$pkg.tar.gz" -o "$pkg.tar.gz"
-  echo "a06f8b04b4837daec566c33b8a51b0c79d70ff30d2cb9ba8f1dfe55a3214b8a5  $pkg.tar.gz" | sha256sum -c -
+  echo "5ab15ea4291536d92b73e43adade06d9977f718055f2a3d3fdcd23dc23f0f40f  $pkg.tar.gz" | sha256sum -c -
   mkdir -p "$HOME/.local/bin/versions"
   mkdir -m 755 "$dist"
   tar -xzf "$pkg.tar.gz" --strip-components=1 -C "$dist"
@@ -109,7 +109,7 @@ export PATH="$HOME/.local/bin:$PATH"
 
 </details>
 
-Сохраните папку установки в Windows и `~/.local/bin/versions/0.0.6` в Linux. Там находятся подписанные пакеты Оператора для обеих ОС.
+Сохраните папку установки в Windows и `~/.local/bin/versions/0.0.7` в Linux. Там находятся подписанные пакеты Оператора для обеих ОС.
 
 **Первый запуск.** Откройте терминал в папке проекта. Если локальный сервер llama.cpp уже работает на `http://127.0.0.1:8080`, агент использует его по умолчанию. Для диалога нужна модель с поддержкой вызова инструментов. Для настройки узлов и памяти модель можно пока не запускать.
 
@@ -125,12 +125,12 @@ bfg ui
 
 ZeroAgent проверит подписи обоих пакетов Оператора, сохранит прежний файл в `versions/<версия>/previous` рядом с `bfg` и перезапустится по тому же адресу. Во вкладке восстановятся проект, диалог и текстовые черновики. Приостановленные задачи останутся на паузе. Если новый интерфейс не запустится, агент попробует вернуться к прежней версии. Отдельный relay обновляйте отдельно.
 
-При открытии вкладки владельца и раз в час, пока она видна, агент проверяет релизы на GitHub. Проект, сообщения и ключи моделей туда не передаются. Отключить проверку можно через `ZA_NO_UPDATE_CHECK=1` до запуска. [Подробнее об обновлении и восстановлении](https://github.com/ogoun/ZeroAgent/blob/v0.0.6/docs/release.md).
+При открытии вкладки владельца и раз в час, пока она видна, агент проверяет релизы на GitHub. Проект, сообщения и ключи моделей туда не передаются. Отключить проверку можно через `ZA_NO_UPDATE_CHECK=1` до запуска. [Подробнее об обновлении и восстановлении](https://github.com/ogoun/ZeroAgent/blob/v0.0.7/docs/release.md).
 
 <details>
 <summary><strong>Как перейти с 0.0.1 или 0.0.2</strong></summary>
 
-Дождитесь окончания работы и закройте экземпляры агента. Сохраните профиль. В Windows выполните блок установки выше. Он добавит новую папку в начало пользовательского PATH. Проверьте путь через `Get-Command bfg`. Если в Linux вы устанавливали агент в `~/.local/bin`, используйте этот блок вместо первой установки. Он сохранит прежний файл в `versions/0.0.6/previous`.
+Дождитесь окончания работы и закройте экземпляры агента. Сохраните профиль. В Windows выполните блок установки выше. Он добавит новую папку в начало пользовательского PATH. Проверьте путь через `Get-Command bfg`. Если в Linux вы устанавливали агент в `~/.local/bin`, используйте этот блок вместо первой установки. Он сохранит прежний файл в `versions/0.0.7/previous`.
 
 ```bash
 (
@@ -141,14 +141,14 @@ ZeroAgent проверит подписи обоих пакетов Операт
     "bfg 0.0.1"|"bfg 0.0.2") ;;
     *) echo 'Check the installed version' >&2; exit 1 ;;
   esac
-  pkg=ZeroAgent-0.0.6-linux-x86_64.tar.gz
-  dist="$bin/versions/0.0.6"
+  pkg=ZeroAgent-0.0.7-linux-x86_64.tar.gz
+  dist="$bin/versions/0.0.7"
   mkdir -p "$bin/versions"
   mkdir -m 755 "$dist"
-  curl -fL --retry 2 "https://github.com/ogoun/ZeroAgent/releases/download/v0.0.6/$pkg" -o "$dist/$pkg"
-  echo "a06f8b04b4837daec566c33b8a51b0c79d70ff30d2cb9ba8f1dfe55a3214b8a5  $dist/$pkg" | sha256sum -c -
+  curl -fL --retry 2 "https://github.com/ogoun/ZeroAgent/releases/download/v0.0.7/$pkg" -o "$dist/$pkg"
+  echo "5ab15ea4291536d92b73e43adade06d9977f718055f2a3d3fdcd23dc23f0f40f  $dist/$pkg" | sha256sum -c -
   tar -xzf "$dist/$pkg" --strip-components=1 -C "$dist"
-  test "$("$dist/bfg" --version)" = "bfg 0.0.6"
+  test "$("$dist/bfg" --version)" = "bfg 0.0.7"
   install -Dm755 "$bin/bfg" "$dist/previous/bfg"
   install -m755 "$dist/bfg" "$dist/next"
   mv -T "$dist/next" "$bin/bfg"
@@ -160,7 +160,7 @@ ZeroAgent проверит подписи обоих пакетов Операт
 
 ### Установка оператора
 
-**Через SSH в актуальной сборке** откройте **Настройки → Узлы → Установить по SSH**. На узком экране при наличии узлов сначала нажмите **Добавить узел**. Введите IP, логин и пароль или укажите ключ Ed25519. Сверьте отпечаток и подтвердите установку. Агент настроит запуск Оператора при загрузке узла, запустит его и проверит связь после закрытия SSH. Приём подключений к `0.0.0.0:7744` включается при старте агента. Для Debian x86-64 с Windows нужна сборка со встроенным Linux-оператором. [Подробнее об установке и запуске](https://github.com/ogoun/ZeroAgent/blob/v0.0.6/README.ru.md#установить-по-ssh). После подключения [проверьте узел из чата](https://github.com/ogoun/ZeroAgent/blob/v0.0.6/README.ru.md#поручение-из-чата).
+**Через SSH в актуальной сборке** откройте **Настройки → Узлы → Установить по SSH**. На узком экране при наличии узлов сначала нажмите **Добавить узел**. Введите IP, логин и пароль или укажите ключ Ed25519. Сверьте отпечаток и подтвердите установку. Агент настроит запуск Оператора при загрузке узла, запустит его и проверит связь после закрытия SSH. Приём подключений к `0.0.0.0:7744` включается при старте агента. Для Debian x86-64 с Windows нужна сборка со встроенным Linux-оператором. [Подробнее об установке и запуске](https://github.com/ogoun/ZeroAgent/blob/v0.0.7/README.ru.md#установить-по-ssh). После подключения [проверьте узел из чата](https://github.com/ogoun/ZeroAgent/blob/v0.0.7/README.ru.md#поручение-из-чата).
 
 **Вручную с приглашением**
 
