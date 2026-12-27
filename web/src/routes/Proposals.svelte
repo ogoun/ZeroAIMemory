@@ -134,7 +134,7 @@
       .catch((e) => (spacesError = errorText(e)));
   });
   /** Проект предложения: пространство основной записи уборки или источника кандидата в Rules. */
-  const projectOf = (x: Item): string => (x.type === 'tidy' ? (x.records?.[0]?.space ?? '') : (x.source_space ?? '')) || '';
+  const projectOf = (x: Item): string => (x.type === 'tidy' ? x.records?.[0]?.space : x.source_space) ?? '';
   const projectName = (id: string | null | undefined): string => spaceLabelOf(labels, id);
   /** Право записи сессии в пространстве записи (реестр прав, M7.7 §13.6; его наполняет и чтение
    * пространств этой страницы — `spaceLabels`): без него кнопок решения и действий записи нет. */
@@ -384,36 +384,25 @@
   function suggestionsOf(r: TidyRecord): LinkSuggestion[] {
     const t = tidy;
     if (!t) return [];
-    const live: LinkSuggestion[] = (factsOf(r.ref)?.related ?? []).map((x) => ({
+    const suggestion = (
+      x: Omit<LinkSuggestion, 'space' | 'why'>,
+      space: string,
+      why: string[],
+    ): LinkSuggestion => ({
       ref: x.ref,
       title: x.title,
-      space: spaceLabel({ id: x.space, kind: x.space_kind, name: x.space_name }),
+      space,
       kind: x.kind,
       insight_kind: x.insight_kind,
       certainty: x.certainty,
       created_at: x.created_at,
-      why: x.why,
-    }));
-    const named: LinkSuggestion[] = (t.related ?? []).map((x) => ({
-      ref: x.ref,
-      title: x.title,
-      space: projectName(x.space),
-      kind: x.kind,
-      insight_kind: x.insight_kind,
-      certainty: x.certainty,
-      created_at: x.created_at,
-      why: ['named'],
-    }));
-    const pair: LinkSuggestion[] = (t.records ?? []).map((x) => ({
-      ref: x.ref,
-      title: x.title,
-      space: projectName(x.space),
-      kind: x.kind,
-      insight_kind: x.insight_kind,
-      certainty: x.certainty,
-      created_at: x.created_at,
-      why: ['pair'],
-    }));
+      why,
+    });
+    const live = (factsOf(r.ref)?.related ?? []).map((x) =>
+      suggestion(x, spaceLabel({ id: x.space, kind: x.space_kind, name: x.space_name }), x.why),
+    );
+    const named = (t.related ?? []).map((x) => suggestion(x, projectName(x.space), ['named']));
+    const pair = (t.records ?? []).map((x) => suggestion(x, projectName(x.space), ['pair']));
     return mergeSuggestions(r.ref, [live, named, pair]);
   }
 
@@ -654,18 +643,14 @@
   <StatusTabs label="Тип предложений" tabs={[...tabs]} selected={tab} onselect={(id) => selectTab(id as Tab)} noun={OPEN_FORMS}>
     {#if tab === 'rule'}
       <p class="muted small intro">
-        Кандидаты в Rules — правила, которые агент или подключённая модель предлагают в Rules: поведение для всех проектов
-        агента. Rules приходят агенту в каждой сессии, поэтому кандидата принимает или отклоняет только человек; заметка Rules
-        создаётся от вашего имени, происхождение — в её истории.
+        Агент или модель предлагает правила. Вы решаете, принять ли их для проекта или для всех сессий. История сохранит источник и ваше решение.
       </p>
     {:else if tab === 'tidy'}
       <p class="muted small intro">
-        Уборка памяти: ночью сервер находит в ваших решениях и Knowledge почти-дубли, противоречия, устаревшие и шумные записи
-        и записи, которых не находят пробы, а агент или подключённая модель предлагает для каждой одну операцию. Само ничего не
-        меняется: операцию выполняете вы — от вашего имени на текущей ревизии записи, история остаётся, удаления нет.
+        Ночью сервер ищет повторы, противоречия и записи, которые устарели, мешают поиску или не находятся. Вы выбираете, какие правки применить. Записи и их история сохраняются.
       </p>
     {:else}
-      <p class="muted small intro">Предложения записей и заметок в общую память команды. Публикацию подтверждает владелец источника; противоречия и выбранные настройками записи дополнительно рассматривает модератор.</p>
+      <p class="muted small intro">Публикацию в памяти команды подтверждает владелец источника. Противоречия и записи, указанные в настройках, проверяет ещё и модератор.</p>
     {/if}
     {#if error}<p class="error" role="alert">Не удалось получить предложения: {error}</p>{/if}
 
@@ -749,7 +734,10 @@
           {/await}
         {:else if card && tidy && decision && buttons}
           {@const c = card}
-          {@const main = (tidy.records ?? [])[0]}
+          {@const records = tidy.records ?? []}
+          {@const main = records[0]}
+          {@const canEditRecords = records.every((r) => writableIn(r.space))}
+          {@const extraSignals = (tidy.signals ?? []).filter((s) => !SIGNALS_IN_RECORDS.has(s.name))}
           <article class="card panel" aria-label="Карточка предложения уборки">
             <header>
               <h2>{tidyTitle(tidy)}</h2>
@@ -762,7 +750,7 @@
               </div>
               {#if CANDIDATE_NOTE[tidy.candidate]}<p class="muted small note">{CANDIDATE_NOTE[tidy.candidate]}</p>{/if}
             </header>
-            {#if decision.show && (tidy.records ?? []).every((r) => writableIn(r.space))}
+            {#if decision.show && canEditRecords}
               <!-- решение — сразу под шапкой, до операции, диффа и записей (правило Г); подписи —
                    глагол операции и вид записи, под кнопкой — последствие (решение 185); под рядом —
                    «Объяснить» отдельным блоком (§13.4) -->
@@ -792,7 +780,7 @@
               proposal={c.id}
               explain={c.explain}
               open={c.status === 'proposed' && !tidy.stale}
-              writable={(tidy.records ?? []).every((r) => writableIn(r.space))}
+              writable={canEditRecords}
               buttons={() => [buttons.apply, buttons.decline]}
               onchange={(s) => explainChanged(c.id, s)}
               onreload={reloadCard}
@@ -818,10 +806,10 @@
               <h3>Довод</h3>
               <p class="reason">{c.reason}</p>
             {/if}
-            {#if (tidy.signals ?? []).some((s) => !SIGNALS_IN_RECORDS.has(s.name))}
+            {#if extraSignals.length}
               <h3>Сигналы</h3>
               <ul class="signals" data-testid="tidy-signals">
-                {#each (tidy.signals ?? []).filter((s) => !SIGNALS_IN_RECORDS.has(s.name)) as s, i (i)}<li>{signalText(s)}</li>{/each}
+                {#each extraSignals as s, i (i)}<li>{signalText(s)}</li>{/each}
               </ul>
             {/if}
             <h3>Записи</h3>

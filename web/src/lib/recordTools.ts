@@ -98,16 +98,16 @@ export interface LinkSuggestion {
 
 /** Подсказки связей записи без повторов: по ссылке, «почему» сливаются; сама запись — нет. */
 export function mergeSuggestions(self: string, lists: readonly (readonly LinkSuggestion[])[]): LinkSuggestion[] {
-  const out: LinkSuggestion[] = [];
+  const out = new Map<string, LinkSuggestion>();
   for (const list of lists) {
     for (const s of list) {
       if (s.ref === self) continue;
-      const have = out.find((x) => x.ref === s.ref);
+      const have = out.get(s.ref);
       if (have) have.why = [...new Set([...have.why, ...s.why])];
-      else out.push({ ...s, why: [...s.why] });
+      else out.set(s.ref, { ...s, why: [...s.why] });
     }
   }
-  return out;
+  return [...out.values()];
 }
 
 /** Запись-доказательство «Подтвердить гипотезу»: более поздняя `theorem`/`axiom`. */

@@ -5,6 +5,16 @@
 
 ## [Unreleased]
 
+### English
+
+- Large suggestion lists group links by record ID while preserving their order and the reasons for each match. The proposals page explains who approves rules, cleanup and team publications.
+- The Markdown renderer uses the same pinned sanitizer as ZeroAgent. Updated web dependencies and the Rust lockfile remove four withdrawn package versions.
+
+### По-русски
+
+- Связанные записи в больших списках группируются по идентификатору. Порядок ссылок и причины совпадений сохраняются. На странице предложений уточнено, кто принимает правила, правки и публикации в общую память.
+- Для Markdown закреплена та же версия очистки HTML, что в ZeroAgent. Обновлены зависимости веб-интерфейса и заменены четыре отозванные версии пакетов Rust.
+
 ## [0.0.45] - 2026-12-25
 
 ### English

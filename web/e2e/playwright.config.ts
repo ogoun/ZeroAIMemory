@@ -15,7 +15,15 @@ export default defineConfig({
   use: {
     channel: 'msedge',
     storageState: `${tmp}guest-state.json`,
-    launchOptions: { args: process.env.E2E_CPU ? ['--disable-gpu'] : [] },
+    launchOptions: {
+      args: [
+        ...(process.env.E2E_CPU ? ['--disable-gpu'] : []),
+        // Exercise plain HTTP without exposing a test server on the LAN.
+        ...(process.env.E2E_HOST === '127.0.0.1'
+          ? ['--host-resolver-rules=MAP memory-http.test 127.0.0.1', '--no-proxy-server']
+          : []),
+      ],
+    },
     headless: true,
     trace: 'retain-on-failure',
   },

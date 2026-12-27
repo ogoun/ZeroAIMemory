@@ -77,3 +77,16 @@ test('record_stale_facts', () => {
   assert.equal(daysSince('2026-11-16T00:00:00Z', Date.parse('2026-11-28T12:00:00Z')), 12);
   assert.equal(daysSince(null), null);
 });
+
+test('mergeSuggestions keeps first-seen order and independent reasons for 5000 records', () => {
+  const rows = Array.from({ length: 5000 }, (_, i) => ({
+    ref: 'k:' + i, title: 'Card ' + i, space: 'Project', why: ['named'],
+  }));
+  const again = rows.toReversed().map((row) => ({ ...row, title: 'Other', why: ['pair', 'named'] }));
+  const result = mergeSuggestions('k:3', [rows, again]);
+  assert.equal(result.length, 4999);
+  assert.equal(result[3].title, 'Card 4');
+  assert.equal(result.at(-1)?.ref, 'k:4999');
+  assert.deepEqual(result[0].why, ['named', 'pair']);
+  assert.deepEqual(rows[0].why, ['named']);
+});
