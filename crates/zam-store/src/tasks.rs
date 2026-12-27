@@ -863,6 +863,20 @@ impl TaskTree {
 /// [`TaskTree::build`] — повторы не в счёт, рёбра задач на циклах `part_of` (и петли) не
 /// учитываются, — то есть `TaskTree::build(…).parent.len()` без чтения самих задач.
 pub(crate) fn subtask_count(edges: &[(Id, Id)]) -> usize {
+    subtask_sources(edges).count()
+}
+
+/// Идентификаторы шагов для фильтра верхнего уровня доски. Достаточно
+/// рёбер между живыми задачами, без заголовков и JSON всех задач.
+pub async fn space_subtask_ids(db: &Db, space_id: Id) -> Result<Vec<Id>, StoreError> {
+    db.read(move |c| {
+        let edges = crate::counts::step_edges(c, space_id)?;
+        Ok(subtask_sources(&edges).collect())
+    })
+    .await
+}
+
+fn subtask_sources(edges: &[(Id, Id)]) -> impl Iterator<Item = Id> {
     let mut seen: HashSet<(Id, Id)> = HashSet::new();
     let mut adj: HashMap<Id, Vec<Id>> = HashMap::new();
     for &(s, p) in edges {
@@ -871,7 +885,7 @@ pub(crate) fn subtask_count(edges: &[(Id, Id)]) -> usize {
         }
     }
     let cyclic = on_cycles(&adj);
-    adj.keys().filter(|s| !cyclic.contains(*s)).count()
+    adj.into_keys().filter(move |s| !cyclic.contains(s))
 }
 
 /// Задачи на циклах графа `adj` (задача → её родители): компоненты сильной связности больше
@@ -949,43 +963,85 @@ fn on_cycles(adj: &HashMap<Id, Vec<Id>>) -> HashSet<Id> {
 /// («M7.2 · Задача 5»).
 pub async fn task_tree(db: &Db, space_id: Id) -> Result<TaskTree, StoreError> {
     db.read(move |c| {
-        let mut st = c.prepare_cached(
-            "SELECT t.id, t.title, t.status, t.updated_at,
-                    json_extract(t.data, '$.claimed_by.until'),
-                    json_extract(t.data, '$.claimed_by.agent'), g.dst_id
-             FROM entries t INDEXED BY entries_feed
-             LEFT JOIN edges g ON g.src_kind = 'entry' AND g.src_id = t.id
-                  AND g.type = 'part_of' AND g.dst_kind = 'entry' AND g.deleted_at IS NULL
-             WHERE t.space_id = ?1 AND t.kind = 'task' AND t.deleted_at IS NULL
-             ORDER BY g.created_at, g.rowid",
-        )?;
-        let mut rows = st.query([space_id])?;
-        let mut nodes: HashMap<Id, TaskNode> = HashMap::new();
-        let mut edges: Vec<(Id, Id)> = Vec::new();
-        // повреждённые `data` и ссылки читаются как отсутствующие (как `TaskData::from_stored`)
-        let text = |r: &rusqlite::Row<'_>, i: usize| -> rusqlite::Result<Option<String>> {
-            Ok(r.get_ref(i)?.as_str().ok().map(str::to_string))
-        };
-        while let Some(r) = rows.next()? {
-            let id: Id = r.get(0)?;
-            // строка на каждое ребро задачи: узел — по первой
-            if let MapEntry::Vacant(slot) = nodes.entry(id) {
-                let status: Option<EntryStatus> = r.get(2)?;
-                slot.insert(TaskNode {
-                    title: r.get(1)?,
-                    status: status.unwrap_or(EntryStatus::Open),
-                    updated_at: crate::time::ts_at(r, 3)?,
-                    claim_until: text(r, 4)?.and_then(|s| s.parse().ok()),
-                    claim_agent: text(r, 5)?,
-                });
-            }
-            if let Some(dst) = text(r, 6)?.and_then(|s| s.parse::<Id>().ok()) {
-                edges.push((id, dst));
-            }
-        }
-        Ok(TaskTree::build(nodes, &edges))
+        let sql = format!("{TASK_COLUMNS} FROM entries t INDEXED BY entries_feed {TASK_LINKS}");
+        let mut st = c.prepare_cached(&sql)?;
+        decode_task_tree(st.query([space_id])?)
     })
     .await
+}
+
+const TASK_COLUMNS: &str = "SELECT t.id, t.title, t.status, t.updated_at,
+                    json_extract(t.data, '$.claimed_by.until'),
+                    json_extract(t.data, '$.claimed_by.agent'), g.dst_id";
+const TASK_LINKS: &str = "LEFT JOIN edges g ON g.src_kind = 'entry' AND g.src_id = t.id
+                  AND g.type = 'part_of' AND g.dst_kind = 'entry' AND g.deleted_at IS NULL
+             WHERE t.space_id = ?1 AND t.kind = 'task' AND t.deleted_at IS NULL
+             ORDER BY g.created_at, g.rowid";
+
+/// Компоненты дерева для страницы или карточки. Обход в обе стороны сохраняет
+/// всех детей родителя, порядок шагов и циклы за границами страницы. UNION
+/// посещает каждый id единожды. На каждом шаге проверяем вид, пространство и
+/// удаление, чтобы чужая задача не стала мостом между компонентами.
+pub async fn task_tree_for(db: &Db, space_id: Id, ids: &[Id]) -> Result<TaskTree, StoreError> {
+    if ids.is_empty() {
+        return Ok(TaskTree::default());
+    }
+    let ids = crate::file_refs::ids_json(ids);
+    db.read(move |c| {
+        // Начинаем с запрошенных id. CROSS JOIN оставляет выборку по ключу
+        // даже в большом пространстве, где у большинства задач нет рёбер.
+        let sql = format!(
+            "WITH RECURSIVE wanted(id) AS (
+                SELECT t.id FROM json_each(?2) j CROSS JOIN entries t ON t.id = j.value
+                WHERE t.space_id = ?1 AND t.kind = 'task' AND t.deleted_at IS NULL
+                UNION
+                SELECT t.id FROM wanted w
+                CROSS JOIN edges g ON g.src_id = w.id
+                CROSS JOIN entries t ON t.id = g.dst_id
+                WHERE g.src_kind = 'entry' AND g.dst_kind = 'entry'
+                  AND g.type = 'part_of' AND g.deleted_at IS NULL
+                  AND t.space_id = ?1 AND t.kind = 'task' AND t.deleted_at IS NULL
+                UNION
+                SELECT t.id FROM wanted w
+                CROSS JOIN edges g ON g.dst_id = w.id
+                CROSS JOIN entries t ON t.id = g.src_id
+                WHERE g.src_kind = 'entry' AND g.dst_kind = 'entry'
+                  AND g.type = 'part_of' AND g.deleted_at IS NULL
+                  AND t.space_id = ?1 AND t.kind = 'task' AND t.deleted_at IS NULL
+            )
+            {TASK_COLUMNS} FROM wanted w CROSS JOIN entries t ON t.id = w.id {TASK_LINKS}"
+        );
+        let mut st = c.prepare_cached(&sql)?;
+        decode_task_tree(st.query(params![space_id, ids])?)
+    })
+    .await
+}
+
+fn decode_task_tree(mut rows: rusqlite::Rows<'_>) -> Result<TaskTree, StoreError> {
+    let mut nodes: HashMap<Id, TaskNode> = HashMap::new();
+    let mut edges: Vec<(Id, Id)> = Vec::new();
+    // повреждённые `data` и ссылки читаются как отсутствующие (как `TaskData::from_stored`)
+    let text = |r: &rusqlite::Row<'_>, i: usize| -> rusqlite::Result<Option<String>> {
+        Ok(r.get_ref(i)?.as_str().ok().map(str::to_string))
+    };
+    while let Some(r) = rows.next()? {
+        let id: Id = r.get(0)?;
+        // строка на каждое ребро задачи: узел — по первой
+        if let MapEntry::Vacant(slot) = nodes.entry(id) {
+            let status: Option<EntryStatus> = r.get(2)?;
+            slot.insert(TaskNode {
+                title: r.get(1)?,
+                status: status.unwrap_or(EntryStatus::Open),
+                updated_at: crate::time::ts_at(r, 3)?,
+                claim_until: text(r, 4)?.and_then(|s| s.parse().ok()),
+                claim_agent: text(r, 5)?,
+            });
+        }
+        if let Some(dst) = text(r, 6)?.and_then(|s| s.parse::<Id>().ok()) {
+            edges.push((id, dst));
+        }
+    }
+    Ok(TaskTree::build(nodes, &edges))
 }
 
 #[cfg(test)]

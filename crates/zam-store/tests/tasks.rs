@@ -273,6 +273,30 @@ async fn space_counts_task_steps_match_tree() {
     let spaces = list_spaces(&db).await.unwrap();
     let space = |id: Id| spaces.iter().find(|x| x.id == id).unwrap();
     let tree = task_tree(&db, sol).await.unwrap();
+    // Один шаг за пределами страницы ведёт к обоим родителям и всем
+    // остальным шагам. Удалённая задача и мост через Knowledge не участвуют.
+    let page = zam_store::task_tree_for(&db, sol, &[nested, nested, c[0], k, s[3]])
+        .await
+        .unwrap();
+    let mut ids = zam_store::space_subtask_ids(&db, sol).await.unwrap();
+    let mut expected = tree.subtask_ids();
+    ids.sort_unstable();
+    expected.sort_unstable();
+    assert_eq!(ids, expected);
+    assert_eq!(page.parent, tree.parent);
+    assert_eq!(page.children, tree.children);
+    assert_eq!(page.summary(p).unwrap().total, 3);
+    assert_eq!(page.nodes.len(), 9);
+    for id in [k, out, loose, s[3]] {
+        assert!(!page.nodes.contains_key(&id));
+    }
+    assert!(
+        zam_store::task_tree_for(&db, sol, &[])
+            .await
+            .unwrap()
+            .nodes
+            .is_empty()
+    );
     let c_sol = space_counts(&db, space(sol), true).await.unwrap();
     // s0, s1 (два родителя), s2, шаг шага, c2 (ведёт в цикл)
     assert_eq!(c_sol.task_steps, 5);

@@ -515,7 +515,7 @@ pub async fn create(
     super::secrets::attach_entry(&mut v, &entry);
     // новая задача — без связей; повтор по ключу — по дереву подзадач пространства (M7 §5.4)
     let tree = if entry.kind == EntryKind::Task && !created {
-        zam_store::task_tree(&sc.db, sc.space.id).await?
+        zam_store::task_tree_for(&sc.db, sc.space.id, &[entry.id]).await?
     } else {
         zam_store::TaskTree::default()
     };
@@ -617,14 +617,21 @@ impl SubtaskFilter {
 
     /// Ограничение ленты по дереву `tree`: без подзадач или только прямые подзадачи `parent` в
     /// порядке шагов (курсор — позиция в списке).
-    fn apply(&self, f: &mut EntryFilter, tree: &zam_store::TaskTree) {
+    async fn apply(
+        &self,
+        db: &zam_store::Db,
+        f: &mut EntryFilter,
+    ) -> Result<Option<zam_store::TaskTree>, ApiError> {
         if self.top_level {
-            f.except_ids = tree.subtask_ids();
+            f.except_ids = zam_store::space_subtask_ids(db, f.space_id).await?;
         }
         if let Some(p) = self.parent {
+            let tree = zam_store::task_tree_for(db, f.space_id, &[p]).await?;
             f.only_ids = Some(tree.children_of(p).to_vec());
             f.ids_order = true;
+            return Ok(Some(tree));
         }
+        Ok(None)
     }
 }
 
@@ -850,14 +857,7 @@ pub async fn list(
     };
     // дерево подзадач — одно на запрос (M7 §5.4): фильтры `top_level`, `parent` и поля задач
     // ленты (`parent`, `subtasks`, `stale`) — без запроса на задачу
-    let mut tree = if sub.active() {
-        Some(zam_store::task_tree(&sc.db, sc.space.id).await?)
-    } else {
-        None
-    };
-    if let Some(t) = &tree {
-        sub.apply(&mut f, t);
-    }
+    let tree = sub.apply(&sc.db, &mut f).await?;
     // «шумные» (M7.3 §6.6 п. 3): записи окна — условие ленты, счётчики записей — за всё время
     let opened_since = if noisy {
         let (since, ids) = noisy_filter(&sc.db).await?;
@@ -867,10 +867,15 @@ pub async fn list(
         None
     };
     let (items, next) = list_entries(&sc.db, f).await?;
-    if tree.is_none() && items.iter().any(|e| e.kind == EntryKind::Task) {
-        tree = Some(zam_store::task_tree(&sc.db, sc.space.id).await?);
-    }
-    let tree = tree.unwrap_or_default();
+    let task_ids: Vec<Id> = items
+        .iter()
+        .filter(|e| e.kind == EntryKind::Task)
+        .map(|e| e.id)
+        .collect();
+    let tree = match tree {
+        Some(tree) => tree,
+        None => zam_store::task_tree_for(&sc.db, sc.space.id, &task_ids).await?,
+    };
     let now = zam_store::time::now();
     // у insight — показы и оценки (столбец списка Insights WebUI, задача 13), одним запросом
     let ids: Vec<Id> = items
@@ -880,11 +885,6 @@ pub async fn list(
         .collect();
     let usage = zam_store::usage_counts_many(&sc.db, TargetKind::Entry, &ids).await?;
     // у задачи — идеи плана, у идеи — её задача (M6.5 §9): по запросу на страницу, без N+1
-    let task_ids: Vec<Id> = items
-        .iter()
-        .filter(|e| e.kind == EntryKind::Task)
-        .map(|e| e.id)
-        .collect();
     let task_ideas = zam_store::ideas_of_tasks(
         &sc.db,
         &task_ids,
@@ -1019,9 +1019,7 @@ pub async fn counts(
         from_idea: from_idea.then(|| super::tasks::idea_spaces(sc.role, sc.space.id)),
         ..Default::default()
     };
-    if sub.active() {
-        sub.apply(&mut f, &zam_store::task_tree(&sc.db, sc.space.id).await?);
-    }
+    sub.apply(&sc.db, &mut f).await?;
     let counts = zam_store::count_by_status(&sc.db, f).await?;
     let mut out = serde_json::Map::new();
     for (s, n) in counts {

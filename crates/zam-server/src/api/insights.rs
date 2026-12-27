@@ -777,7 +777,7 @@ async fn entry_json_raw(db: &Db, e: &Entry, role: Role, items: bool) -> Result<V
                 .await?
                 .remove(&e.id)
                 .unwrap_or_default();
-        let tree = zam_store::task_tree(db, e.space_id).await?;
+        let tree = zam_store::task_tree_for(db, e.space_id, &[e.id]).await?;
         let now = zam_store::time::now();
         super::tasks::attach_task(&mut v, e, &ideas, &tree, now);
         if items {

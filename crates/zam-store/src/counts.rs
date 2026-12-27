@@ -121,6 +121,12 @@ const STEPS_SQL: &str = "SELECT g.src_id, g.dst_id
        AND g.dst_kind = 'entry' AND g.deleted_at IS NULL
        AND p.id = g.dst_id AND p.space_id = ?1 AND p.kind = 'task' AND p.deleted_at IS NULL";
 
+pub(crate) fn step_edges(c: &rusqlite::Connection, id: Id) -> rusqlite::Result<Vec<(Id, Id)>> {
+    c.prepare_cached(STEPS_SQL)?
+        .query_map(params![id], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect()
+}
+
 /// Число строк из `count(*)` (отрицательного не бывает).
 fn n(v: i64) -> u64 {
     u64::try_from(v).unwrap_or(0)
@@ -177,10 +183,7 @@ pub async fn space_counts(
             .query_row(params![id], |r| Ok((n(r.get(0)?), n(r.get(1)?))))?;
         out.open_questions = q;
         out.open_tasks = t;
-        let edges: Vec<(Id, Id)> = tx
-            .prepare_cached(STEPS_SQL)?
-            .query_map(params![id], |r| Ok((r.get(0)?, r.get(1)?)))?
-            .collect::<Result<_, _>>()?;
+        let edges = step_edges(&tx, id)?;
         out.task_steps = u64::try_from(crate::tasks::subtask_count(&edges)).unwrap_or(u64::MAX);
         Ok(out)
     })

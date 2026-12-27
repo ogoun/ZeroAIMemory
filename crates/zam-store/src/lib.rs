@@ -237,7 +237,7 @@ pub use tasks::{
     AutoClaim, CLAIM_TTL_DEFAULT_MIN, CLAIM_TTL_MAX_MIN, Claim, ClaimedTask, OpenTask, Owner,
     SESSION_TASKS_MAX, SessionTask, SubtaskSummary, TaskData, TaskError, TaskNode, TaskTree,
     check_task, check_task_transition, claim_task, claimed_tasks, open_tasks, release_task,
-    session_tasks, task_tree,
+    session_tasks, space_subtask_ids, task_tree, task_tree_for,
 };
 pub use usage::{NOISY_MIN_SHOWN, NOISY_WINDOW_DAYS, noisy_ids, open_source};
 pub use usage::{
