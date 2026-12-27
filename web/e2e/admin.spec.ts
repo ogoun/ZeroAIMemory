@@ -1,7 +1,7 @@
 // Сквозной сценарий администратора в WebUI по HTTP через LAN-IP (без secure context).
 import { expect, test } from '@playwright/test';
 import { pageSnapshots } from './page-snaps';
-import { ADMIN_STATE } from './session';
+import { plainHttpUrl, ADMIN_STATE } from './session';
 
 const base = () => {
   const b = process.env.E2E_BASE_URL;
@@ -25,18 +25,7 @@ test('администратор: вход, пользователь, токен
     if (r.status() >= 400 && !expected) problems.push(`HTTP ${r.status()} ${r.request().method()} ${path}`);
   });
 
-  const browserUrl = new URL(base());
-  if (process.env.E2E_HOST === '127.0.0.1') {
-    // Loopback IPs are secure contexts in Chromium. Only this browser maps
-    // the reserved .test name to our server. The API fixture stays on loopback.
-    browserUrl.hostname = 'memory-http.test';
-    await page.addInitScript(() => {
-      if (location.hostname === 'memory-http.test') {
-        localStorage.setItem('zero.appearance.v1', JSON.stringify({ language: 'ru' }));
-      }
-    });
-  }
-  await page.goto(browserUrl.href);
+  await page.goto(await plainHttpUrl(page, base()));
   // Проверяем именно путь без Clipboard API.
   expect(await page.evaluate(() => window.isSecureContext)).toBe(false);
   expect(await page.evaluate(() => typeof navigator.clipboard)).toBe('undefined');

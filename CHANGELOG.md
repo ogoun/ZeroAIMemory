@@ -8,12 +8,14 @@
 ### English
 
 - Large suggestion lists group links by record ID while preserving their order and the reasons for each match. The proposals page explains who approves rules, cleanup and team publications.
-- The Markdown renderer uses the same pinned sanitizer as ZeroAgent. Updated web dependencies and the Rust lockfile remove four withdrawn package versions.
+- The Markdown renderer uses the same pinned sanitizer as ZeroAgent. Web dependencies and the Rust lockfile have been updated, including a fix for rustix and replacements for five withdrawn packages.
+- Command snapshots recheck masked arguments when a substitution reveals another PowerShell argument. If the result keeps changing, the entire command is hidden.
 
 ### По-русски
 
 - Связанные записи в больших списках группируются по идентификатору. Порядок ссылок и причины совпадений сохраняются. На странице предложений уточнено, кто принимает правила, правки и публикации в общую память.
-- Для Markdown закреплена та же версия очистки HTML, что в ZeroAgent. Обновлены зависимости веб-интерфейса и заменены четыре отозванные версии пакетов Rust.
+- Для Markdown закреплена та же версия очистки HTML, что в ZeroAgent. Обновлены зависимости веб-интерфейса и rustix, заменены пять отозванных версий пакетов Rust.
+- Маскировка команд в снимках повторно проверяет аргументы, если после замены стал виден другой аргумент PowerShell. Если результат продолжает меняться после нескольких проходов, вся команда скрывается.
 
 ## [0.0.45] - 2026-12-25
 

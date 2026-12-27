@@ -1,7 +1,7 @@
 // Сквозные сценарии заметок в WebUI: дерево, просмотр документа с «оживлением»,
 // контекстное меню, корзина, узкий экран. Данные — из seed.ts (global-setup).
 import { expect, test, type Page } from '@playwright/test';
-import { ADMIN_STATE } from './session';
+import { plainHttpUrl, ADMIN_STATE } from './session';
 import { RUST_CODE } from './seed';
 
 const env = (k: string) => {
@@ -34,8 +34,8 @@ function watch(page: Page): string[] {
  * Открывает приложение с общей сессией (вход — один раз в global-setup). На телефоне «Выйти» — в
  * меню аккаунта шапки (M7.2, §5.1 п. 3): помощник открывает меню, ждёт «Выйти» и закрывает меню.
  */
-async function login(page: Page) {
-  await page.goto(base());
+async function login(page: Page, url = base()) {
+  await page.goto(url);
   const out = page.getByRole('button', { name: 'Выйти' });
   const menu = page.getByRole('button', { name: 'Меню аккаунта', exact: true });
   await expect(out.or(menu).first()).toBeVisible();
@@ -56,7 +56,7 @@ test('документ: подсветка, KaTeX, Mermaid, картинка, к
   const problems = watch(page);
   const media = env('E2E_NOTE_MEDIA');
   const second = env('E2E_NOTE_SECOND');
-  await login(page);
+  await login(page, await plainHttpUrl(page, base()));
   // по умолчанию — свой пользователь
   await expect(page).toHaveURL(/#\/u\/[0-9A-Za-z]+$/);
 

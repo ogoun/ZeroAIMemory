@@ -633,7 +633,24 @@ fn flag_values(
 /// (отвергнутое совпадение соседнее не прячет, пересёкшиеся значения правил маскируются одной
 /// меткой; proptest `mask_flags_idempotent`, круг правок 3 задачи 5 M7.1). Ворота `-p` и `-u` —
 /// по всему `text` (это одна команда).
+///
+/// После скрытия значения меняется граница следующего параметра или командлета.
+/// Как и при сканировании Markdown, проверяем получившийся вид до стабилизации.
+/// Если лимит повторов исчерпан, скрываем одну команду целиком.
 pub fn mask_flags(text: &str) -> String {
+    let Some(mut masked) = mask_flags_once(text) else {
+        return text.to_owned();
+    };
+    for _ in 0..crate::FIXPOINT_MAX {
+        let Some(next) = mask_flags_once(&masked) else {
+            return masked;
+        };
+        masked = next;
+    }
+    SECRET_MARK.to_owned()
+}
+
+fn mask_flags_once(text: &str) -> Option<String> {
     let [mysql, curl] = &*GATES;
     let enabled = [
         true,
@@ -645,7 +662,7 @@ pub fn mask_flags(text: &str) -> String {
     ];
     let mut ranges = flag_values(text, enabled, &|_, _| true);
     if ranges.is_empty() {
-        return text.to_string();
+        return None;
     }
     ranges.sort_by_key(|r| (r.start, r.end));
     // пересёкшиеся значения разных правил — одной меткой: иначе хвост второго остался бы открытым
@@ -664,7 +681,7 @@ pub fn mask_flags(text: &str) -> String {
         pos = r.end;
     }
     out.push_str(&text[pos..]);
-    out
+    Some(out)
 }
 
 /// Значения флагов внутри кода Markdown `text` (см. модуль): диапазоны байт `text`.
@@ -952,6 +969,17 @@ mod tests {
         ] {
             assert!(v(t).is_empty(), "{t:?}: {:?}", v(t));
         }
+    }
+
+    #[test]
+    fn masking_a_flag_can_expose_a_following_cmdlet() {
+        let text = "--password a-Password ConvertTo-SecureString -AsPlainText demo_value";
+        let masked = mask_flags(text);
+        assert_eq!(
+            masked,
+            format!("--password {SECRET_MARK} ConvertTo-SecureString -AsPlainText {SECRET_MARK}")
+        );
+        assert_eq!(mask_flags(&masked), masked);
     }
 
     #[test]

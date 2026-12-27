@@ -8,7 +8,7 @@ import { expect, test, type Browser, type Page } from '@playwright/test';
 import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { loginChangingPassword } from './login';
-import { ADMIN_STATE, GUEST_STATE } from './session';
+import { plainHttpUrl, ADMIN_STATE, GUEST_STATE } from './session';
 import {
   LINK_FILE,
   LINK_FILE_AUTO,
@@ -82,8 +82,9 @@ async function openFeed(page: Page) {
   return feed;
 }
 
-async function openReport(page: Page, id: string) {
-  await page.goto(reportsUrl(await admin(page), id));
+async function openReport(page: Page, id: string, plainHttp = false) {
+  const url = reportsUrl(await admin(page), id);
+  await page.goto(plainHttp ? await plainHttpUrl(page, url) : url);
   await expect(page.locator(`article.report[data-report="${id}"] .doc`)).toBeVisible();
 }
 
@@ -471,7 +472,7 @@ test('report_links_rel_copy_path_file_no_navigation', async ({ page, context }) 
   // M6, задача 15a: ссылки тела — пять схем; внешним — rel; `vscode:` кликается и с кнопкой;
   // `file:` — без перехода (нет href), с кнопкой «копировать путь» (путь ОС)
   const problems = watch(page);
-  await openReport(page, env('E2E_REPORT_PRINT'));
+  await openReport(page, env('E2E_REPORT_PRINT'), true);
   const doc = page.locator('article.report .doc');
   const link = (text: string) => doc.locator('a', { hasText: new RegExp(`^${text}$`) });
   const REL = 'noopener noreferrer';
