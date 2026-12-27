@@ -1023,6 +1023,44 @@ async fn list_entries_cursor_and_filters() {
 }
 
 #[tokio::test]
+async fn typed_cursor_keeps_ties_and_skips_other_kinds_and_spaces() {
+    let (db, space, other) = setup("feed-tie").await;
+    let mut ids = Vec::new();
+    for i in 0..7 {
+        let n = changelog(space, &format!("entry {i}"));
+        ids.push(create_entry(&db, n, &agent()).await.unwrap().0.id);
+    }
+    create_entry(&db, changelog(other, "elsewhere"), &agent())
+        .await
+        .unwrap();
+    create_entry(&db, insight(space, "different kind", "body"), &agent())
+        .await
+        .unwrap();
+    db.write(|tx| {
+        tx.execute(
+            "UPDATE entries SET created_at=(SELECT min(created_at) FROM entries)",
+            [],
+        )?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    ids.sort_unstable_by(|a, b| b.cmp(a));
+    let mut f = EntryFilter {
+        space_id: space,
+        kind: Some(EntryKind::Changelog),
+        limit: 2,
+        ..Default::default()
+    };
+    for (i, expected) in ids.chunks(2).enumerate() {
+        let (page, cursor) = list_entries(&db, f.clone()).await.unwrap();
+        assert_eq!(page.iter().map(|r| r.id).collect::<Vec<_>>(), expected);
+        assert_eq!(cursor.is_some(), (i + 1) * 2 < ids.len());
+        f.cursor = cursor;
+    }
+}
+
+#[tokio::test]
 async fn migration_v7_to_v8_keeps_data() {
     let dd = datadir("migv7");
     let user = Id::new();

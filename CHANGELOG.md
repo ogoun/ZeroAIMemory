@@ -7,12 +7,14 @@
 
 ### English
 
+- Paging through tasks and other entries of a single kind now uses the existing SQLite index. The cursor keeps entries with equal creation times in ID order.
 - Large suggestion lists group links by record ID while preserving their order and the reasons for each match. The proposals page explains who approves rules, cleanup and team publications.
 - The Markdown renderer uses the same pinned sanitizer as ZeroAgent. Web dependencies and the Rust lockfile have been updated, including a fix for rustix and replacements for five withdrawn packages.
 - Command snapshots recheck masked arguments when a substitution reveals another PowerShell argument. If the result keeps changing, the entire command is hidden.
 
 ### По-русски
 
+- Постраничное чтение задач и других записей одного вида ускорено за счёт существующего индекса SQLite. Записи с одинаковым временем создания упорядочены по идентификатору.
 - Связанные записи в больших списках группируются по идентификатору. Порядок ссылок и причины совпадений сохраняются. На странице предложений уточнено, кто принимает правила, правки и публикации в общую память.
 - Для Markdown закреплена та же версия очистки HTML, что в ZeroAgent. Обновлены зависимости веб-интерфейса и rustix, заменены пять отозванных версий пакетов Rust.
 - Маскировка команд в снимках повторно проверяет аргументы, если после замены стал виден другой аргумент PowerShell. Если результат продолжает меняться после нескольких проходов, вся команда скрывается.

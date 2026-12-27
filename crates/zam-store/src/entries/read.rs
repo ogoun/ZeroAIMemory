@@ -51,9 +51,14 @@ fn id_lists(f: &EntryFilter) -> (Option<Vec<Id>>, Option<String>) {
 }
 
 /// Курсор ленты «новые первыми» по столбцу `key`: `?9` — значение ключа последней записи прошлой
-/// страницы, `?10` — её id.
-fn key_cursor(key: &str) -> String {
-    format!("(?9 IS NULL OR {key} < ?9 OR ({key} = ?9 AND e.id < ?10))")
+/// страницы, `?10` — её id. На первой странице условия нет. Сравнение пары
+/// сохраняет строгий порядок даже у записей с одинаковым временем.
+fn key_cursor(key: &str, has_cursor: bool) -> String {
+    if has_cursor {
+        format!("({key}, e.id) < (?9, ?10)")
+    } else {
+        "1".into()
+    }
 }
 
 /// Курсор ленты в порядке списка `?19` ([`EntryFilter::ids_order`]): `?9` — позиция последней
@@ -70,11 +75,17 @@ const POS_CURSOR: &str = "(?9 IS NULL OR j.key > ?9)";
 /// из идей, `?18` пространства их идей (JSON, `NULL` — любые), `?19` только эти id (JSON), `?20`
 /// кроме этих id (JSON); `?11` — `LIMIT` ленты. `alive` — живые или удалённые записи. Списки id —
 /// одним параметром `json_each`: текст запроса постоянный, кэш подготовленных запросов не растёт.
-fn feed_where(alive: &str, cursor: &str) -> String {
+fn feed_where(alive: &str, cursor: &str, has_kind: bool) -> String {
+    // Без OR по NULL SQLite использует весь префикс entries_feed
+    // (space_id, kind, created_at), начиная сразу со следующей страницы.
+    let kind = if has_kind {
+        "e.kind = ?2"
+    } else {
+        "(?14 OR e.kind <> 'report')"
+    };
     format!(
         "e.space_id = ?1 AND {alive}
-           AND (?2 IS NULL OR e.kind = ?2)
-           AND (?2 IS NOT NULL OR ?14 OR e.kind <> 'report')
+           AND {kind}
            AND (?3 IS NULL OR e.status IN (SELECT value FROM json_each(?3)))
            AND (?4 IS NULL OR e.certainty IN (SELECT value FROM json_each(?4)))
            AND (?5 IS NULL OR e.area = ?5)
@@ -191,7 +202,7 @@ pub async fn list_entries(
              WHERE {}
              ORDER BY j.key
              LIMIT ?11",
-            feed_where(alive, POS_CURSOR)
+            feed_where(alive, POS_CURSOR, f.kind.is_some())
         )
     } else {
         format!(
@@ -199,7 +210,7 @@ pub async fn list_entries(
              WHERE {}
              ORDER BY {key} DESC, e.id DESC
              LIMIT ?11",
-            feed_where(alive, &key_cursor(key))
+            feed_where(alive, &key_cursor(key, c_key.is_some()), f.kind.is_some())
         )
     };
     db.read(move |c| {
@@ -298,7 +309,7 @@ pub async fn count_by_status(
                 "SELECT e.status, count(*) FROM entries e
                  WHERE {}
                  GROUP BY e.status",
-                feed_where("e.deleted_at IS NULL", &key_cursor("e.created_at"))
+                feed_where("e.deleted_at IS NULL", "1", true)
             ))?;
             let rows = st.query_map(
                 params![
