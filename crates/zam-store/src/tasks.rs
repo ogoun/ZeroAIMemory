@@ -990,20 +990,22 @@ pub async fn task_tree_for(db: &Db, space_id: Id, ids: &[Id]) -> Result<TaskTree
     db.read(move |c| {
         // Начинаем с запрошенных id. CROSS JOIN оставляет выборку по ключу
         // даже в большом пространстве, где у большинства задач нет рёбер.
+        // INDEXED BY важен в обе стороны. Иначе SQLite может для каждого
+        // шага заново пройти все рёбра по одному лишь dst_kind.
         let sql = format!(
             "WITH RECURSIVE wanted(id) AS (
                 SELECT t.id FROM json_each(?2) j CROSS JOIN entries t ON t.id = j.value
                 WHERE t.space_id = ?1 AND t.kind = 'task' AND t.deleted_at IS NULL
                 UNION
                 SELECT t.id FROM wanted w
-                CROSS JOIN edges g ON g.src_id = w.id
+                CROSS JOIN edges g INDEXED BY edges_src ON g.src_id = w.id
                 CROSS JOIN entries t ON t.id = g.dst_id
                 WHERE g.src_kind = 'entry' AND g.dst_kind = 'entry'
                   AND g.type = 'part_of' AND g.deleted_at IS NULL
                   AND t.space_id = ?1 AND t.kind = 'task' AND t.deleted_at IS NULL
                 UNION
                 SELECT t.id FROM wanted w
-                CROSS JOIN edges g ON g.dst_id = w.id
+                CROSS JOIN edges g INDEXED BY edges_dst ON g.dst_id = w.id
                 CROSS JOIN entries t ON t.id = g.src_id
                 WHERE g.src_kind = 'entry' AND g.dst_kind = 'entry'
                   AND g.type = 'part_of' AND g.deleted_at IS NULL
