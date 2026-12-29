@@ -5,7 +5,13 @@
 
 ## [Unreleased]
 
+## [0.0.46] - 2026-12-29
+
 ### English
+
+- Automatic hybrid suggestions now check actual word matches and cached semantic similarity. An unrelated first result can be omitted even when it scores 1.0. Direct searches, project rules and existing text-only settings keep their behaviour.
+- Memory checks now distinguish search suggestions from other hints on unrelated questions. Expand a failed check to see its source and scores. The same question can appear for multiple projects.
+- The installation guides now start with the memory server. They also cover ZeroAgent 0.0.19 and explain how to diagnose irrelevant hints.
 
 - Task pages load only the connected plans they display. The top-level filter reads links without decoding every task in the project.
 - Paging through tasks and other entries of a single kind now uses the existing SQLite index. The cursor keeps entries with equal creation times in ID order.
@@ -14,6 +20,10 @@
 - Command snapshots recheck masked arguments when a substitution reveals another PowerShell argument. If the result keeps changing, the entire command is hidden.
 
 ### По-русски
+
+- Автоматические подсказки гибридного поиска учитывают совпадение слов и близость сохранённых векторов. Даже первая запись с оценкой 1,0 может быть пропущена, если она не связана с вопросом. Обычный поиск, правила и настройки текстового поиска работают как прежде.
+- Проверка памяти теперь отдельно показывает долю посторонних вопросов с подсказками поиска. В деталях видны источники и оценки. Один вопрос может встречаться сразу в нескольких проектах.
+- В гайдах установка сервера памяти теперь идёт первой. Обновлены команды ZeroAgent до 0.0.19 и добавлена диагностика лишних подсказок.
 
 - Для страницы задач загружаются только связанные с ней планы. Фильтр верхнего уровня читает связи без разбора всех карточек проекта.
 - Постраничное чтение задач и других записей одного вида ускорено за счёт существующего индекса SQLite. Записи с одинаковым временем создания упорядочены по идентификатору.

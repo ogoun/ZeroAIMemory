@@ -335,6 +335,35 @@ pub async fn get_embeddings(
     .await
 }
 
+/// Read only cached dense vectors for the selected, still-current chunks.
+/// The caller has already checked scope and revision. Never search another
+/// database for missing entries (identical chunks can belong to different users).
+pub async fn chunk_vectors(
+    db: &Db,
+    model: &str,
+    chunks: Vec<(&str, i64)>,
+) -> Result<HashMap<String, Vec<f32>>, StoreError> {
+    if chunks.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let model = model.to_owned();
+    let list = serde_json::json!(chunks).to_string();
+    db.read(move |c| {
+        let mut stmt=c.prepare_cached(
+            "SELECT c.id, e.dense FROM json_each(?1) j
+             CROSS JOIN chunks c ON c.id=json_extract(j.value,'$[0]') AND c.rev=json_extract(j.value,'$[1]')
+             CROSS JOIN embeddings e ON e.text_hash=c.embed_key AND e.model_id=?2"
+        )?;
+        let rows=stmt.query_map(params![list,model],|r|Ok((r.get::<_,String>(0)?,r.get::<_,Vec<u8>>(1)?)))?;
+        let mut out=HashMap::new();
+        for row in rows {
+            let (id,bytes)=row?;
+            out.insert(id,decode_dense(&bytes)?);
+        }
+        Ok(out)
+    }).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

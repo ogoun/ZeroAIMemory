@@ -34,6 +34,7 @@
     triggerText,
     verdictNote,
     verdictText,
+    type FailingProbe,
     type CheckRun,
     type CheckStatus,
   } from '../lib/checkVerdict';
@@ -396,6 +397,23 @@
 </section>
 
 <!-- цель пробы: ссылка короткой (буква и края id), полная — в имени кнопки и подсказке -->
+{#snippet hintDetails(f: FailingProbe)}
+  {#if f.hints?.length}
+    <details class="small">
+      <summary>Причины показа</summary>
+      {#each f.hints as hint}
+        <div>
+          <code>{hint.reason}</code> · {@render refLink(hint.id)}
+          {#each ['score', 'cosine', 'vector_rrf', 'bm25', 'alias', 'trigram'] as key}
+            {@const value = hint.evidence?.[key]}
+            {#if typeof value === 'number'}<div>{key} = {value.toPrecision(5)}</div>{/if}
+          {/each}
+        </div>
+      {/each}
+    </details>
+  {/if}
+{/snippet}
+
 {#snippet refLink(ref: string, space: string | null = null)}
   <button type="button" class="link ref" title={ref} aria-label="Открыть {ref}" onclick={() => openRef(ref)}>{shortRef(ref)}</button
   >{#if spaceLabelOf(labels, space)}<span class="muted small project" data-testid="target-project"> · {spaceLabelOf(labels, space)}</span>{/if}
@@ -520,13 +538,14 @@
       <p class="muted">Проваленных проб нет.</p>
     {:else if phone}
       <ul class="cards" aria-label="Проваленные пробы">
-        {#each st.failing as f (f.probe)}
+        {#each st.failing as f, index (f.probe + '/' + index)}
           <li class="card" data-probe={f.probe}>
             <div class="question">{f.question}</div>
+            {#if f.space}<div class="small muted">{spaceLabelOf(labels, f.space) ?? f.space}</div>{/if}
             {#if f.target}
               <div class="small">Цель: {@render refLink(f.target, f.target_space ?? null)}</div>
             {/if}
-            <div class="small">{foundText(f)}</div>
+            <div class="small">{foundText(f)}{@render hintDetails(f)}</div>
             <div class="small muted">Совет: {f.advice_text ?? f.advice}</div>
           </li>
         {/each}
@@ -536,13 +555,13 @@
         <table aria-label="Проваленные пробы">
           <thead><tr><th>Вопрос</th><th>Ожидаемая цель</th><th>Где нашлась</th><th>Совет</th></tr></thead>
           <tbody>
-            {#each st.failing as f (f.probe)}
+            {#each st.failing as f, index (f.probe + '/' + index)}
               <tr data-probe={f.probe}>
-                <td class="question">{f.question}<div class="muted small">{PROBE_KIND_TEXT[f.kind] ?? f.kind} · {f.split}</div></td>
+                <td class="question">{f.question}{#if f.space}<div class="small muted">{spaceLabelOf(labels, f.space) ?? f.space}</div>{/if}<div class="muted small">{PROBE_KIND_TEXT[f.kind] ?? f.kind} · {f.split}</div></td>
                 <td>
                   {#if f.target}{@render refLink(f.target, f.target_space ?? null)}{:else}—{/if}
                 </td>
-                <td>{foundText(f)}</td>
+                <td>{foundText(f)}{@render hintDetails(f)}</td>
                 <td>{f.advice_text ?? f.advice}</td>
               </tr>
             {/each}

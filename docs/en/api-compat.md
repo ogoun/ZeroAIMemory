@@ -6,6 +6,14 @@ This guide is for developers building ZeroAIMemory clients that access REST `/ap
 
 Introduced in M6 (`0.0.11-m6`, task 19) at the request of the zero-agent project ([CR-9](research/2026-11-06-zero-agent-memory-requests.md), part; response — [`…-answer.md`](research/2026-11-06-zero-agent-memory-requests-answer.md)). The OpenAPI schema is an M7 milestone.
 
+## Diagnosing automatic suggestions (0.0.46)
+
+`prompt_min_score` compares relative ranks. A score of 1.0 can occur even for a weak first result. Hybrid `recall(prompt)` also checks meaningful word matches and cached cosine similarity for insight suggestions. An empty set is valid. Explicit searches and rules retain their own selection logic.
+
+Run `zam check run` and inspect `zam check report --json` when the run finishes. Compare `last.metrics.negatives_search_shown` (fraction of unrelated probes with at least one `reason=search`) with `negatives_shown` (any hint with an ID). Both count questions per solution. Missing or null means unavailable. Use `all.hit_prompt` and `test.hit_prompt` together with their sample sizes.
+
+For negative failures, `failing[].hints[]` lists IDs, reasons and, where available, evidence. `score` is the final relative rank score, `vector_rrf` the vector service's fused score, `cosine` the dense similarity and `bm25`, `alias`, `trigram` the raw text ranks (lower is better). A missing channel has no score. Limited tokens receive no per-hint details. The report stores no card text in this field.
+
 ## Compatibility rules
 
 - **Without a version change in paths** (`/api/v1`), the server may:

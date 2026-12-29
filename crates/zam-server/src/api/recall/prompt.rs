@@ -102,6 +102,7 @@ pub(super) async fn prompt_sections(
     session: Option<&RequestSession>,
     ideas_on: bool,
     review: bool,
+    evidence: &mut std::collections::HashMap<String, serde_json::Value>,
     health: &mut Health<'_>,
     deadline: &mut Deadline,
 ) -> Result<(Vec<(Option<&'static str>, Vec<Cand>)>, Option<QueueLine>), ApiError> {
@@ -124,7 +125,10 @@ pub(super) async fn prompt_sections(
     let mut out = vec![(None, terms)];
     if let PromptGate::Search { subject, short } = &gate {
         let query = query_head(prompt);
-        let hints = prompt_hints(st, p, headers, req, &query, &gate, health, deadline).await?;
+        let hints = prompt_hints(
+            st, p, headers, req, &query, &gate, evidence, health, deadline,
+        )
+        .await?;
         let tasks = task_prompt_cands(&query, subject, *short, health, deadline).await?;
         // идеи — отдельным поиском после основного, своей строкой и своим пределом
         let ideas = if ideas_on {
@@ -182,6 +186,55 @@ fn card_cover_text(it: &serde_json::Value) -> String {
     )
 }
 
+/// Independent evidence for unsolicited hybrid hints. A fused score of 1
+/// can be obtained even by the only unrelated hit. Short prompts still
+/// require a lexical channel in PromptGate. A strict dictionary expansion
+/// and exact error codes count without a dense vector.
+#[derive(Default)]
+struct Similarity {
+    best: f64,
+    median: f64,
+}
+impl Similarity {
+    fn from_cards(items: &serde_json::Value) -> Self {
+        let mut scores: Vec<_> = items
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|it| it["evidence"]["cosine"].as_f64())
+            .collect();
+        if scores.len() < 5 {
+            return Self::default();
+        }
+        scores.sort_by(f64::total_cmp);
+        Self {
+            best: scores[scores.len() - 1],
+            median: scores[scores.len() / 2],
+        }
+    }
+
+    fn accepts(&self, e: &serde_json::Value) -> bool {
+        let hits = e["matched"].as_u64().unwrap_or_default();
+        let cosine = e["cosine"].as_f64().unwrap_or_default();
+        // An exact diagnostic code or an unambiguous dictionary expansion is
+        // meaningful by itself. A bare number never establishes relevance.
+        if e["strict_alias"] == true || e["covered"] == true {
+            return true;
+        }
+        if e["terms"].as_u64().unwrap_or_default() == 0 {
+            return false;
+        }
+        if hits >= 2 && (cosine >= 0.45 || e["title_matches"].as_u64().unwrap_or_default() > 0) {
+            return true;
+        }
+        // Keep paraphrases across languages. For marginal scores require
+        // independent lexical support or a clear outlier in a real neighbourhood.
+        cosine >= 0.56
+            || hits > 0 && cosine >= 0.52
+            || cosine >= 0.48 && cosine >= self.best && self.best - self.median >= 0.10
+    }
+}
+
 /// Внутренний `POST /search` (см. модуль [`super`]) по запросу `query` и отбор insight, заметок
 /// Rules и правил проекта (заметок решения в каталоге `rules/`, строка «правило проекта <путь
 /// без rules/>», `reason: project_rules`; M9.1, правила проекта §7.1): карточка — с баллом не
@@ -196,6 +249,7 @@ async fn prompt_hints(
     req: &RecallReq,
     query: &str,
     gate: &PromptGate,
+    evidence: &mut std::collections::HashMap<String, serde_json::Value>,
     health: &mut Health<'_>,
     deadline: &mut Deadline,
 ) -> Result<Vec<Cand>, ApiError> {
@@ -229,6 +283,7 @@ async fn prompt_hints(
         return Ok(Vec::new());
     };
     let min = prompt_min_score(st, &v);
+    let similarity = Similarity::from_cards(&v["items"]);
     let rule = prompt_cover_rule(
         st.cfg.recall.prompt_fts_coverage.as_ref(),
         search_degraded(&v),
@@ -261,6 +316,11 @@ async fn prompt_hints(
             ("note", _, Some(id)) if space_kind == "rules" || project => (TargetKind::Node, id),
             _ => continue,
         };
+        // Preserve the configured FTS-only policy and never suppress a rule.
+        if tref == TargetKind::Entry && !search_degraded(&v) && !similarity.accepts(&it["evidence"])
+        {
+            continue;
+        }
         let Ok(id) = raw_id.parse::<zam_core::Id>() else {
             continue;
         };
@@ -325,6 +385,9 @@ async fn prompt_hints(
             // вложения в подсказки не входят: виды внутреннего поиска заданы явно (`note`, `insight`)
             TargetKind::Attachment => continue,
         };
+        if let Some(scores) = it.get("evidence") {
+            evidence.insert(reference.clone(), scores.clone());
+        }
         let mut block = hint_line(
             lead,
             &title,
@@ -473,6 +536,37 @@ fn title_covered(title: &str, prompt: &[StemWord]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hybrid_rank_alone_is_not_relevance() {
+        let rank = json!({"score":1.0, "terms":4,"matched":0,"cosine":0.21});
+        let gate = Similarity::from_cards(&json!([{"evidence":rank}]));
+        assert!(!gate.accepts(&rank));
+        assert!(!gate.accepts(&json!({"score":1.0,"terms":2,"matched":1,"cosine":0.32})));
+        assert!(!gate.accepts(&json!({"terms":0,"cosine":0.95})));
+        assert!(!gate.accepts(&json!({"terms":3,"matched":0,"cosine":0.49})));
+        assert!(gate.accepts(&json!({"terms":3,"matched":0,"cosine":0.71})));
+        assert!(gate.accepts(&json!({"strict_alias":true})));
+        assert!(gate.accepts(&json!({"covered":true})));
+        assert!(gate.accepts(&json!({"terms":4,"matched":2,"cosine":0.5})));
+    }
+
+    #[test]
+    fn paraphrase_needs_a_margin_and_an_absolute_floor() {
+        let candidates = json!([{"evidence":{"cosine":0.5}},{"evidence":{"cosine":0.45}},
+            {"evidence":{"cosine":0.29}},{"evidence":{"cosine":0.31}},
+            {"evidence":{"cosine":0.32}},{"evidence":{"cosine":null}}]);
+        let gate = Similarity::from_cards(&candidates);
+        assert!(gate.accepts(&json!({"terms":5,"cosine":0.50})));
+        assert!(!gate.accepts(&json!({"terms":5,"cosine":0.49})));
+        assert!(
+            !Similarity {
+                best: 0.35,
+                median: 0.11
+            }
+            .accepts(&json!({"terms":5,"cosine":0.35}))
+        );
+    }
 
     fn words(prompt: &str) -> Vec<StemWord> {
         zam_search::recall::subject_terms(prompt)

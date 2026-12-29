@@ -235,6 +235,7 @@ mod cache_step;
 pub(crate) mod dialog;
 pub mod graph;
 pub mod merge;
+mod prompt;
 pub mod targets;
 
 use std::collections::{HashMap, HashSet};
@@ -3721,11 +3722,23 @@ pub(crate) async fn search_with(
 
     Ok(match format {
         OutFormat::Json => {
-            let items: Vec<Value> = cache_items
+            let mut items: Vec<Value> = cache_items
                 .iter()
                 .map(cache_step::item_json)
                 .chain(packed.iter().map(|p| item_json(p, mode, &by_id, now)))
                 .collect();
+            if matches!(path, SearchPath::Prompt) {
+                prompt::annotate(
+                    &mut items[cache_items.len()..],
+                    &packed,
+                    &targets,
+                    query_vec,
+                    &req.query,
+                    &fts,
+                    vrun.hits.as_deref(),
+                )
+                .await;
+            }
             Json(json!({
                 "items": items,
                 "degraded": degraded.is_some(),

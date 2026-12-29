@@ -1108,6 +1108,21 @@ async fn check_negatives_per_solution() {
         );
     }
     assert_eq!(j["metrics"]["negatives_n"], 2 * per);
+    assert!(j["metrics"]["negatives_search_shown"].is_number());
+    for row in j["metrics"]["failing"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|x| x["kind"] == "negative")
+    {
+        assert!(row["space"].is_string());
+        let hints = row["hints"].as_array().unwrap();
+        assert_eq!(hints.len(), row["shown"].as_u64().unwrap() as usize);
+        for hint in hints {
+            assert!(hint["id"].is_string() && hint["reason"].is_string());
+            assert!(hint.get("title").is_none());
+        }
+    }
     // счётчик провалов (M8.10 §8; рецензия C, T11 Minor 3б): показанный подсказкой посторонний
     // вопрос — провал `negative.prompt_threshold`, ровно столько, сколько строк с `prompt_rank > 0`
     let shown = neg

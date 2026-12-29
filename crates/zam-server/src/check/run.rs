@@ -397,7 +397,7 @@ async fn search(
 /// Подсказки к запросу: ссылки показанных подсказок по порядку; сбой — пусто (WARN). Срок сбора —
 /// как у настоящего хука запроса ([`zam_core::agent_hooks::PROMPT_HOOK_BUDGET_MS`], M8.9 T11): без
 /// поля проба получала бы срок старого клиента `recall.timeout_ms` и замер был бы нечестным.
-async fn prompt(st: &AppState, p: &Principal, guid: Option<&str>, question: &str) -> Vec<String> {
+async fn prompt(st: &AppState, p: &Principal, guid: Option<&str>, question: &str) -> Vec<Value> {
     let mut body = json!({"event": "prompt", "prompt": question,
                           "timeout_ms": zam_core::agent_hooks::PROMPT_HOOK_BUDGET_MS});
     if let Some(g) = guid {
@@ -417,7 +417,8 @@ async fn prompt(st: &AppState, p: &Principal, guid: Option<&str>, question: &str
             .as_array()
             .into_iter()
             .flatten()
-            .filter_map(|it| it["id"].as_str().map(str::to_string))
+            .filter(|it| it["id"].is_string())
+            .map(|it| json!({"id":it["id"], "reason":it["reason"], "evidence":it["evidence"]}))
             .collect(),
         Err(e) => {
             tracing::warn!(error = %e, "проверка памяти: подсказки к пробе не получены");
@@ -567,7 +568,10 @@ async fn body(
             let r = refs
                 .iter()
                 .position(|r| {
-                    r.split_once(':')
+                    r["id"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .split_once(':')
                         .and_then(|(_, id)| id.parse::<Id>().ok())
                         .is_some_and(|i| targets.contains(&i))
                 })
@@ -633,6 +637,7 @@ async fn body(
         }
     }
     // посторонние вопросы — в области каждого решения с пробами, без решения — если их нет
+    let mut negative_search = 0usize;
     if prompt_on && !timeout {
         let areas: Vec<Option<Id>> = if solutions.is_empty() {
             vec![None]
@@ -653,7 +658,9 @@ async fn body(
                 }
                 backup_overlap |= st.backups.state().running.is_some();
                 let t = Instant::now();
-                let shown = prompt(st, &p, guid, &query_of(&np.question)).await.len();
+                let hints = prompt(st, &p, guid, &query_of(&np.question)).await;
+                let shown = hints.len();
+                negative_search += usize::from(hints.iter().any(|it| it["reason"] == "search"));
                 let ms = ms_since(t);
                 let n = u32::try_from(shown).unwrap_or(u32::MAX);
                 info.insert(
@@ -695,6 +702,8 @@ async fn body(
                         "kind": np.kind.as_str(),
                         "split": np.split.as_str(),
                         "shown": n,
+                        "hints":hints,
+                        "space":area,
                         "advice": ADVICE_PROMPT_THRESHOLD,
                     }));
                 }
@@ -706,6 +715,8 @@ async fn body(
     }
     let m = check_metrics(&obs, prompt_on);
     let mut metrics = serde_json::to_value(&m).unwrap_or(Value::Null);
+    metrics["negatives_search_shown"] =
+        json!((m.negatives_n > 0).then(|| negative_search as f64 / m.negatives_n as f64));
     metrics["degraded"] = json!(degraded);
     metrics["prompt_on"] = json!(prompt_on);
     metrics["failing"] = json!(failing);
@@ -842,7 +853,10 @@ pub fn advice_text(code: &str, version: Option<&str>) -> String {
         }
         ADVICE_RANKING => "ранжирование: запись есть, но ниже предела".into(),
         ADVICE_NEIGHBOR => "соседняя запись: supersede или слияние".into(),
-        ADVICE_PROMPT_THRESHOLD => "порог recall.prompt_min_score".into(),
+        ADVICE_PROMPT_THRESHOLD => {
+            "проверьте причину показа каждой подсказки, прежде чем менять recall.prompt_min_score"
+                .into()
+        }
         "latency" => "задержка".into(),
         "index" => "проверьте индекс: GET /index/status, zam-server reindex".into(),
         "after_update" => format!(

@@ -181,4 +181,6 @@ test('verdict_metric_rows', () => {
   // без базы — медианы «—»
   assert.deepEqual(metricRows(m, null).map((r) => r.median), ['—', '—', '—', '—']);
   assert.deepEqual(metricRows(null, null), []);
+  const withSearch = metricRows({ ...m, negatives_search_shown: 0 }, null);
+  assert.deepEqual(withSearch.slice(2, 4).map(r => r.value), ['10 %', '0 %']);
 });

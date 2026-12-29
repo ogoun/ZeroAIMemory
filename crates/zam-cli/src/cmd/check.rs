@@ -258,6 +258,11 @@ pub fn report(ctx: &Ctx) -> Result<(), CliError> {
             &m["negatives_shown"],
             &base["negatives_shown"],
         ),
+        (
+            "negatives_search_shown",
+            &m["negatives_search_shown"],
+            &Value::Null,
+        ),
     ] {
         s.push_str(&format!("  {name}: {} · {}\n", pct(cur), pct(med)));
     }
@@ -304,6 +309,21 @@ pub fn report(ctx: &Ctx) -> Result<(), CliError> {
                 f["target"].as_str().unwrap_or("—"),
                 f["advice_text"].as_str().unwrap_or(""),
             ));
+            for hint in f["hints"].as_array().into_iter().flatten() {
+                s.push_str(&format!(
+                    "    {} · {}",
+                    hint["id"].as_str().unwrap_or("—"),
+                    hint["reason"].as_str().unwrap_or("—")
+                ));
+                if let Some(e) = hint["evidence"].as_object() {
+                    for k in ["score", "cosine", "vector_rrf", "bm25", "alias", "trigram"] {
+                        if let Some(x) = e.get(k).and_then(Value::as_f64) {
+                            s.push_str(&format!(" {k}={x:.5}"));
+                        }
+                    }
+                }
+                s.push('\n');
+            }
         }
     }
     let advice = v["advice"].as_array().cloned().unwrap_or_default();

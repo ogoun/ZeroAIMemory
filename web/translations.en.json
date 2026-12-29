@@ -1622,6 +1622,8 @@
   "Посредник памяти включается при подключении проекта.": "Memory broker is enabled when the project is connected.",
   "Посредник памяти не включается при подключении проекта.": "Memory broker is not enabled when the project is connected.",
   "Посредник памяти: включать при подключении проекта": "Memory broker: enable when connecting a project",
+  "Посторонние вопросы с подсказками поиска": "Unrelated questions with search suggestions",
+  "Причины показа": "Why these appeared",
   "Посторонние вопросы с подсказками": "Unrelated questions with suggestions",
   "Потолок токенов в месяц": "Monthly token cap",
   "Потолок токенов в сутки": "Daily token cap",

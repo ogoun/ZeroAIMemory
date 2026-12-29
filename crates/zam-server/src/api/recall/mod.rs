@@ -5382,6 +5382,7 @@ pub(crate) async fn recall_with(
     let mut idea_cands: Vec<Cand> = Vec::new();
     // строка очереди разбора к `prompt` (M7.1 §4.5 п. 1): свой учёт показа — раз за эпоху
     // ([`ideas::review_queue_line`]), а не общий фильтр идей «любая эпоха»
+    let mut evidence = HashMap::new();
     let mut queue_line: Option<QueueLine> = None;
     // строка внутренних работ дайджеста и её первая работа — отметка показа (M7.3 §6.3 п. 5)
     let mut works_mark: Option<(String, Id)> = None;
@@ -5432,7 +5433,8 @@ pub(crate) async fn recall_with(
             let s = session.as_ref();
             let (h, d) = (&mut health, &mut deadline);
             let (secs, queue) =
-                prompt_sections(&st, &p, &sh, &req, s, ideas_on, review, h, d).await?;
+                prompt_sections(&st, &p, &sh, &req, s, ideas_on, review, &mut evidence, h, d)
+                    .await?;
             queue_line = queue;
             (Lines::default(), secs, false)
         }
@@ -5853,6 +5855,12 @@ pub(crate) async fn recall_with(
             });
             // Ревизия именно показанной задачи. Повторное чтение после сборки
             // текста могло бы уже вернуть версию следующей правки.
+            if !acc.records()
+                && c.reason == "search"
+                && let Some(s) = evidence.get(&c.reference)
+            {
+                o["evidence"] = s.clone();
+            }
             if c.reason == REASON_TASK && c.rev > 0 {
                 o["rev"] = json!(c.rev);
             }

@@ -66,6 +66,7 @@ export interface CheckMetrics {
   all?: PartMetrics;
   negatives_shown: number | null;
   negatives_n?: number;
+  negatives_search_shown?: number | null;
   search_p50_ms: number | null;
   search_p95_ms: number | null;
   prompt_p50_ms?: number | null;
@@ -123,6 +124,8 @@ export interface FailingProbe {
   rank?: number | null;
   /** Посторонний вопрос: показано подсказок. */
   shown?: number;
+  space?: string | null;
+  hints?: { id: string; reason: string; evidence?: Record<string, number | boolean | null> | null }[];
   advice: string;
   advice_text?: string;
   /** Соседняя запись выше цели (совет «соседняя запись»). */
@@ -330,6 +333,7 @@ export function metricRows(m: CheckMetrics | null, med: CheckMedians | null | un
     { label: 'Найдено поиском (test)', value: pct(m.test?.hit_search), median: pct(md?.hit_search) },
     { label: 'Среди подсказок к запросу (test)', value: pct(m.test?.hit_prompt), median: pct(md?.hit_prompt) },
     { label: 'Посторонние вопросы с подсказками', value: pct(m.negatives_shown), median: pct(md?.negatives_shown) },
+    ...(m.negatives_search_shown == null ? [] : [{ label: 'Посторонние вопросы с подсказками поиска', value: pct(m.negatives_search_shown), median: '—' }]),
     { label: 'Задержка поиска p95', value: msText(m.search_p95_ms), median: msText(md?.p95) },
   ];
 }

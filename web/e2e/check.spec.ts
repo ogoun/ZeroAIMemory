@@ -252,7 +252,8 @@ test('check_fail_counts', async ({ page }) => {
   const one = (f.status.failing as Record<string, unknown>[])[0];
   const failing = Array.from({ length: 20 }, (_, i) => ({
     ...one,
-    probe: `x:01KQ00000000000000000E2F${String(i).padStart(2, '0')}`,
+    probe: `x:01KQ00000000000000000E2F${String(Math.max(1, i)).padStart(2, '0')}`,
+    ...(i < 2 ? { kind: 'negative', space: String(i), hints: [{ id: 'i:01KQ00000000000000000E2F01', reason: 'search', evidence: { cosine: 0.624, score: 1 } }] } : {}),
     question: `Проваленный вопрос ${i + 1}`,
   }));
   const fail_counts = {
@@ -263,6 +264,9 @@ test('check_fail_counts', async ({ page }) => {
   await page.route(/\/api\/v1\/check\/status$/, (r) => r.fulfill({ json: withCounts ? { ...f.status, failing, fail_counts } : f.status }));
   await page.route(/\/api\/v1\/check\/runs(\?.*)?$/, (r) => r.fulfill({ json: runsReply(r.request().url(), f.runs) }));
   await page.goto(`${base()}#/check`);
+  await expect(page.getByText('Причины показа', { exact: true })).toHaveCount(2);
+  await page.getByText('Причины показа', { exact: true }).first().click();
+  await expect(page.getByText('cosine = 0.62400').first()).toBeVisible();
   await expect(page.getByTestId('check-fail-counts')).toHaveText('Провалов: 27 (показаны 20)');
   await expect(page.getByTestId('check-fail-counts-detail')).toHaveText(
     'нет слов спрашивающего 12, ниже предела 9, соседняя запись 4, подсказки к постороннему 2; ' +

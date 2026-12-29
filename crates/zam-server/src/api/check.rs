@@ -104,6 +104,17 @@ fn view(p: &Principal, s: &str) -> String {
     crate::api::agent_view::view(p, s).into_owned()
 }
 
+fn hide_hint_ids(failures: &mut [Value]) {
+    // A check can cover multiple solutions, global rules and shared spaces.
+    // A restricted token only receives the historical counts.
+    for failure in failures {
+        if let Some(fields) = failure.as_object_mut() {
+            fields.remove("hints");
+            fields.remove("space");
+        }
+    }
+}
+
 /// Провалы прогона для зрителя: вопрос с маской у токена, текст совета.
 fn failing_view(p: &Principal, metrics: Option<&Value>) -> Vec<Value> {
     metrics
@@ -223,6 +234,9 @@ pub async fn status(
     }
     // ограниченный токен (M8.2 §1.2) — провалы с целью в его области
     let filter = ScopeFilter::of(&p, &db).await?;
+    if filter.is_limited() {
+        hide_hint_ids(&mut failing);
+    }
     failing.retain(|f| {
         let s = f["target"].as_str().and_then(|t| spaces.get(t).copied());
         filter.allows_opt(s)
@@ -392,6 +406,7 @@ pub async fn run(
     if filter.is_limited()
         && let Some(f) = o["metrics"]["failing"].as_array_mut()
     {
+        hide_hint_ids(f);
         let targets: Vec<String> = f
             .iter()
             .filter_map(|x| x["target"].as_str().map(str::to_string))
