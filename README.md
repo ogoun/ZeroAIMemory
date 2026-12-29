@@ -18,21 +18,21 @@ You can use the server with any supported MCP or CLI client. ZeroAgent and the O
 
 ### Install ZeroAIMemory
 
-Run one block on the server machine. It downloads [ZeroAIMemory 0.0.45 for CPU](https://github.com/ogoun/ZeroAIMemory/releases/tag/v0.0.45), checks SHA-256 and starts the server with full-text search. Set the `admin` password when prompted. Only its hash goes into `config.toml`. The server listens on loopback. For remote access, configure HTTPS through a reverse proxy.
+Run one block on the server machine. It downloads [ZeroAIMemory 0.0.46 for CPU](https://github.com/ogoun/ZeroAIMemory/releases/tag/v0.0.46), checks SHA-256 and starts the server with full-text search. Set the `admin` password when prompted. Only its hash goes into `config.toml`. The server listens on loopback. For remote access, configure HTTPS through a reverse proxy.
 
 **Windows x64 · PowerShell**
 
 ```powershell
 & {
   $ErrorActionPreference = 'Stop'
-  $pkg = 'zam-server-0.0.45-windows-x64-cpu'
-  $url = 'https://github.com/ogoun/ZeroAIMemory/releases/download/v0.0.45'
+  $pkg = 'zam-server-0.0.46-windows-x64-cpu'
+  $url = 'https://github.com/ogoun/ZeroAIMemory/releases/download/v0.0.46'
   $zip = Join-Path $env:TEMP "$pkg.zip"
   $dir = Join-Path $env:LOCALAPPDATA $pkg
   if (Test-Path -LiteralPath $dir) { throw 'Already installed' }
   curl.exe -fL --retry 2 "$url/$pkg.zip" -o $zip
   if ($LASTEXITCODE -ne 0) { throw 'Download failed' }
-  if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne 'daae19beb0787ceb975d1023e9751017d4d46313d70b8eb7d71cdfe9321dd01e') { throw 'SHA256' }
+  if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne '6eb142713598401c4a31a2db8ae98b55ce383477614edd1550cd4e07ace170c6') { throw 'SHA256' }
   Expand-Archive -LiteralPath $zip -DestinationPath $env:LOCALAPPDATA
   Set-Location -LiteralPath $dir
   $hash = .\zam-server.exe hash-password
@@ -49,15 +49,15 @@ Run one block on the server machine. It downloads [ZeroAIMemory 0.0.45 for CPU](
 (
   set -eu
   umask 077
-  pkg=zam-server-0.0.45-linux-x64-cpu
-  url=https://github.com/ogoun/ZeroAIMemory/releases/download/v0.0.45
+  pkg=zam-server-0.0.46-linux-x64-cpu
+  url=https://github.com/ogoun/ZeroAIMemory/releases/download/v0.0.46
   cd "$HOME"
   if [ -e "$pkg" ]; then
     echo 'Already installed' >&2
     exit 1
   fi
   curl -fL --retry 2 "$url/$pkg.tar.gz" -o "$pkg.tar.gz"
-  echo "51beeb240252089226e7a6120082a8f4d6c60e77546e6fd742de12baa9ae422b  $pkg.tar.gz" | sha256sum -c -
+  echo "771a7ed80c6d9129df242e1e47217e9df1152456d56f77c529edb6f1e769ebcc  $pkg.tar.gz" | sha256sum -c -
   tar -xzf "$pkg.tar.gz"
   cd "$pkg"
   hash=$(./zam-server hash-password)
@@ -73,23 +73,23 @@ After Ctrl+C, restart from the same directory. It contains `config.toml` and you
 **Windows**
 
 ```powershell
-Set-Location -LiteralPath "$env:LOCALAPPDATA\zam-server-0.0.45-windows-x64-cpu"
+Set-Location -LiteralPath "$env:LOCALAPPDATA\zam-server-0.0.46-windows-x64-cpu"
 .\zam-server.exe serve --config config.toml
 ```
 
 **Linux**
 
 ```bash
-cd "$HOME/zam-server-0.0.45-linux-x64-cpu" && ./zam-server serve --config config.toml
+cd "$HOME/zam-server-0.0.46-linux-x64-cpu" && ./zam-server serve --config config.toml
 ```
 
 Next, [connect a client](#connect-to-a-zeroaimemory-server). Semantic search also needs an embedding model. See the [server setup guide](#install-the-server).
 
 ### Install the agent
 
-Copy the entire block for your OS. It downloads [ZeroAgent 0.0.19](https://github.com/ogoun/ZeroAgent/releases/tag/v0.0.19), checks SHA-256, adds `bfg` to your user `PATH` and prints `bfg 0.0.19`. These commands are for a fresh installation under a regular user account. If you already have another version, check `Get-Command bfg` or `command -v bfg` first.
+Copy the entire block for your OS. It downloads [ZeroAgent 0.0.20](https://github.com/ogoun/ZeroAgent/releases/tag/v0.0.20), checks SHA-256, adds `bfg` to your user `PATH` and prints `bfg 0.0.20`. These commands are for a fresh installation under a regular user account. If you already have another version, check `Get-Command bfg` or `command -v bfg` first.
 
-For an additional [signature check](https://github.com/ogoun/ZeroAgent/blob/v0.0.19/docs/en/release.md), omit `bfg --version` from the block and run it after verification.
+For an additional [signature check](https://github.com/ogoun/ZeroAgent/blob/v0.0.20/docs/en/release.md), omit `bfg --version` from the block and run it after verification.
 
 <details>
 <summary><strong>Windows x64 · PowerShell 5.1 or later</strong></summary>
@@ -99,15 +99,15 @@ You need `curl.exe`. The command works immediately in this window. Restart the t
 ```powershell
 & {
   $ErrorActionPreference = 'Stop'
-  $pkg = 'ZeroAgent-0.0.19-windows-x86_64'
-  $url = 'https://github.com/ogoun/ZeroAgent/releases/download/v0.0.19'
+  $pkg = 'ZeroAgent-0.0.20-windows-x86_64'
+  $url = 'https://github.com/ogoun/ZeroAgent/releases/download/v0.0.20'
   $root = Join-Path $env:LOCALAPPDATA 'Programs'
   $bin = Join-Path $root $pkg
   $zip = Join-Path $env:TEMP "$pkg.zip"
   if (Test-Path -LiteralPath $bin) { throw 'Already installed' }
   curl.exe -fL --retry 2 "$url/$pkg.zip" -o $zip
   if ($LASTEXITCODE -ne 0) { throw 'Download failed' }
-  if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne '8d0409cbd671e212fba81be6709363067ba436661c47d4c275b61baba0690734') { throw 'SHA256' }
+  if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne '7e64b0c66b4a7fe9cfd04962f3ece34e31e4d564010cb6c20807dc7f46e0d055') { throw 'SHA256' }
   Expand-Archive -LiteralPath $zip -DestinationPath $root
   $old = [Environment]::GetEnvironmentVariable('Path', 'User')
   if ($bin -notin ($old -split ';')) {
@@ -129,17 +129,17 @@ You need `curl`, `tar`, `gzip` and `coreutils`. On minimal Debian or Ubuntu, run
 export PATH="$HOME/.local/bin:$PATH"
 (
   set -eu
-  pkg=ZeroAgent-0.0.19-linux-x86_64
-  url=https://github.com/ogoun/ZeroAgent/releases/download/v0.0.19
+  pkg=ZeroAgent-0.0.20-linux-x86_64
+  url=https://github.com/ogoun/ZeroAgent/releases/download/v0.0.20
   mkdir -p "$HOME/.local/opt"
   cd "$HOME/.local/opt"
-  dist="$HOME/.local/bin/versions/0.0.19"
+  dist="$HOME/.local/bin/versions/0.0.20"
   if [ -e "$HOME/.local/bin/bfg" ] || [ -L "$HOME/.local/bin/bfg" ] || [ -e "$dist" ]; then
     echo 'Already installed' >&2
     exit 1
   fi
   curl -fL --retry 2 "$url/$pkg.tar.gz" -o "$pkg.tar.gz"
-  echo "56d6ede94e691cb05aeebc715e341f51410731158bc96c055cdf91fae6210110  $pkg.tar.gz" | sha256sum -c -
+  echo "3e10dc85da398b124d8a8f6e4a4bb1fdb3e726e9e8512701c88ae762fb027328  $pkg.tar.gz" | sha256sum -c -
   mkdir -p "$HOME/.local/bin/versions"
   mkdir -m 755 "$dist"
   tar -xzf "$pkg.tar.gz" --strip-components=1 -C "$dist"
@@ -153,7 +153,7 @@ export PATH="$HOME/.local/bin:$PATH"
 
 </details>
 
-Keep the installation folder on Windows and `~/.local/bin/versions/0.0.19` on Linux. They contain signed Operator updates for both operating systems.
+Keep the installation folder on Windows and `~/.local/bin/versions/0.0.20` on Linux. They contain signed Operator updates for both operating systems.
 
 **First run.** Open a terminal in your project folder. By default the agent uses a running llama.cpp server at `http://127.0.0.1:8080`. Chat requires a model that supports tool calls. You can set up nodes and memory before starting a model.
 
@@ -169,12 +169,12 @@ Starting with **0.0.3**, run `bfg ui` and sign in from the computer that started
 
 ZeroAgent verifies both signed Operator packages, keeps the previous executable in `versions/<version>/previous` beside `bfg`, and restarts on the same address. Your project, conversation and text drafts return in the tab. Paused jobs stay paused. If the new UI fails to start, ZeroAgent tries the previous executable. The separate relay updates independently.
 
-The owner’s browser checks GitHub when opened and hourly while visible. The check sends no project, prompts or model credentials. Set `ZA_NO_UPDATE_CHECK=1` before launch to disable it. [Update and recovery details](https://github.com/ogoun/ZeroAgent/blob/v0.0.19/docs/en/release.md).
+The owner’s browser checks GitHub when opened and hourly while visible. The check sends no project, prompts or model credentials. Set `ZA_NO_UPDATE_CHECK=1` before launch to disable it. [Update and recovery details](https://github.com/ogoun/ZeroAgent/blob/v0.0.20/docs/en/release.md).
 
 <details>
 <summary><strong>Upgrade from 0.0.1 or 0.0.2</strong></summary>
 
-Let work finish, close the running agent instances and keep the profile. On Windows run the installation block above. It prepends the new folder to your user PATH. Verify the path with `Get-Command bfg`. For an existing Linux installation in `~/.local/bin`, use this block in place of the first installation. It saves the previous binary in `versions/0.0.19/previous`.
+Let work finish, close the running agent instances and keep the profile. On Windows run the installation block above. It prepends the new folder to your user PATH. Verify the path with `Get-Command bfg`. For an existing Linux installation in `~/.local/bin`, use this block in place of the first installation. It saves the previous binary in `versions/0.0.20/previous`.
 
 ```bash
 (
@@ -185,14 +185,14 @@ Let work finish, close the running agent instances and keep the profile. On Wind
     "bfg 0.0.1"|"bfg 0.0.2") ;;
     *) echo 'Check the installed version' >&2; exit 1 ;;
   esac
-  pkg=ZeroAgent-0.0.19-linux-x86_64.tar.gz
-  dist="$bin/versions/0.0.19"
+  pkg=ZeroAgent-0.0.20-linux-x86_64.tar.gz
+  dist="$bin/versions/0.0.20"
   mkdir -p "$bin/versions"
   mkdir -m 755 "$dist"
-  curl -fL --retry 2 "https://github.com/ogoun/ZeroAgent/releases/download/v0.0.19/$pkg" -o "$dist/$pkg"
-  echo "56d6ede94e691cb05aeebc715e341f51410731158bc96c055cdf91fae6210110  $dist/$pkg" | sha256sum -c -
+  curl -fL --retry 2 "https://github.com/ogoun/ZeroAgent/releases/download/v0.0.20/$pkg" -o "$dist/$pkg"
+  echo "3e10dc85da398b124d8a8f6e4a4bb1fdb3e726e9e8512701c88ae762fb027328  $dist/$pkg" | sha256sum -c -
   tar -xzf "$dist/$pkg" --strip-components=1 -C "$dist"
-  test "$("$dist/bfg" --version)" = "bfg 0.0.19"
+  test "$("$dist/bfg" --version)" = "bfg 0.0.20"
   install -Dm755 "$bin/bfg" "$dist/previous/bfg"
   install -m755 "$dist/bfg" "$dist/next"
   mv -T "$dist/next" "$bin/bfg"
@@ -208,7 +208,7 @@ Let work finish, close the running agent instances and keep the profile. On Wind
 
 `bfg`, `bfg ui` and `bfg daemon` start the Operator listener on `0.0.0.0:7744` by default. This includes all IPv4 interfaces. The web UI stays local. If the port is busy, check **Settings → Nodes** and choose a free address. Stopping the listener in the UI lasts until restart. Set `ZA_OPERATOR_LISTEN` to `off` or a specific `IP:port` before starting the agent to override the default. The node connects back to the local IP selected by the SSH route. Restrict inbound TCP access to the node in your firewall. The installer needs SSH and SFTP with a shared home directory. It selects a compatible executable, verifies the transfer and registers the node. Windows builds that include the Linux x86-64 binary can install on Debian x86-64. An existing installation directory will not be overwritten.
 
-SSH installation configures startup at boot under the SSH account. On Linux, a new installation as `root` uses a system service with root privileges, even on appliances without a user session. Standard accounts use a systemd user service and need permission to enable lingering. Existing user services keep their original scope. Windows requires permission to create a Task Scheduler boot task. It runs with limited privileges and stores no password. The installer checks the OS registration and waits for the node to check in after SSH closes. Try [a one-time request in chat](https://github.com/ogoun/ZeroAgent/blob/v0.0.19/README.md#one-node-from-chat). Grant [job permissions](https://github.com/ogoun/ZeroAgent/blob/v0.0.19/README.md#group-tasks-and-local-commands) on the node. Groups need separate project access.
+SSH installation configures startup at boot under the SSH account. On Linux, a new installation as `root` uses a system service with root privileges, even on appliances without a user session. Standard accounts use a systemd user service and need permission to enable lingering. Existing user services keep their original scope. Windows requires permission to create a Task Scheduler boot task. It runs with limited privileges and stores no password. The installer checks the OS registration and waits for the node to check in after SSH closes. Try [a one-time request in chat](https://github.com/ogoun/ZeroAgent/blob/v0.0.20/README.md#one-node-from-chat). Grant [job permissions](https://github.com/ogoun/ZeroAgent/blob/v0.0.20/README.md#group-tasks-and-local-commands) on the node. Groups need separate project access.
 
 Run `~/ZeroAgent-Operator/bfg operator autostart status` on Linux or `.\ZeroAgent-Operator\bfg.exe operator autostart status` from your home directory in PowerShell. Look for `enabled`. For details, run `systemctl status zeroagent-operator.service` for the system service or `systemctl --user status zeroagent-operator.service` for a user service. On Windows check the task named `ZeroAgent Operator` followed by the user SID.
 
@@ -276,7 +276,7 @@ Starting with 0.0.2, signed updates are enabled by default for both SSH and manu
 
 Self-update runs during ordinary `operator run` on x86-64 Linux and Windows. One-shot, read-only, explicit permission and custom recipe modes skip replacement. An idle Operator requests an update only when the agent runs a newer version. The agent distributes its own release. Both sides check the publisher signature, OS, version, size and SHA-256. The Operator tests startup, leaves a `bfg.previous-*` backup and restarts with its existing profile. If verification fails it keeps running and retries in a minute.
 
-Keep the **entire signed package** on the agent machine. A paired package includes `release.json`, `release.json.sig` and an `operator-updates/` directory for the other OS. Run the included `bfg` in place or use the [standalone updater](https://github.com/ogoun/ZeroAgent/blob/v0.0.19/docs/en/release.md), which keeps these files in `versions/<version>/` beside the active command. Start `bfg ui` and check each node's reported version after it reconnects. A green connection indicator alone confirms only connectivity.
+Keep the **entire signed package** on the agent machine. A paired package includes `release.json`, `release.json.sig` and an `operator-updates/` directory for the other OS. Run the included `bfg` in place or use the [standalone updater](https://github.com/ogoun/ZeroAgent/blob/v0.0.20/docs/en/release.md), which keeps these files in `versions/<version>/` beside the active command. Start `bfg ui` and check each node's reported version after it reconnects. A green connection indicator alone confirms only connectivity.
 
 For a manual distribution, put the signed release for each target in `ZA_HOME/operator-updates/linux-x86_64/` or `ZA_HOME/operator-updates/windows-x86_64/`. The agent checks that location first, then its installed version and the unpacked package. Nodes need no GitHub access. The update requires a strictly higher version and a valid publisher signature.
 
