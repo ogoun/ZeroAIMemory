@@ -136,7 +136,8 @@ async fn wait_indexed(a: &Api, ids: &[String]) {
 /// M6.6 §3.2 (замечание 17, ML, MiniLM): короткий запрос (≤ 2 предметных слов) без
 /// лексического совпадения — тишина: балл гибрида нормирован по непустым каналам, и без правила
 /// ближайшая по вектору запись получала бы 1,0 при пороге 0,6 на любое слово. То же слово в
-/// записи (канал `fts`) — подсказка; запрос из трёх предметных слов правило не трогает.
+/// записи (канал `fts`) — подсказка. Длинный запрос без общих слов должен отличить
+/// содержательный пересказ от формального лидера по рангу.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn prompt_short_vector_only_silent() {
     use common::ml::{MINILM, external, have, ml, vector_ready};
@@ -177,28 +178,41 @@ async fn prompt_short_vector_only_silent() {
         assert_eq!(j["text"], "", "{prompt}: только вектор — тишина: {j}");
         assert!(j["items"].as_array().unwrap().is_empty(), "{prompt}: {j}");
     }
-    // граница правила (ревью задачи 2, M2): три и больше предметных слова без FTS-совпадения —
-    // гибрид как прежде, подсказка по вектору остаётся
-    let long = "stellar nursery clouds collapse";
+    // Длинный запрос не обязан получить ответ. Ранее лидер по вектору
+    // получал 1.0 даже при слабом сходстве с любой из трёх карточек.
     let j = ok(
         &a,
         &a.token,
         None,
-        json!({"event": "prompt", "prompt": long}),
+        json!({"event": "prompt", "prompt": "stellar nursery clouds collapse"}),
     )
     .await;
     assert!(
-        !ids(&j).is_empty(),
-        "{long}: длинный запрос — по вектору: {j}"
+        ids(&j).is_empty(),
+        "формальный лидер без подтверждения: {j}"
     );
-    assert!(
-        j["items"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|i| i["reason"] == "search"),
-        "{j}"
-    );
+
+    // Сильная переформулировка без общих предметных слов: для длинного
+    // запроса не требуем FTS, но проверяем, *какая* карточка пришла.
+    let car = insight(
+        &a,
+        &a.token,
+        "knowledge",
+        "Car crash victims",
+        "People injured in a car crash.",
+        "discovery",
+    )
+    .await;
+    wait_indexed(&a, std::slice::from_ref(&car)).await;
+    let j = ok(
+        &a,
+        &a.token,
+        None,
+        json!({"event": "prompt", "prompt": "automobile collision casualties"}),
+    )
+    .await;
+    assert_eq!(ids(&j), [format!("i:{car}")], "сильный пересказ: {j}");
+    assert_eq!(j["items"][0]["reason"], "search", "{j}");
     let nebula = insight(
         &a,
         &a.token,
@@ -227,9 +241,9 @@ async fn prompt_short_vector_only_silent() {
     assert_eq!(item["reason"], "search", "{j}");
 }
 
-/// M7.5 §8.3 п. 1 (ML, MiniLM): правило покрытия `recall.prompt_fts_coverage` действует только
-/// при `degraded` поиска подсказок — на гибриде (векторный канал жив) запись, покрывающая одно
-/// предметное слово из трёх, остаётся подсказкой, как без ключа (без модели — снимается,
+/// M7.5 §8.3 п. 1 (ML, MiniLM): `recall.prompt_fts_coverage` действует только
+/// при `degraded`. При одном совпадении из трёх гибрид оставляет сильный
+/// пересказ и пропускает слабое совпадение (см. также тест без модели
 /// `recall::prompt_fts_coverage_gates_degraded_only`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn prompt_fts_coverage_ignored_on_hybrid() {
@@ -251,36 +265,30 @@ async fn prompt_fts_coverage_ignored_on_hybrid() {
     })
     .await;
     vector_ready(&a).await;
-    let full = insight(
-        &a,
-        &a.token,
-        "knowledge",
-        "Quasar and pulsar in one field",
-        "A quasar next to a pulsar; the magnetic field is weak.",
-        "discovery",
-    )
-    .await;
-    let one = insight(
-        &a,
-        &a.token,
-        "knowledge",
-        "Telescope calibration",
-        "Mirror calibration before the season; no quasar observed.",
-        "discovery",
-    )
-    .await;
-    wait_indexed(&a, &[full.clone(), one.clone()]).await;
+    let mut entries = Vec::new();
+    for (title, body) in [
+        ("Car crash injuries", "Injuries after a serious car crash."),
+        ("Car accident trauma", "People hurt in a car accident."),
+        ("Car radio", "How to install a car radio and tune it."),
+    ] {
+        entries.push(insight(&a, &a.token, "knowledge", title, body, "discovery").await);
+    }
+    wait_indexed(&a, &entries).await;
     let j = ok(
         &a,
         &a.token,
         None,
-        json!({"event": "prompt", "prompt": "quasar pulsar magnetar"}),
+        json!({"event": "prompt", "prompt": "car crash injuries"}),
     )
     .await;
     let got = ids(&j);
-    assert!(got.contains(&format!("i:{full}")), "{j}");
+    assert!(got.contains(&format!("i:{}", entries[0])), "{j}");
     assert!(
-        got.contains(&format!("i:{one}")),
-        "гибрид — правило покрытия не действует: {j}"
+        got.contains(&format!("i:{}", entries[1])),
+        "гибрид — правило покрытия FTS не действует: {j}"
+    );
+    assert!(
+        !got.contains(&format!("i:{}", entries[2])),
+        "одного общего слова без сходства недостаточно: {j}"
     );
 }
