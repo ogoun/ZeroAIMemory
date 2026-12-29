@@ -221,10 +221,14 @@ impl Similarity {
         if e["strict_alias"] == true || e["covered"] == true {
             return true;
         }
-        if e["terms"].as_u64().unwrap_or_default() == 0 {
+        let terms = e["terms"].as_u64().unwrap_or_default();
+        if terms == 0 {
             return false;
         }
-        if hits >= 2 && (cosine >= 0.45 || e["title_matches"].as_u64().unwrap_or_default() > 0) {
+        // A single generic word in a title cannot validate a weak match.
+        // Without semantic support, require half the query in the title.
+        let title = e["title_matches"].as_u64().unwrap_or_default();
+        if hits >= 2 && (cosine >= 0.45 || title >= 2 && title >= terms.div_ceil(2)) {
             return true;
         }
         // Keep paraphrases across languages. For marginal scores require
@@ -549,6 +553,9 @@ mod tests {
         assert!(gate.accepts(&json!({"strict_alias":true})));
         assert!(gate.accepts(&json!({"covered":true})));
         assert!(gate.accepts(&json!({"terms":4,"matched":2,"cosine":0.5})));
+        assert!(!gate.accepts(&json!({"terms":8,"matched":2,"title_matches":1,"cosine":0.33})));
+        assert!(!gate.accepts(&json!({"terms":7,"matched":2,"title_matches":2,"cosine":0.30})));
+        assert!(gate.accepts(&json!({"terms":4,"matched":2,"title_matches":2})));
     }
 
     #[test]
