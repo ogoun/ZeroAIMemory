@@ -34,7 +34,6 @@
   import RechunkBanner from '../components/RechunkBanner.svelte';
   import BackupBanner from '../components/BackupBanner.svelte';
   import Account from './Account.svelte';
-  import Solutions from './Solutions.svelte';
   import {
     ApiError,
     errorText,
@@ -618,7 +617,13 @@
         <!-- плашка `no_recent_backup` (§5.6 п. 3): на «Копиях» то же — текстом страницы -->
         {#if route.name !== 'backups'}<BackupBanner key={nav} {onexpired} />{/if}
         {#if route.name === 'solutions'}
-          <Solutions {onexpired} />
+          {#await import('./Solutions.svelte')}
+            <p class="muted">Загрузка…</p>
+          {:then { default: Solutions }}
+            <Solutions {onexpired} />
+          {:catch e}
+            <LazyFail error={e} />
+          {/await}
         {:else if route.name === 'settings'}
           <!-- страницы только администратора — ленивыми чанками, как соседние (M8.10, рецензия D
                Important 2: статический старт без них) -->
@@ -953,7 +958,13 @@
       </div>
     {:else if route.name === 'mysolutions'}
       <div class="admin">
-        <Solutions mine {onexpired} />
+        {#await import('./Solutions.svelte')}
+          <p class="muted">Загрузка…</p>
+        {:then { default: Solutions }}
+          <Solutions mine {onexpired} />
+        {:catch e}
+          <LazyFail error={e} />
+        {/await}
       </div>
     {:else if route.name === 'attachment'}
       {@const r = route}

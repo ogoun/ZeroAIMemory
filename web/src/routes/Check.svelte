@@ -39,7 +39,7 @@
     type CheckStatus,
   } from '../lib/checkVerdict';
   import { focusNow } from '../lib/focus';
-  import { PROBE_AUTHOR_TEXT, PROBE_QUESTION_MAX, RETIRE_REASON_MAX, parseProbeTargets, probesShown, questionError, reasonError } from '../lib/probeForm';
+  import { PROBE_AUTHOR_TEXT, PROBE_QUESTION_MAX, RETIRE_REASON_MAX, probesShown, questionError, reasonError } from '../lib/probeForm';
   import { go } from '../lib/router';
   import { localTime } from '../lib/time';
   import { TREND_TITLE, segmentPath, trendChart, trendSummary, trendText, type TrendBox, type TrendChart, type TrendKey } from '../lib/trend';
@@ -277,6 +277,7 @@
   }
 
   async function submitAdd() {
+    const { parseProbeTargets } = await import('../lib/probeTargets');
     aQuestionError = questionError(aQuestion);
     const t = parseProbeTargets(aTargets);
     aTargetsError = 'error' in t ? t.error : '';

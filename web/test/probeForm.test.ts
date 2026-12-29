@@ -3,7 +3,8 @@
 // `<буква>:<id>`, вопрос и причина снятия — в пределах сервера.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { parseProbeTargets, probesShown, questionError, reasonError } from '../src/lib/probeForm.ts';
+import { probesShown, questionError, reasonError } from '../src/lib/probeForm.ts';
+import { parseProbeTargets } from '../src/lib/probeTargets.ts';
 
 const id = (n: number) => `01KQ0000000000000000000E${String(n).padStart(2, '0')}`;
 
