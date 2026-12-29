@@ -581,7 +581,7 @@
     {/if}
     {#if usersError}<p class="error" role="alert">{usersError}</p>{/if}
     {#if users.length}
-      <Tree {users} ownId={me.user_id} heading={admin ? 'Пользователи' : 'Моя память'} {route} {reveal} refresh={treeRefresh} {onchange} {onexpired} />
+      <Tree {users} {admin} ownId={me.user_id} heading={admin ? 'Пользователи' : 'Моя память'} {route} {reveal} refresh={treeRefresh} {onchange} {onexpired} />
     {/if}
   </aside>
   <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->

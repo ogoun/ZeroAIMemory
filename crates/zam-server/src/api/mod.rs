@@ -375,6 +375,9 @@ fn service_routes(cfg: &ServerConfig) -> Router<AppState> {
             "/api/v1/solutions/{guid}",
             get(solutions::get).patch(solutions::rename),
         )
+        .route("/api/v1/solutions-trash", get(solutions::trash))
+        .route("/api/v1/solutions/{guid}/trash", post(solutions::remove))
+        .route("/api/v1/solutions/{guid}/restore", post(solutions::restore))
         .route(
             "/api/v1/solutions/{guid}/access",
             get(solutions::access_list),

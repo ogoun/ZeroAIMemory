@@ -272,7 +272,7 @@ impl ScopeFilter {
     /// Фильтр принципала `p` для базы `db`: у ограниченного токена — пространства, которые он
     /// читает ([`token_can_read`]: без Human, решения и Knowledge — по области).
     pub async fn of(p: &Principal, db: &Db) -> Result<ScopeFilter, ApiError> {
-        if token_scope(p).is_none() {
+        if token_scope(p).is_none() && !zam_store::user_db::has_archived_spaces(db).await? {
             return Ok(ScopeFilter(None));
         }
         Ok(ScopeFilter(Some(

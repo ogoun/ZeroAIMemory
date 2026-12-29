@@ -311,6 +311,92 @@ pub async fn rename(
     Ok(Json(solution_json(&st, &space, info.owner_id, role).await?))
 }
 
+// Only browser sessions may change project lifecycle. A token held by an agent
+// may still be in use when a human decides to retire the project.
+fn trash_owner(p: &Principal) -> Result<Option<Id>, ApiError> {
+    match p {
+        Principal::Token(_) => Err(ApiError::Forbidden),
+        Principal::User { user_id, .. } => Ok(Some(*user_id)),
+        Principal::Admin { .. } => Ok(None),
+    }
+}
+
+pub async fn trash(State(st): State<AppState>, p: Principal) -> Result<Json<Value>, ApiError> {
+    let rows = st.system.solution_trash(trash_owner(&p)?).await?;
+    let mut items = Vec::with_capacity(rows.len());
+    for (info, deleted_at) in rows {
+        let mut item = list_item(
+            &st,
+            &info,
+            if p.is_admin() {
+                Role::Admin
+            } else {
+                Role::Owner
+            },
+        )
+        .await?;
+        item["deleted_at"] = json!(deleted_at);
+        items.push(item);
+    }
+    Ok(Json(Value::Array(items)))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Confirmation {
+    name: String,
+    space_id: Id,
+}
+
+async fn change_trash(
+    st: AppState,
+    p: Principal,
+    raw: String,
+    body: Result<Bytes, BytesRejection>,
+    restore: bool,
+) -> Result<StatusCode, ApiError> {
+    static TRANSITION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let owner = trash_owner(&p)?;
+    let guid = parse_guid(&raw)?;
+    let confirmation: Confirmation = json_body(body)?;
+    // Keep both writes alive if the browser disconnects during confirmation.
+    tokio::spawn(async move {
+        let _guard = TRANSITION.lock().await;
+        let info = st.system.solution_for_trash(&guid, restore).await?;
+        if owner.is_some_and(|id| id != info.owner_id) {
+            return Err(ApiError::NotFound);
+        }
+        if info.name != confirmation.name || info.space_id != confirmation.space_id {
+            return Err(ApiError::conflict("project changed"));
+        }
+        let db = st.users.get(info.owner_id).await?;
+        st.system
+            .set_solution_trashed(&db, &info, !restore, &p.actor())
+            .await?;
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
+    .map_err(|_| ApiError::Internal("project transition failed".into()))?
+}
+
+pub async fn remove(
+    State(st): State<AppState>,
+    p: Principal,
+    Path(raw): Path<String>,
+    body: Result<Bytes, BytesRejection>,
+) -> Result<StatusCode, ApiError> {
+    change_trash(st, p, raw, body, false).await
+}
+
+pub async fn restore(
+    State(st): State<AppState>,
+    p: Principal,
+    Path(raw): Path<String>,
+    body: Result<Bytes, BytesRejection>,
+) -> Result<StatusCode, ApiError> {
+    change_trash(st, p, raw, body, true).await
+}
+
 /// Элемент `GET /solutions`.
 async fn list_item(st: &AppState, info: &SolutionInfo, role: Role) -> Result<Value, ApiError> {
     Ok(json!({

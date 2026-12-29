@@ -26,6 +26,8 @@ use crate::system::{audit_tx, is_unique_violation};
 use crate::time::{fmt_ts, parse_ts, ts_at, ts_opt};
 use crate::{Access, StoreError, SystemStore};
 
+mod trash;
+
 /// Режим, который записывается в запрос без токена: при одобрении владелец всё равно задаёт
 /// режим явно (по умолчанию CLI/REST — `rw`, см. журнал M3).
 const DEFAULT_REQUESTED: Access = Access::Rw;
@@ -137,7 +139,7 @@ fn solution_row(r: &Row) -> rusqlite::Result<SolutionInfo> {
 
 fn solution_in(c: &Connection, guid: &SolutionGuid) -> Result<Option<SolutionInfo>, StoreError> {
     Ok(c.query_row(
-        &format!("SELECT {SOLUTION_COLS} FROM solutions WHERE guid = ?1"),
+        &format!("SELECT {SOLUTION_COLS} FROM solutions WHERE guid = ?1 AND archived_at IS NULL"),
         [guid],
         solution_row,
     )
@@ -183,6 +185,15 @@ fn register_in(
 ) -> Result<(SolutionInfo, bool), StoreError> {
     if let Some(i) = solution_in(tx, guid)? {
         return Ok((i, false));
+    }
+    if tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM solutions WHERE guid = ?1)",
+        [guid],
+        |r| r.get::<_, bool>(0),
+    )? {
+        return Err(StoreError::Conflict(
+            "GUID недоступен для регистрации".into(),
+        ));
     }
     if !user_exists(tx, owner)? {
         return Err(StoreError::NotFound);
@@ -336,7 +347,7 @@ impl SystemStore {
         self.db
             .read(move |c| {
                 Ok(c.query_row(
-                    &format!("SELECT {SOLUTION_COLS} FROM solutions WHERE space_id = ?1"),
+                    &format!("SELECT {SOLUTION_COLS} FROM solutions WHERE space_id = ?1 AND archived_at IS NULL"),
                     [space_id],
                     solution_row,
                 )
@@ -350,7 +361,7 @@ impl SystemStore {
         self.db
             .read(|c| {
                 let mut st = c.prepare(&format!(
-                    "SELECT {SOLUTION_COLS} FROM solutions ORDER BY created_at, guid"
+                    "SELECT {SOLUTION_COLS} FROM solutions WHERE archived_at IS NULL ORDER BY created_at, guid"
                 ))?;
                 Ok(st.query_map([], solution_row)?.collect::<Result<_, _>>()?)
             })
@@ -536,11 +547,11 @@ impl SystemStore {
             .read(move |c| {
                 let mut st = c.prepare(
                     "SELECT s.guid, s.owner_id, s.space_id, s.name, s.created_at, NULL
-                     FROM solutions s WHERE s.owner_id = ?1
+                     FROM solutions s WHERE s.owner_id = ?1 AND s.archived_at IS NULL
                      UNION ALL
                      SELECT s.guid, s.owner_id, s.space_id, s.name, s.created_at, a.access
                      FROM solutions s JOIN solution_access a ON a.guid = s.guid
-                     WHERE a.user_id = ?1 AND a.state = 'approved'
+                     WHERE a.user_id = ?1 AND a.state = 'approved' AND s.archived_at IS NULL
                      ORDER BY 5, 1",
                 )?;
                 let rows = st.query_map([user], |r| {
@@ -567,7 +578,7 @@ impl SystemStore {
                 let mut st = c.prepare(
                     "SELECT s.guid, s.owner_id, s.space_id, s.name, s.created_at, a.state, a.access
                      FROM solutions s JOIN solution_access a ON a.guid = s.guid
-                     WHERE a.user_id = ?1 AND s.owner_id <> ?1
+                     WHERE a.user_id = ?1 AND s.owner_id <> ?1 AND s.archived_at IS NULL
                      ORDER BY s.created_at, s.guid",
                 )?;
                 let rows = st.query_map([user], |r| {
@@ -590,7 +601,7 @@ impl SystemStore {
             .read(move |c| {
                 Ok(c.query_row(
                     "SELECT count(*) FROM solution_access a JOIN solutions s ON s.guid = a.guid
-                     WHERE s.owner_id = ?1 AND a.state = 'pending'",
+                     WHERE s.owner_id = ?1 AND a.state = 'pending' AND s.archived_at IS NULL",
                     [owner],
                     |r| r.get::<_, i64>(0),
                 )? as u64)

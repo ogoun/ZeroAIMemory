@@ -1152,11 +1152,23 @@ async fn rechunk_all(db: &Db, plan: &RechunkPlan, done: &AtomicU64) -> Result<()
     Ok(())
 }
 
+/// Даже запрос без ограничений токена не должен пересекать границу корзины.
+pub async fn has_archived_spaces(db: &Db) -> Result<bool, StoreError> {
+    db.read(|c| {
+        Ok(c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM spaces WHERE archived_at IS NOT NULL)",
+            [],
+            |r| r.get(0),
+        )?)
+    })
+    .await
+}
+
 /// Пространства: rules, human, knowledge, затем решения по имени.
 pub async fn list_spaces(db: &Db) -> Result<Vec<Space>, StoreError> {
     db.read(|c| {
         let mut st = c.prepare(&format!(
-            "SELECT {SPACE_COLS} FROM spaces
+            "SELECT {SPACE_COLS} FROM spaces WHERE archived_at IS NULL
              ORDER BY CASE kind WHEN 'rules' THEN 0 WHEN 'human' THEN 1
                                 WHEN 'knowledge' THEN 2 ELSE 3 END, name, id"
         ))?;
@@ -1179,7 +1191,9 @@ fn space_row(r: &Row) -> rusqlite::Result<Space> {
 
 fn solution_by_guid(c: &Connection, guid: &str) -> Result<Option<Space>, StoreError> {
     Ok(c.query_row(
-        &format!("SELECT {SPACE_COLS} FROM spaces WHERE solution_guid = ?1"),
+        &format!(
+            "SELECT {SPACE_COLS} FROM spaces WHERE solution_guid = ?1 AND archived_at IS NULL"
+        ),
         [guid],
         space_row,
     )
@@ -1190,7 +1204,7 @@ fn solution_by_guid(c: &Connection, guid: &str) -> Result<Option<Space>, StoreEr
 pub async fn get_space(db: &Db, id: Id) -> Result<Option<Space>, StoreError> {
     db.read(move |c| {
         Ok(c.query_row(
-            &format!("SELECT {SPACE_COLS} FROM spaces WHERE id = ?1"),
+            &format!("SELECT {SPACE_COLS} FROM spaces WHERE id = ?1 AND archived_at IS NULL"),
             [id],
             space_row,
         )
@@ -1297,7 +1311,7 @@ pub async fn rename_solution_space(db: &Db, space_id: Id, name: &str) -> Result<
     let name = name.to_string();
     db.write(move |tx| {
         let n = tx.execute(
-            "UPDATE spaces SET name = ?2 WHERE id = ?1 AND kind = 'solution'",
+            "UPDATE spaces SET name = ?2 WHERE id = ?1 AND kind = 'solution' AND archived_at IS NULL",
             params![space_id, name],
         )?;
         if n == 0 {

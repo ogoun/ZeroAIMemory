@@ -60,6 +60,7 @@ pub async fn register_user_solutions(
     user: Id,
 ) -> Result<RegistryReport, StoreError> {
     let mut rep = RegistryReport::default();
+    sys.reconcile_solution_trash(db, user).await?;
     for space in list_spaces(db).await? {
         if space.kind != SpaceKind::Solution {
             continue;

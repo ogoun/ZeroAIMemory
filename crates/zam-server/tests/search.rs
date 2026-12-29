@@ -105,6 +105,61 @@ async fn finds_note_and_reports_degraded() {
 }
 
 #[tokio::test]
+async fn deleted_project_leaves_search_and_returns_with_its_original_notes() {
+    let a = api("trash-search", |_| {}).await;
+    corpus(&a).await;
+    let list = a
+        .adm(Method::GET, "/api/v1/solutions", None, None)
+        .await
+        .json();
+    let project = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["agent_solution_id"] == GUID)
+        .unwrap();
+    let confirmation = json!({"name":project["name"],"space_id":project["space_id"]});
+    let dialog = "/api/v1/search/dialog";
+    for (action, expected) in [("", true), ("trash", false), ("restore", true)] {
+        if !action.is_empty() {
+            let url = format!("/api/v1/solutions/{GUID}/{action}");
+            let r = a
+                .adm(Method::POST, &url, Some(confirmation.clone()), None)
+                .await;
+            assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text());
+        }
+        let r = a
+            .adm(Method::POST, dialog, Some(json!({"query":"скрипты"})), None)
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+        let j = r.json();
+        let hits = paths(&j);
+        assert_eq!(
+            hits.iter().any(|p| p == "Сборка"),
+            expected,
+            "{action}: {j}"
+        );
+        assert!(hits.iter().any(|p| p == "Дневник"));
+        let r = a
+            .adm(
+                Method::POST,
+                dialog,
+                Some(json!({"query":"скрипты","solution":GUID})),
+                None,
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{action}: {}", r.text());
+        if expected {
+            assert_eq!(paths(&r.json()), ["Сборка"]);
+        } else {
+            // A well-formed search with no accessible targets returns no hits.
+            assert_eq!(r.json()["items"], json!([]));
+            assert!(r.json()["answer_html"].is_null());
+        }
+    }
+}
+
+#[tokio::test]
 async fn dialog_root_includes_human_and_all_projects_but_project_is_isolated() {
     let a = api("dialog-scope", |_| {}).await;
     corpus(&a).await;

@@ -1936,6 +1936,9 @@ export interface AccessEntry {
 }
 
 export const listSolutions = () => call<SolutionItem[]>('GET', 'solutions');
+export const deletedSolutions = () => call<(SolutionItem & { deleted_at: string })[]>('GET', 'solutions-trash');
+export const changeSolutionTrash = (guid: string, space_id: string, name: string, restore: boolean) =>
+  call<void>('POST', `solutions/${q(guid)}/${restore ? 'restore' : 'trash'}`, { name, space_id });
 export const solutionAccess = (guid: string) =>
   call<{ agent_solution_id: string; owner: UserRef; members: AccessEntry[]; pending: number }>(
     'GET',

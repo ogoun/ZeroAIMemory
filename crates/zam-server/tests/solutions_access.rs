@@ -169,6 +169,98 @@ fn sid(v: &Value) -> String {
 }
 
 #[tokio::test]
+async fn project_trash_is_private_blocks_old_ids_and_can_be_reversed() {
+    let w = world("project-trash").await;
+    w.shared(Some("rw")).await;
+    let info = w.a.st.system.get_solution(&guid()).await.unwrap().unwrap();
+    let db = w.a.st.users.get(info.owner_id).await.unwrap();
+    let space = info.space_id;
+    let nid = sid(&w
+        .note(&w.a_tok, G, "ArchiveProbe", "solution trash probe")
+        .await
+        .json());
+    let node = format!("/api/v1/nodes/{nid}");
+    let del = format!("/api/v1/solutions/{G}/trash");
+    let restore = format!("/api/v1/solutions/{G}/restore");
+    let trash = "/api/v1/solutions-trash";
+    let active = "/api/v1/solutions";
+    let confirm = Some(json!({"name":"Общее","space_id":space}));
+    for token in [&w.a_tok, &w.b_tok] {
+        assert_eq!(
+            w.req(token, Method::POST, &del, confirm.clone())
+                .await
+                .status,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(w.get(token, trash).await.status, StatusCode::FORBIDDEN);
+        assert_eq!(w.get(token, &node).await.status, StatusCode::OK);
+    }
+    let wrong = Some(json!({"name":"Старое","space_id":space}));
+    assert_eq!(
+        w.a.adm(Method::POST, &del, wrong, None).await.status,
+        StatusCode::CONFLICT
+    );
+    let r = w.a.adm(Method::POST, &del, confirm.clone(), None).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text());
+    assert!(zam_store::get_space(&db, space).await.unwrap().is_none());
+    assert!(zam_store::get_solution(&db, G).await.unwrap().is_none());
+    assert!(w.a.st.system.get_solution(&guid()).await.unwrap().is_none());
+    assert!(
+        w.a.st
+            .system
+            .solution_by_space(space)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let deleted = w.a.adm(Method::GET, trash, None, None).await.json();
+    assert_eq!(deleted[0]["agent_solution_id"], G);
+    assert!(deleted[0]["deleted_at"].is_string());
+    for token in [&w.a_tok, &w.b_tok] {
+        for uri in [
+            &node,
+            &format!("/api/v1/spaces/{space}/tree"),
+            &format!("/api/v1/solutions/{G}"),
+        ] {
+            let r = w.get(token, uri).await;
+            assert_eq!(r.status, StatusCode::NOT_FOUND, "{uri}: {}", r.text());
+        }
+        assert!(!w.get(token, active).await.text().contains(G));
+        assert!(!w.get(token, "/api/v1/spaces").await.text().contains(G));
+        assert_eq!(w.register(token).await.status, StatusCode::CONFLICT);
+        assert!(!w.note(token, G, "hidden", "no").await.status.is_success());
+        assert_eq!(
+            w.req(token, Method::POST, &restore, confirm.clone())
+                .await
+                .status,
+            StatusCode::FORBIDDEN
+        );
+    }
+    // Simulate restoring an older backup of the user's database alone.
+    db.write(move |tx| {
+        tx.execute("UPDATE spaces SET archived_at=NULL WHERE id=?1", [space])?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    zam_store::register_user_solutions(&w.a.st.system, &db, info.owner_id)
+        .await
+        .unwrap();
+    assert!(zam_store::get_space(&db, space).await.unwrap().is_none());
+    let r = w.a.adm(Method::POST, &restore, confirm, None).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text());
+    assert_eq!(
+        w.a.adm(Method::GET, trash, None, None).await.json(),
+        json!([])
+    );
+    for token in [&w.a_tok, &w.b_tok] {
+        assert_eq!(w.get(token, &node).await.status, StatusCode::OK);
+        assert!(w.get(token, active).await.text().contains(G));
+    }
+    w.a.st.shutdown().await;
+}
+
+#[tokio::test]
 async fn register_new_guid_registers_and_creates_space() {
     let w = world("register").await;
     let r = w.register(&w.a_tok).await;

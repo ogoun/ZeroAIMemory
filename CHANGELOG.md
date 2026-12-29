@@ -5,6 +5,11 @@
 
 ## [Unreleased]
 
+## [0.0.47] - 2026-12-30
+
+- **Project trash.** Owners and administrators can delete and restore a project in the browser. Deletion excludes it from the tree and search, closes access through old links and tokens and reserves the GUID. Restoration keeps previous permissions.
+- **Корзина проектов.** Владелец и администратор могут удалить и восстановить проект в браузере. Проект в корзине исключён из дерева и поиска, доступ по старым ссылкам и токенам закрыт, GUID сохраняется. При восстановлении возвращаются прежние права.
+
 ## [0.0.46] - 2026-12-29
 
 ### English

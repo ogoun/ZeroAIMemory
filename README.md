@@ -392,6 +392,12 @@ Enter each command separately in the `bfg` session. Answer `y` to a `[y/N]` prom
 
 **3. Verify access.** In either interface, `/memory status` should show `token accepted`, `trust true`, the solution ID and an active mode. If you see `off` or `unchecked`, check trust, binding and access mode. Confirm access again after restarting. To test with a model, ask the agent to find a known project note and return its link.
 
+### Remove or restore a project
+
+Open **⋯** beside a project and select **Delete project…**. Check the identifier, enter the project name and choose **Move to trash**. Project owners can also do this in **My solutions**. Administrators use **Solutions**. Agent tokens cannot move or restore projects.
+
+The project leaves the tree and search results. Members and agents lose access. The server keeps the data until you restore the project in **Project trash**. Restoration keeps the same project ID and restores previous member access. Files on disk, local histories and copies already downloaded stay where they are. In bfg, **×** only removes the project from that profile's list.
+
 ## How the pieces fit together
 
 - **`zam-server`** hosts the browser interface, REST API, user databases, file attachments and search. Full-text search works without model inference. An embedding model and Qdrant add semantic retrieval.

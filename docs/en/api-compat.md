@@ -1,5 +1,17 @@
 # `/api/v1` API compatibility and server capabilities
 
+## Project trash
+
+The `solution_trash` feature is available from 0.0.47. Use an owner or administrator WebUI session and the usual CSRF protection for writes. Agent tokens receive 403. Owners see their own entries. Administrators see all entries.
+
+| Method | Path relative to `/api/v1` | Result |
+|---|---|---|
+| GET | `/solutions-trash` | Deleted solutions with a `deleted_at` field |
+| POST | `/solutions/{guid}/trash` | Move a project to trash, 204 |
+| POST | `/solutions/{guid}/restore` | Restore the same GUID and member permissions, 204 |
+
+Both POST methods take JSON with `space_id` and `name` from the solution record. Mismatches return 409. An unrelated project or the wrong initial state returns 404. Deleted GUIDs stay reserved. Repeating registration cannot restore a project.
+
 [Documentation](../README.md) · **English** · [Русский](../api-compat.md)
 
 This guide is for developers building ZeroAIMemory clients that access REST `/api/v1` or MCP `/mcp` directly, without `zam` and its hooks. It explains which interfaces the server guarantees to keep compatible and how to discover what a specific server supports.

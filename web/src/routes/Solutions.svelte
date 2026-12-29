@@ -15,10 +15,12 @@
   // **[решение исполнителя M9.1]**: две раскрытые строки не дают двух кнопок «Скрыть».
   import LazyFail from '../components/LazyFail.svelte';
   import Prompt, { type Ask } from '../components/Prompt.svelte';
+  import { askProjectTrash, watchProjects } from '../lib/projectTrash';
   import {
     ApiError,
     approveAccess,
     changeAccessMode,
+    deletedSolutions,
     errorText,
     listSolutions,
     rejectAccess,
@@ -50,6 +52,38 @@
   };
 
   let solutions = $state<SolutionItem[]>([]);
+  let deleted = $state<(SolutionItem & { deleted_at: string })[]>([]);
+  let showDeleted = $state(false);
+  let trashError = $state('');
+
+  async function loadDeleted() {
+    trashError = '';
+    try {
+      deleted = await deletedSolutions();
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 401) return onexpired();
+      trashError = errorText(e);
+    }
+  }
+
+  function confirmTrash(s: SolutionItem, restore: boolean) {
+    ask = askProjectTrash(s.owner.id, s.agent_solution_id, s.space_id, s.name, restore);
+  }
+
+  $effect(() => {
+    if (hasFeature('solution_trash')) void loadDeleted();
+  });
+  $effect(() => watchProjects((_uid, guid, restored) => {
+    if (!restored) {
+      solutions = solutions.filter((s) => s.agent_solution_id !== guid);
+      showDeleted = true;
+    } else {
+      deleted = deleted.filter((s) => s.agent_solution_id !== guid);
+    }
+    notice = restored ? 'Проект восстановлен.' : 'Проект перемещён в корзину.';
+    void load();
+    void loadDeleted();
+  }));
   let members = $state<Record<string, AccessEntry[]>>({});
   /** Ошибка загрузки или действия — у строки решения. */
   let rowErrors = $state<Record<string, string>>({});
@@ -235,6 +269,27 @@
   </p>
   {#if error}<p class="error" role="alert">{error}</p>{/if}
   <p class="muted small notice" role="status" tabindex="-1" data-testid="solutions-notice">{notice}</p>
+  {#if hasFeature('solution_trash')}
+    <details bind:open={showDeleted} class="project-bin">
+      <summary>Корзина проектов ({deleted.length})</summary>
+      {#if trashError}
+        <p class="error" role="alert">{trashError}</p>
+        <button type="button" onclick={loadDeleted}>Повторить</button>
+      {:else}
+        {#each deleted as s (s.agent_solution_id)}
+          <div class="bin-item">
+            <div>
+              <strong>{s.name}</strong> · {s.owner.name ?? s.owner.id}
+              <div class="muted small">{fmtTime(s.deleted_at)} · {s.agent_solution_id}</div>
+            </div>
+            <button type="button" onclick={() => confirmTrash(s, true)}>Восстановить</button>
+          </div>
+        {:else}
+          <p class="muted small">Нет удалённых проектов.</p>
+        {/each}
+      {/if}
+    </details>
+  {/if}
   {#if loading}<p class="muted">Загрузка…</p>{/if}
   {#if !loading && solutions.length === 0 && !error}<p class="muted">Решений пока нет.</p>{/if}
 
@@ -265,6 +320,9 @@
                   <button type="button" onclick={() => (ctxOpen = ctxOpen === guid ? null : guid)} aria-expanded={ctxOpen === guid}>
                     Контекст агентов
                   </button>
+                {/if}
+                {#if hasFeature('solution_trash') && s.role !== 'member'}
+                  <button type="button" class="danger" onclick={() => confirmTrash(s, false)}>Удалить проект…</button>
                 {/if}
               </div>
             </td>
@@ -333,6 +391,10 @@
 <Prompt bind:ask />
 
 <style>
+  .project-bin { margin-block: 0.6rem 1rem; }
+  .project-bin summary { cursor: pointer; padding-block: 0.6rem; }
+  .bin-item { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.6rem; padding-block: 0.6rem; overflow-wrap: anywhere; }
+  .bin-item > div { min-width: 0; }
   .small {
     font-size: 12px;
   }

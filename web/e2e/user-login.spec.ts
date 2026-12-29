@@ -234,6 +234,50 @@ async function readyUser(rc: APIRequestContext, ctx: BrowserContext): Promise<{ 
   return { name, uid, tasks: `${base()}#/u/${uid}/s/${guid}/j/tasks` };
 }
 
+test('корзина проектов: владелец убирает из дерева и восстанавливает на телефоне', async ({ browser, playwright }) => {
+  test.setTimeout(180_000);
+  const rc = await playwright.request.newContext({ storageState: ADMIN_STATE });
+  const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+  ctx.setDefaultTimeout(12_000);
+  try {
+    const u = await readyUser(rc, ctx);
+    const name = `Сессии E2E: ${u.name}`;
+    const page = await ctx.newPage();
+    await page.goto(u.tasks);
+    const actions = page.getByRole('button', { name: 'Действия: ' + name, exact: true });
+    await expect(page.getByRole('button', { name: 'Новая задача' })).toBeVisible();
+    const expand = page.getByRole('button', { name: 'Развернуть Solutions', exact: true });
+    if (await expand.isVisible()) await expand.click();
+    await actions.click();
+    await page.getByRole('menuitem', { name: 'Удалить проект…' }).click();
+    const dialog = page.getByRole('dialog');
+    await dialog.getByRole('textbox').fill('другой проект');
+    const submit = dialog.getByRole('button', { name: 'Переместить в корзину' });
+    await submit.click();
+    await expect(dialog).toContainText('Название проекта не совпадает');
+    await dialog.getByRole('textbox').fill(name);
+    await submit.click();
+    await expect(dialog).toBeHidden();
+    await expect(actions).toHaveCount(0);
+    await expect(page.getByRole('heading', { name: 'Мои решения' })).toBeVisible();
+    await page.setViewportSize({ width: 360, height: 780 });
+    await page.reload();
+    const bin = page.locator('.project-bin');
+    await expect(bin.locator('summary')).toContainText('(1)');
+    await bin.locator('summary').click();
+    await expect(bin).toContainText(name);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(360);
+    await bin.getByRole('button', { name: 'Восстановить' }).click();
+    await dialog.getByRole('button', { name: 'Восстановить' }).click();
+    await expect(bin.locator('summary')).toContainText('(0)');
+    await page.goto(u.tasks);
+    await expect(page.getByRole('button', { name: 'Новая задача' })).toBeVisible();
+  } finally {
+    await ctx.close();
+    await rc.dispose();
+  }
+});
+
 /** Ответ POST записи журнала со статусом `status`. */
 const entryPost = (page: Page, status: number) =>
   page.waitForResponse(

@@ -15,6 +15,7 @@
   import { tick, untrack, type Component } from 'svelte';
   import ContextMenu, { type MenuItem } from './ContextMenu.svelte';
   import Prompt, { type Ask } from './Prompt.svelte';
+  import { askProjectTrash, watchProjects } from '../lib/projectTrash';
   import {
     ApiError,
     createNode,
@@ -54,6 +55,7 @@
     /** Пользователи; свой — первым. */
     users: User[];
     ownId: string;
+    admin?: boolean;
     /** Заголовок корня: «Пользователи» у администратора, у пользователя — его память. */
     heading?: string;
     route: Route;
@@ -64,7 +66,7 @@
     onexpired: () => void;
   }
 
-  let { users, ownId, heading = 'Пользователи', route, reveal, refresh = null, onchange, onexpired }: Props = $props();
+  let { users, ownId, admin = false, heading = 'Пользователи', route, reveal, refresh = null, onchange, onexpired }: Props = $props();
   let dialogScope = $state<{ user: string; project?: Space; journal?: boolean } | null>(null);
 
   // Ключи состояния: `u|<user>` — пространства пользователя, `sol|<user>` — группа решений,
@@ -143,6 +145,14 @@
       busy[k] = false;
     }
   }
+
+  $effect(() => watchProjects((uid, guid, restored) => {
+    if (!restored) {
+      spaces[uid] = (spaces[uid] ?? []).filter((s) => s.agent_solution_id !== guid);
+      if ('space' in route && route.space === guid) go({ name: admin ? 'solutions' : 'mysolutions' });
+    }
+    if (open[kUser(uid)] || spaces[uid]) void loadSpaces(uid, true);
+  }));
 
   /** Rules пользователя для плашки `rules_heavy`; сбой (старый сервер без `only=rules`) — без
    * плашки: дерево от неё не зависит. */
@@ -372,6 +382,16 @@
       // импорт архива (§5.7 п. 1): свои пространства, у администратора — любого пользователя; в
       // решение у участника — нет (сервер ответил бы 403: импорт пишет от имени владельца базы)
       if (t.space.role !== 'member') items.push({ label: 'Импорт архива (.zip)…', action: () => openImport(t) });
+      const guid = t.space.agent_solution_id;
+      if (guid && t.space.kind === 'solution' && t.space.role !== 'member' && hasFeature('solution_trash')) {
+        items.push({
+          label: 'Удалить проект…',
+          danger: true,
+          action: () => {
+            ask = askProjectTrash(t.uid, guid, t.space.id, t.space.name, false);
+          },
+        });
+      }
     }
     return items;
   }
