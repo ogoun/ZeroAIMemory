@@ -53,6 +53,7 @@ For negative failures, `failing[].hints[]` lists IDs, reasons and, where availab
 
 | Flag | Where documented | What the server supports |
 |---|---|---|
+| `solution_trash` | 0.0.47, Project trash | Owners and administrators can move projects to the trash, list them and restore them in the WebUI. |
 | `m6` | M6 | M6 milestone build (release `0.0.11-m6` and the M6 branch). Always present when `features` is available. |
 | `budget` | M6 §4.2 | `budget_tokens` in `/search` and `/read` serves as a result counter (`token_counter`), search cards v2 with a `search.brief_min_rel` threshold. |
 | `snippet` | M6 §4.3 | Fragment under the `/recall` hint (`recall.snippet_tokens`). |
