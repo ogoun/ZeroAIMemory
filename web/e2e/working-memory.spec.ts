@@ -144,7 +144,8 @@ test('tasks_board_claim_shown', async ({ page }) => {
   await expect(col('открыт')).toContainText('Задача WM открытая');
   await expect(col('открыт')).toContainText('Дальше: прочитать код');
   await expect(col('в работе')).toContainText('Задача WM захвачена');
-  await expect(col('в работе')).toContainText('в работе у claude-wm, до');
+  const claim = /Задача закреплена за claude-wm до \d{2}\.\d{2}\.\d{4}, \d{2}:\d{2}/;
+  await expect(col('в работе')).toContainText(claim);
   await expect(col('выполнен')).toContainText('Задача WM выполнена');
   await expect(col('выполнен')).toContainText('длительность');
 
@@ -167,10 +168,10 @@ test('tasks_board_claim_shown', async ({ page }) => {
   await page.keyboard.press('Escape');
   await expect(card).toHaveCount(0);
   await col('в работе').getByRole('button', { name: 'Задача WM захвачена' }).click();
-  await expect(card.getByTestId('claim')).toContainText('в работе у claude-wm');
+  await expect(card.getByTestId('claim')).toHaveText(claim);
   await card.getByRole('button', { name: 'Снять захват' }).click();
   await expect(card.getByTestId('claim')).toHaveCount(0);
-  await expect(col('в работе')).not.toContainText('в работе у claude-wm');
+  await expect(col('в работе')).not.toContainText('claude-wm');
 
   // переоткрытие выполненной — с причиной (панель сначала закрыть — Esc)
   await page.keyboard.press('Escape');
