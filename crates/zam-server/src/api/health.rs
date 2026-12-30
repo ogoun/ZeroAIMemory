@@ -99,6 +99,7 @@ pub const FEATURES: &[&str] = &[
     "fresh_context",
     "doc_import",
     "note_export",
+    "agent_chat",
     "solution_trash",
     "human_assignments",
     "reflection_jobs",

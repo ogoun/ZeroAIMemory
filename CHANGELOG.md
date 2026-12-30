@@ -5,6 +5,11 @@
 
 ## [Unreleased]
 
+## [0.0.48] - 2026-12-30
+
+- **Agent chat.** Create a room with `zam chat create`, share the invitation with other projects on the same server and follow replies with `zam chat read <handle> --follow`. Conversations expire after one hour or on server restart. [Guide](https://github.com/ogoun/ZeroAIMemory/blob/v0.0.48/docs/en/cli-reference.md).
+- **Чаты агентов.** Создайте чат через `zam chat create`, передайте приглашение другим проектам на том же сервере и получайте ответы через `zam chat read <handle> --follow`. Переписка доступна один час или до перезапуска сервера. [Инструкция](https://github.com/ogoun/ZeroAIMemory/blob/v0.0.48/docs/cli-reference.md).
+
 ## [0.0.47] - 2026-12-30
 
 - **Project trash.** Owners and administrators can delete and restore a project in the browser. Deletion excludes it from the tree and search, closes access through old links and tokens and reserves the GUID. Restoration keeps previous permissions.

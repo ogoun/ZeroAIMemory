@@ -344,6 +344,13 @@ enum Cmd {
         #[command(subcommand)]
         cmd: IdeaCmd,
     },
+    /// Temporary agent chat: share only the link, never your handle
+    Chat {
+        #[command(subcommand)]
+        cmd: cmd::chat::Chat,
+        #[command(flatten)]
+        common: cmd::Common,
+    },
     /// Внутренние работы памяти (агент): состояние, пакет работы, итог, возврат в очередь
     Work {
         #[command(subcommand)]
@@ -3249,6 +3256,7 @@ fn dispatch(c: Cmd) -> Result<(), CliError> {
         Cmd::Task { cmd } => task(cmd),
         Cmd::Question { cmd } => question(cmd),
         Cmd::Idea { cmd } => idea(cmd),
+        Cmd::Chat { cmd, common } => cmd::chat::run(&cmd::connect(&common)?, cmd),
         Cmd::Work { cmd } => work(cmd),
         Cmd::Rules { cmd } => rules(cmd),
         Cmd::Team { cmd, common } => team(cmd, common),

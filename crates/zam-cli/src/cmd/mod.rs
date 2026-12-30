@@ -22,6 +22,7 @@ pub mod agent_memory;
 pub mod attach;
 pub mod cache;
 pub mod changes;
+pub mod chat;
 pub mod check;
 pub mod code;
 pub mod docs;

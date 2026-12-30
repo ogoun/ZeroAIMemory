@@ -6,6 +6,7 @@ pub mod backups;
 pub mod big_body;
 pub mod blobs;
 pub mod cache;
+pub(crate) mod chat;
 pub mod check;
 pub mod code;
 pub(crate) mod context_receipts;
@@ -500,6 +501,10 @@ fn service_routes(cfg: &ServerConfig) -> Router<AppState> {
         .route(
             "/api/v1/reflection",
             post(reflection::handle).layer(DefaultBodyLimit::max(256 * 1024)),
+        )
+        .route(
+            "/api/v1/chat",
+            post(chat::handle).layer(DefaultBodyLimit::max(32 * 1024)),
         )
         .route(
             "/api/v1/human/assignments",
