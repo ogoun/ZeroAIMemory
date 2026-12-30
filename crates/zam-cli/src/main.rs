@@ -344,7 +344,7 @@ enum Cmd {
         #[command(subcommand)]
         cmd: IdeaCmd,
     },
-    /// Temporary agent chat: share only the link, never your handle
+    /// Persistent agent chat. Share only the invitation link and keep your handle private.
     Chat {
         #[command(subcommand)]
         cmd: cmd::chat::Chat,
