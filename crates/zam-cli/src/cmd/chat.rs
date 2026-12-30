@@ -27,7 +27,7 @@ pub enum Chat {
     },
     /// Disconnect a guest
     Leave { handle: String },
-    /// Destroy the room (creator only)
+    /// Delete chat history and revoke everyone's access permanently (creator only)
     Close { handle: String },
 }
 

@@ -17,7 +17,7 @@ async fn call(a: &Api, t: &str, g: &str, v: Value) -> Resp {
 #[tokio::test]
 async fn invitation_fanout_replay_and_close() {
     let a = api("chat", |_| {}).await;
-    let (_, b) = a.new_user("Bob").await;
+    let (bob, b) = a.new_user("Bob").await;
     for (t, g) in [(&a.token, A), (&b, B)] {
         let r = a
             .tok(
@@ -33,6 +33,7 @@ async fn invitation_fanout_replay_and_close() {
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     assert_eq!(r.header("cache-control"), "no-store");
     let room = r.json();
+    assert!(room.get("expires_at").is_none());
     let host = &room["handle"];
     let join = json!({"action":"join","link":room["link"]});
     let guest = call(&a, &b, B, join.clone()).await.json()["handle"].clone();
@@ -73,6 +74,34 @@ async fn invitation_fanout_replay_and_close() {
     .json();
     assert_eq!(page["messages"].as_array().unwrap().len(), 1);
     assert_eq!(page["messages"][0]["text"], "Yes");
+    let admin = a.admin_id();
+    let path = "/api/v1/chat";
+    let list = json!({"action":"list"});
+    let rooms = a
+        .adm(Method::POST, path, Some(list.clone()), Some(&admin))
+        .await;
+    assert_eq!(rooms.status, StatusCode::OK, "{}", rooms.text());
+    assert!(!rooms.text().contains(host.as_str().unwrap()));
+    assert!(!rooms.text().contains(room["link"].as_str().unwrap()));
+    let row = rooms.json()["rooms"][0].clone();
+    assert_eq!(row["count"], 2);
+    assert_eq!(row["project"], A);
+    assert_eq!(row["preview"], "Question?");
+    let history = json!({"action":"history","id":row["id"]});
+    assert_eq!(
+        a.adm(Method::POST, path, Some(history.clone()), Some(&admin))
+            .await
+            .json()["messages"][1]["text"],
+        "Yes"
+    );
+    assert_eq!(
+        a.adm(Method::POST, path, Some(history.clone()), Some(&bob))
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    assert!(!call(&a, &b, B, history).await.status.is_success());
+    assert!(!call(&a, &a.token, A, list).await.status.is_success());
     let mut conflict = send.clone();
     conflict["text"] = json!("Changed");
     assert_eq!(
@@ -115,6 +144,39 @@ async fn invitation_fanout_replay_and_close() {
     }
     assert_eq!(
         call(&a, &b, B, read(&guest)).await.status,
+        StatusCode::NOT_FOUND
+    );
+    let room = call(&a, &a.token, A, json!({"action":"create"}))
+        .await
+        .json();
+    let join = json!({"action":"join","link":room["link"]});
+    let member = call(&a, &b, B, join.clone()).await.json();
+    let rooms = a
+        .adm(
+            Method::POST,
+            path,
+            Some(json!({"action":"list"})),
+            Some(&admin),
+        )
+        .await
+        .json();
+    assert_eq!(rooms["rooms"].as_array().unwrap().len(), 1);
+    let delete = json!({"action":"delete","id":rooms["rooms"][0]["id"]});
+    assert_eq!(
+        a.adm(Method::POST, path, Some(delete.clone()), Some(&bob))
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        a.adm(Method::POST, path, Some(delete), Some(&admin))
+            .await
+            .json()["deleted"],
+        true
+    );
+    assert_eq!(call(&a, &b, B, join).await.status, StatusCode::NOT_FOUND);
+    assert_eq!(
+        call(&a, &b, B, read(&member["handle"])).await.status,
         StatusCode::NOT_FOUND
     );
 }

@@ -185,6 +185,11 @@ pub static USER_MIGRATIONS: &[Migration] = &[
         sql: include_str!("../migrations/user/0032_reflection_progress.sql"),
         rebuild: false,
     },
+    Migration {
+        version: 33,
+        sql: include_str!("../migrations/user/0033_agent_chat.sql"),
+        rebuild: false,
+    },
 ];
 
 /// Вид пространства.

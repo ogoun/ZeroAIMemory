@@ -26,6 +26,7 @@ pub mod blob_gc;
 pub mod blobs;
 pub mod cache;
 pub mod certainty;
+pub mod chat;
 pub mod check;
 pub mod code;
 pub mod counts;

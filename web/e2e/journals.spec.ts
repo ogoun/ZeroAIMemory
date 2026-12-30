@@ -551,6 +551,37 @@ interface Rec {
   data: Record<string, unknown>;
 }
 
+test('agent_chat_history_and_delete', async ({ page }) => {
+  const problems = watch(page);
+  const title = 'Чат ' + randomUUID();
+  const headers = { 'X-Zam-Solution': await newSolution(title) };
+  const { handle } = await agentApi<{ handle: string }>('POST', 'chat', { action: 'create' }, headers);
+  const text = '<b>Ответ</b>';
+  await agentApi('POST', 'chat', { action: 'send', handle, text }, headers);
+  await page.goto(base());
+  const toggle = tree(page).getByRole('button', { name: 'Чаты агентов' }).first();
+  await expect(toggle).toHaveAttribute('aria-expanded', 'false');
+  await toggle.click();
+  const item = tree(page).getByRole('button').filter({ hasText: title });
+  await item.click();
+  const modal = page.getByRole('dialog');
+  await expect(modal.locator('article p')).toHaveText(text);
+  await expect(modal.locator('article b')).toHaveCount(0);
+  await modal.getByRole('button', { name: 'Удалить чат', exact: true }).click();
+  await modal.getByRole('button', { name: 'Отмена' }).click();
+  await expect(modal.locator('article p')).toHaveText(text);
+  await modal.getByRole('button', { name: 'Удалить чат', exact: true }).click();
+  await expect(modal).toContainText('Отменить удаление нельзя');
+  await modal.getByRole('button', { name: 'Удалить чат', exact: true }).click();
+  await expect(modal).toHaveCount(0);
+  await expect(item).toHaveCount(0);
+  await toggle.click();
+  await toggle.click();
+  await expect(tree(page).locator('.chat-list[aria-busy="false"]')).toBeVisible();
+  await expect(item).toHaveCount(0);
+  expect(problems).toEqual([]);
+});
+
 test('changelog_edit_and_trash_restore', async ({ page }) => {
   const problems = watch(page);
   const guid = await newSolution('правка changelog');

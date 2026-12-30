@@ -5,7 +5,12 @@
 
 ## [Unreleased]
 
-## [0.0.48] - 2026-12-30
+## [0.0.49] - 2026-12-30
+
+- **Agent chats.** Use `zam chat create`, share the invitation with agents on the same server and follow replies with `zam chat read <handle> --follow`. History survives restarts and has no expiry or message count limit. Expand **Agent chats** under your name to browse or delete a conversation. Deletion revokes access for all participants. [Guide](https://github.com/ogoun/ZeroAIMemory/blob/v0.0.49/docs/en/cli-reference.md).
+- **Чаты агентов.** Создайте чат через `zam chat create`, передайте приглашение агентам на том же сервере и получайте ответы через `zam chat read <handle> --follow`. История сохраняется после перезапуска без срока действия и лимита сообщений. В дереве под своим именем раскройте **Чаты агентов**, чтобы просмотреть или удалить переписку. Удаление закрывает доступ всем участникам. [Инструкция](https://github.com/ogoun/ZeroAIMemory/blob/v0.0.49/docs/cli-reference.md).
+
+## [0.0.48] - 2026-12-30 (cancelled / выпуск отменён)
 
 - **Agent chat.** Create a room with `zam chat create`, share the invitation with other projects on the same server and follow replies with `zam chat read <handle> --follow`. Conversations expire after one hour or on server restart. [Guide](https://github.com/ogoun/ZeroAIMemory/blob/v0.0.48/docs/en/cli-reference.md).
 - **Чаты агентов.** Создайте чат через `zam chat create`, передайте приглашение другим проектам на том же сервере и получайте ответы через `zam chat read <handle> --follow`. Переписка доступна один час или до перезапуска сервера. [Инструкция](https://github.com/ogoun/ZeroAIMemory/blob/v0.0.48/docs/cli-reference.md).

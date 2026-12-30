@@ -622,6 +622,8 @@
       <path d="M2.5 14c.6-3 2.8-4.5 5.5-4.5s4.9 1.5 5.5 4.5" fill="none" stroke="currentColor" stroke-width="1.2" />
     {:else if kind === 'trash'}
       <path d="M2.5 4h11 M6 4V2.5h4V4 M4 4l.7 10h6.6L12 4" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round" />
+    {:else if kind === 'chats'}
+      <path d="M2 2.5h12v8H8L4 14v-3.5H2z M5 5.5h6 M5 8h4" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round" />
     {:else if kind === 'solutions'}
       <path d="M2 3.5h5v4H2z M9 3.5h5v4H9z M2 9.5h5v4H2z M9 9.5h5v4H9z" fill="none" stroke="currentColor" stroke-width="1.2" />
     {:else if kind === 'human'}
@@ -973,6 +975,24 @@
                       {@render spaceRow(u.id, s, 2)}
                     {/each}
                   </ul>
+                {/if}
+              </li>
+              <li>
+                <div class="tree-row" style:--depth={1}>
+                  <button type="button" class="label" aria-expanded={!!open['chats:' + u.id]}
+                    onclick={() => (open['chats:' + u.id] = !open['chats:' + u.id])}>
+                    {@render chevron(!!open['chats:' + u.id])}
+                    {@render icon('chats')}<span class="name">Чаты агентов</span>
+                  </button>
+                </div>
+                {#if open['chats:' + u.id]}
+                  {#await import('./AgentChats.svelte')}
+                    <div class="tree-note muted" style:--depth={2}>Загрузка…</div>
+                  {:then panel}
+                    <panel.default user={u.id} {onexpired} />
+                  {:catch}
+                    <div class="tree-note error" style:--depth={2}>Обновите страницу</div>
+                  {/await}
                 {/if}
               </li>
             </ul>

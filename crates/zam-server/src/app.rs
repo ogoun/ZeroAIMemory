@@ -82,7 +82,6 @@ pub struct AppState {
     /// [`crate::works::NightRunner`]): создаётся до сборки состояния, запускается после неё;
     /// останавливается первым в [`AppState::shutdown`].
     pub night: Arc<crate::works::NightRunner>,
-    pub(crate) chats: Arc<crate::api::chat::Chats>,
     pub(crate) assignments: Arc<crate::api::human::Assignments>,
     /// Слоты обращений к подключённой модели (M7.3 §6.2 п. 7; M8.10 §3.1): фоновая полоса
     /// `[works] max_parallel` и интерактивная `[works] preprocess_parallel` на сервер, у
@@ -714,7 +713,6 @@ pub(crate) async fn finish(p: Prepared) -> anyhow::Result<(Router, AppState, Boo
         clients: Arc::default(),
         maintenance,
         night,
-        chats: Arc::default(),
         assignments: Arc::default(),
         model_calls: Arc::new(crate::works::slots::CallSlots::new(
             works_cfg.get().max_parallel,
