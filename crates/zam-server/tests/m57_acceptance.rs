@@ -1695,12 +1695,14 @@ async fn acceptance_migration_from_m56_db() {
     );
     let new_0029 = common::objects_0029(&db).await;
     let reflection = common::reflection_objects(&db).await;
+    let chats = common::chat_objects(&db).await;
     let m73 = |o: &&Obj| {
         new_0027
             .iter()
             .chain(&new_0028)
             .chain(&new_0029)
             .chain(&reflection)
+            .chain(&chats)
             .any(|(t, n)| *t == o.0 && *n == o.1)
     };
     assert!(
@@ -1708,9 +1710,10 @@ async fn acceptance_migration_from_m56_db() {
             new_0027
                 .iter()
                 .chain(&new_0028)
+                .chain(&chats)
                 .any(|(t, n)| *t == o.0 && *n == o.1)
         }),
-        "в базе 0023 объектов 0027 и 0028 нет"
+        "в базе 0023 объектов 0027, 0028 и 0033 нет"
     );
     assert_eq!(
         after
@@ -1723,7 +1726,7 @@ async fn acceptance_migration_from_m56_db() {
             .iter()
             .filter(|o| !is_entries(o) && !m6(o) && !m73(o))
             .collect::<Vec<_>>(),
-        "объекты схемы, кроме entries и новых или изменённых объектов 0025, 0027–0032"
+        "объекты схемы, кроме entries и новых или изменённых объектов 0025, 0027–0033"
     );
     let entries_sql = &after.0.iter().find(is_entries).unwrap().2;
     assert!(entries_sql.contains("'idea'"), "{entries_sql}");

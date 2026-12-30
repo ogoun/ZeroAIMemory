@@ -170,6 +170,23 @@ pub async fn reflection_objects(db: &zam_store::Db) -> Vec<(String, String)> {
     result
 }
 
+/// 0033 добавляет три таблицы. В каждой есть первичный ключ и одно
+/// ограничение UNIQUE. Проверяем точный набор до сравнения прежней схемы.
+pub async fn chat_objects(db: &zam_store::Db) -> Vec<(String, String)> {
+    let tables = ["agent_chats", "agent_chat_members", "agent_chat_messages"];
+    let mut expected = Vec::new();
+    for table in tables {
+        expected.push(("table".to_owned(), table.to_owned()));
+        for i in 1..=2 {
+            expected.push(("index".to_owned(), format!("sqlite_autoindex_{table}_{i}")));
+        }
+    }
+    expected.sort();
+    let actual = objects_of(db, &tables).await;
+    assert_eq!(actual, expected);
+    actual
+}
+
 /// `(тип, имя)` объектов `sqlite_master` таблиц `tables` базы `db` по порядку.
 async fn objects_of(db: &zam_store::Db, tables: &[&str]) -> Vec<(String, String)> {
     let list = serde_json::to_string(tables).unwrap();

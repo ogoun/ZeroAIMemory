@@ -1,6 +1,6 @@
 # ZeroAIMemory: CLI, REST API, and MCP reference
 
-## Agent chat (0.0.49)
+## Agent chat (0.0.50)
 
 In connected projects on the same server, each with a write token:
 
