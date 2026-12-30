@@ -7,8 +7,10 @@
   import { searchSuggestion } from '../lib/searchSuggestion';
   import { spaceLabel } from '../lib/spaceNames';
 
-  let { user, project, onclose, onexpired }: {
+  let { user, project, initial='', cache, onclose, onexpired }: {
     user: string;
+    initial?:string;
+    cache:{history:Map<string,unknown>;withoutHuman:Set<string>};
     project?: Space;
     onclose: () => void;
     onexpired: () => void;
@@ -22,11 +24,59 @@
   let log = $state<HTMLDivElement>();
   let pending = $state<AbortController>();
   let modal: HTMLDialogElement;
+  type Saved = {turns: Turn[]; top:number; query:string; links:boolean};
+  let wide=$state(false), human=$state(true), links=$state(false), checking=$state(false);
+  let generation=0, closing=false;
+  const scope=()=>JSON.stringify([user,project?spaceRef(project):'',wide,wide||!project?human:false]);
+  function remember(){
+    if(checking)return;
+    const saved:Saved={turns:turns.filter(t=>t.result).slice(-8),top:log?.scrollTop??0,
+      query:query||(pending?turns.at(-1)?.question:'')||'',links};
+    cache.history.delete(scope());
+    cache.history.set(scope(),saved);
+    if(cache.history.size>12)cache.history.delete(cache.history.keys().next().value!);
+  }
+  function body(question:string,only:boolean){
+    return {query:question,solution:project&&!wide?spaceRef(project):undefined,
+      links_only:only||undefined,exclude_human:(wide||!project)&&!human||undefined};
+  }
+  async function restore(seed='', keepMode=false){
+    const token=++generation;
+    const saved=cache.history.get(scope()) as Saved|undefined;
+    turns=[]; query=seed||saved?.query||''; if(!keepMode) links=saved?.links??false;
+    if(!saved?.turns.length)return;
+    checking=true;
+    try{
+      // Recheck the authorized set of sources before showing a previous model answer.
+      const checked:Turn[]=[];
+      for(const row of saved.turns){
+        const result=await call<Result>('POST','search/dialog',body(row.question,true),user);
+        if(token!==generation)return;
+        checked.push(JSON.stringify(result.items)===JSON.stringify(row.result?.items)?row:{question:row.question,result});
+      }
+      turns=checked;
+      await tick();
+      if(log)log.scrollTop=saved.top;
+    } catch(e) {
+      if(e instanceof ApiError&&e.status===401)onexpired();
+      if(token===generation){cache.history.delete(scope());query ||= saved.turns.at(-1)?.question??''}
+    } finally {if(token===generation)checking=false}
+  }
+  function changeScope(broad:boolean,include:boolean){
+    remember();
+    wide=broad;
+    human=include;
+    if(include) cache.withoutHuman.delete(user);
+    else cache.withoutHuman.add(user);
+    void restore(query,true);
+  }
   onMount(() => {
     modal.showModal();
+    human=!cache.withoutHuman.has(user);
+    void restore(initial);
     field?.focus();
   });
-  onDestroy(() => pending?.abort());
+  onDestroy(() => {generation++;if(!closing)remember();pending?.abort()});
 
   function link(it: SearchItem): string | undefined {
     if (!it.space) return;
@@ -52,7 +102,7 @@
 
   async function submit() {
     const question = query.trim();
-    if (!question || pending) return;
+    if (!question || pending || checking) return;
     const controller = new AbortController();
     pending = controller;
     query = '';
@@ -63,7 +113,7 @@
     if (log) log.scrollTop = log.scrollHeight;
     try {
       const result = await call<Result>('POST', 'search/dialog',
-        { query: question, solution: project ? spaceRef(project) : undefined }, user, controller.signal);
+        body(question,links), user, controller.signal);
       if (!controller.signal.aborted) {
         turn.result = result;
         turn.suggestion = searchSuggestion(question, result.items);
@@ -78,19 +128,30 @@
   }
 </script>
 
-<dialog class="panel memory-search" bind:this={modal} {onclose} aria-labelledby="memory-title" aria-describedby="memory-scope">
+<dialog class="panel memory-search" bind:this={modal} onclose={()=>{closing=true;remember();onclose()}} aria-labelledby="memory-title" aria-describedby="memory-scope">
       <header>
         <div>
           <h2 id="memory-title">Поиск по памяти</h2>
-          <p id="memory-scope">{project?.name ?? 'Все проекты и разделы, включая Human'}</p>
+          <p id="memory-scope">{project&&!wide?project.name:human?'Все проекты и разделы, включая Human':'Вся память без Human'}</p>
         </div>
         <button type="button" aria-label="Закрыть поиск" onclick={() => modal.close()}>×</button>
       </header>
+      <div class="options">
+        <select aria-label="Режим поиска" disabled={!!pending||checking} bind:value={links}>
+          <option value={false}>Задать вопрос</option><option value={true}>Найти запись</option>
+        </select>
+        {#if project}
+          <select aria-label="Область поиска" disabled={!!pending||checking} value={wide?'all':'project'} onchange={e=>changeScope(e.currentTarget.value==='all',human)}>
+            <option value="project">Этот проект</option><option value="all">Вся память</option>
+          </select>
+        {/if}
+        {#if wide||!project}<label><input disabled={!!pending||checking} type="checkbox" checked={human} onchange={e=>changeScope(wide,e.currentTarget.checked)} /> Human</label>{/if}
+      </div>
       <div class="history" bind:this={log} role="log" aria-live="polite">
-        {#if !turns.length}
+        {#if checking}<p role="status">Проверяем доступ к источникам…</p>{:else if !turns.length}
           <div class="empty">
             <strong>Что найти в памяти?</strong>
-            <p>Откройте найденные материалы по ссылкам. Если подключена локальная модель, она также подготовит ответ.</p>
+            {#if links}<p>Поиск без запроса к модели.</p>{:else}<p>Откройте найденные материалы по ссылкам. Если подключена локальная модель, она также подготовит ответ.</p>{/if}
           </div>
         {/if}
         {#each turns as turn}
@@ -147,7 +208,7 @@
         {#if pending}
           <button type="button" onclick={cancel}>Отмена</button>
         {:else}
-          <button class="primary" type="submit" disabled={!query.trim()}>Искать</button>
+          <button class="primary" type="submit" disabled={checking||!query.trim()}>Искать</button>
         {/if}
       </form>
 </dialog>
@@ -159,11 +220,13 @@
     width: min(760px, 92vw);
     height: min(800px, 85dvh);
     display: grid;
-    grid-template-rows: auto minmax(0, 1fr) auto;
+    grid-template-rows: auto auto minmax(0, 1fr) auto;
     grid-template-columns: minmax(0, 1fr);
     padding: 0;
     overflow: hidden;
   }
+  .options {display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:6px 12px}
+  .options select {min-width:0;max-width:100%;flex:1;min-height:40px}
   header, form { display: flex; align-items: center; gap: 12px; padding: 16px 20px; }
   header { justify-content: space-between; border-bottom: 1px solid var(--border); overflow-wrap: anywhere; }
   header button { font-size: 22px; line-height: 1; min-height: 36px; }

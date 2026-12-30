@@ -341,6 +341,10 @@ pub async fn add(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StepsQuery {
+    #[serde(default)]
+    markdown: bool,
+    #[serde(default)]
+    preview: bool,
     since_seq: Option<u64>,
     limit: Option<u32>,
 }
@@ -354,17 +358,48 @@ pub async fn list(
     q: Result<Query<StepsQuery>, QueryRejection>,
 ) -> Result<Json<Value>, ApiError> {
     let q = query(q)?;
-    let limit = q.limit.unwrap_or(STEPS_DEFAULT);
+    let limit = q
+        .limit
+        .unwrap_or(if q.markdown { 20 } else { STEPS_DEFAULT });
+    if q.markdown && limit > 20 {
+        return Err(ApiError::BadRequest("markdown: limit <= 20".into()));
+    }
     if !(1..=STEPS_MAX).contains(&limit) {
         return Err(ApiError::BadRequest(format!("limit: от 1 до {STEPS_MAX}")));
     }
     let db = requester_db(&st, &p, &headers).await?;
     let s = get_session(&db, &id).await?.ok_or(ApiError::NotFound)?;
     session_in_scope(&st, &p, &s).await?;
-    let items = list_steps(&db, &id, q.since_seq.unwrap_or(0), limit).await?;
+    let items = if q.preview {
+        if q.since_seq.is_some() || q.limit.is_some() {
+            return Err(ApiError::BadRequest(
+                "preview: omit since_seq and limit".into(),
+            ));
+        }
+        zam_store::proxy_steps::preview_steps(&db, &id).await?
+    } else {
+        list_steps(&db, &id, q.since_seq.unwrap_or(0), limit).await?
+    };
     // [решение контроллера M9.1] перемаскировка при выдаче, как у снимка: шаги, записанные
     // прежними правилами сканера, — по нынешним
     let (items, _, _) = remask_owned(items).await?;
+    if q.markdown {
+        // Only render re-masked output after checking access. Keep the raw API unchanged.
+        let html = tokio::task::spawn_blocking(move || {
+            let mut rows = Vec::with_capacity(items.len());
+            for step in items {
+                let mut row = json!(step);
+                if let Some(answer) = step.answer.as_deref().filter(|s| !s.is_empty()) {
+                    row["answer_html"] = json!(zam_markdown::chat::render_html(answer));
+                }
+                rows.push(row);
+            }
+            rows
+        })
+        .await
+        .map_err(|e| ApiError::Internal(e.to_string()))?;
+        return Ok(Json(json!({"items": html})));
+    }
     Ok(Json(json!({ "items": items })))
 }
 

@@ -3,13 +3,13 @@
   import MemorySearch from './MemorySearch.svelte';
   import WorkJournal from './WorkJournal.svelte';
 
-  let { user, project, journal, onexpired, onclose }: {
-    user: string; project?: Space; journal?: boolean; onexpired: () => void; onclose: () => void;
+  let { user, project, journal, initial, cache, onexpired, onclose }: {
+    user: string; project?: Space; journal?: boolean; initial?:string; cache:{history:Map<string,unknown>;withoutHuman:Set<string>}; onexpired: () => void; onclose: () => void;
   } = $props();
 </script>
 
 {#if journal && project}
-  <WorkJournal {project} {onexpired} {onclose} />
+  <WorkJournal {user} {project} {onexpired} {onclose} />
 {:else}
-  <MemorySearch {user} {project} {onexpired} {onclose} />
+  <MemorySearch {initial} {cache} {user} {project} {onexpired} {onclose} />
 {/if}

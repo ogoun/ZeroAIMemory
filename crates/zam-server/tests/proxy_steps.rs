@@ -209,6 +209,39 @@ async fn steps_creates_session() {
     // аргументы вызова — текст как есть
     assert_eq!(items[0]["calls"][0]["args"], "ls -la 'папка с пробелом'");
     assert_eq!(items[0]["usage"]["output"], 5);
+    assert!(items[0].get("answer_html").is_none());
+    let html = a
+        .t(
+            Method::GET,
+            "/api/v1/sessions/s-new/steps?markdown=true",
+            None,
+        )
+        .await;
+    ok(&html, StatusCode::OK);
+    let rich = html.json();
+    assert!(
+        rich["items"][0]["answer_html"]
+            .as_str()
+            .unwrap()
+            .contains("<p>ответ</p>")
+    );
+    let preview = a
+        .t(
+            Method::GET,
+            "/api/v1/sessions/s-new/steps?preview=true&markdown=true",
+            None,
+        )
+        .await;
+    ok(&preview, StatusCode::OK);
+    assert_eq!(rich, preview.json());
+    let excess = a
+        .t(
+            Method::GET,
+            "/api/v1/sessions/s-new/steps?markdown=true&limit=21",
+            None,
+        )
+        .await;
+    assert_eq!(excess.status, StatusCode::BAD_REQUEST);
     let r = a.t(Method::GET, "/api/v1/sessions/s-new/usage", None).await;
     ok(&r, StatusCode::OK);
     let items = r.json()["items"].clone();

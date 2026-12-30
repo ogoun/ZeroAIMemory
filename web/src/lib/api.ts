@@ -2433,6 +2433,7 @@ export interface ProxyCall {
 /** Шаг сессии посредника (`GET /sessions/{id}/steps`): один запрос агента к модели. Тексты — от
  * агента, замаскированы: выводятся только как текст. */
 export interface ProxyStep {
+  answer_html?: string;
   seq: number;
   agent: string;
   /** `main`, `subagent`, `auxiliary`, `compaction` или незнакомый — как есть. */

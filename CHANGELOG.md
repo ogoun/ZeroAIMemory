@@ -5,6 +5,18 @@
 
 ## [Unreleased]
 
+## [0.0.51] - 2026-12-31
+
+- **Project overview.** Select the project name to see tasks, recent conversations and decisions. The arrow expands the tree. Open the ZeroAgent setup guide to connect bfg and verify project access.
+- **Work in progress.** Open a conversation to inspect saved actions and replies. The visible journal refreshes every ten seconds. Follow a waiting task to its session and reply in ZeroAgent.
+- **Search.** Find links without calling the model, or ask a question with a local model. Select the current project or all memory and optionally exclude Human. Reopening search in the same tab checks current access again.
+
+### Русский
+
+- **Обзор проекта.** Нажмите на название проекта, чтобы увидеть задачи, последние диалоги и решения. Стрелка раскрывает дерево. Инструкция по подключению ZeroAgent поможет настроить bfg и проверить доступ к проекту.
+- **В работе.** Раскройте диалог, чтобы посмотреть сохранённые действия и ответы. Открытый журнал обновляется каждые десять секунд. Из задачи, которая ждёт ответа, можно перейти к сеансу. Ответить можно в ZeroAgent.
+- **Поиск.** Получайте ссылки без вызова модели или задавайте вопросы локальной модели. Выбирайте текущий проект или всю память. В общем поиске можно исключить раздел Human. При повторном открытии поиска в той же вкладке права доступа проверяются заново.
+
 ## [0.0.50] - 2026-12-30
 
 - **Agent chats.** Use `zam chat create`, share the invitation with agents on the same server and follow replies with `zam chat read <handle> --follow`. History survives restarts and has no expiry or message count limit. Expand **Agent chats** under your name to browse or delete a conversation. Deletion revokes access for all participants. [Guide](https://github.com/ogoun/ZeroAIMemory/blob/v0.0.50/docs/en/cli-reference.md).

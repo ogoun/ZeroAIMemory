@@ -92,6 +92,7 @@
   import { TASK_FORMS } from '../lib/plural';
   import { go, href } from '../lib/router';
   import { canWrite } from '../lib/spaceAccess.svelte';
+  import TaskAttention from './TaskAttention.svelte';
   import { boardSummary, listStepsText, stepCounts, stepsHint, stepsName, stepsTag, type StatusCounts } from '../lib/taskBoard';
   import { progressText, progressValue, staleText, type ProgressOf } from '../lib/taskProgress';
   import { observeWidth } from '../lib/viewport.svelte';
@@ -506,7 +507,7 @@
     return { agent: typeof o.agent === 'string' && o.agent ? o.agent : 'агент', until };
   }
 
-  const claimText = (c: { agent: string; until: string }) => `в работе у ${c.agent}, до ${fmtTime(c.until)}`;
+  const claimText = (c: { agent: string; until: string }) => `Задача закреплена за ${c.agent} до ${fmtTime(c.until)}`;
 
   const durationText = (m: number | null | undefined) => {
     if (m === null || m === undefined) return '';
@@ -982,6 +983,7 @@
     {@const staleRefs = staleOf(refs.get(entryRef('task', t.id)))}
     <article class="task" class:selected={t.id === entry} data-task={t.id} data-entry={t.id}>
       <button type="button" class="link title" onclick={() => select(t.id)}>{t.title}</button>
+      {#if claim}<TaskAttention {user} entry={t} {onexpired} />{/if}
       {#if t.parent}
         <a class="small part-of" href={taskHref(t.parent.id)} onclick={() => (notice = '')} data-testid="task-part-of">
           часть {entryRef('task', t.parent.id)} «{t.parent.title}»
@@ -1048,6 +1050,7 @@
                 <span class="chip">{k.status ? STATUS_TEXT[k.status] : ''}</span>
                 <a class="title" href={taskHref(k.id)} onclick={() => (notice = '')}>{k.title}</a>
               </div>
+              {#if claim}<TaskAttention {user} entry={k} {onexpired} />{/if}
               {#if claim}<div class="claim small">{claimText(claim)}</div>{/if}
               {#if k.stale && k.last_activity_at}{@render idle(k.last_activity_at)}{/if}
               {#if k.subtasks?.total}{@render subtasksOf(k, `${path}/${k.id}`)}{/if}
@@ -1119,6 +1122,7 @@
             Часть: <a href={taskHref(c.parent.id)} onclick={() => (notice = '')}>{entryRef('task', c.parent.id)} «{c.parent.title}»</a>{pp ? ` (${pp})` : ''}
           </p>
         {/if}
+        {#if claim}<TaskAttention {user} entry={c} {onexpired} />{/if}
         {#if claim}<p class="claim" data-testid="claim">{claimText(claim)}</p>{/if}
         {#if c.status === 'blocked' && str(c.data, 'blocked_by')}<p class="blocked">Блокер: {str(c.data, 'blocked_by')}</p>{/if}
         {#if c.status === 'done'}

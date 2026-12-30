@@ -426,6 +426,10 @@ On phones, tap **☰** to open the tree and select a note. For notes with three 
 
 ## Search memory
 
+Select a project name to see its tasks, recent conversations and decisions. The arrow expands the tree. From the project page you can create a note, open search or connect an agent. The **ZeroAgent (bfg)** guide explains project access and how to verify the connection.
+
+Use **Ctrl+K** for quick navigation. In **Search**, choose **Find entry** for links only or **Ask a question** for an answer when a local model is available. Choose **This project** or **All memory** and clear **Human** to exclude that section from a global search. Reopening search in the same tab checks the results against your current access without asking the model again.
+
 Choose **Search** at the top of the tree to ask about all your projects and sections,
 including Human, Knowledge, Rules and accessible Team materials. Use the first item
 inside a project to limit results to that project. Enter submits, Shift+Enter inserts
@@ -436,7 +440,7 @@ least two of the returned sources. Select it to edit the draft. Only you can
 submit the new query. The original results stay visible.
 
 Search uses the agent's prompt retrieval path. It returns up to 12 sources. Open any
-link to check the original. If an eligible local model is available, the dialog also
+link to check the original. In **Ask a question**, if a local model is available, the dialog also
 shows a Markdown answer based on the excerpts. When the model is unavailable the
 links still work. This dialog does not grant agents access to Human.
 
@@ -476,7 +480,7 @@ Keep a valid `.zeroaimemory/solution.toml`. If the project already exists on the
 
 ### ZeroAgent work history
 
-Open your project and select **Work in progress**. Expand a conversation to see its snapshots, then select **Conversation and actions** to read the saved steps. A link opens the session in a separate tab. Use **Refresh** to check for changes. The view covers up to 500 recent sessions in the project. Older clients may only provide a snapshot. An open session can also indicate a disconnected client.
+Open your project and select **Work in progress**. Expand a conversation to see its snapshots, then select **Conversation and actions** to read the saved steps. A link opens the session in a separate tab. While visible, the journal checks for changes every ten seconds. You can also select **Refresh**. When available, the preview shows the latest action and reply. Open a task’s waiting indicator to review the saved session. Answer in the corresponding ZeroAgent conversation. The view covers up to 500 recent sessions in the project. Older clients may only provide a snapshot. An open session can also indicate a disconnected client.
 
 To record steps, use a version of bfg with journal support, a trusted project, `/memory full`, write access and session logging. The agent stores masked messages and action summaries. Raw tool output stays on the original device. On that device, type **Continue** to resume a compatible paused run. From another device you can review saved steps. Verify outstanding Operator jobs before making changes.
 

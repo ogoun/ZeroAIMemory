@@ -699,6 +699,23 @@ pub async fn list_steps(
     .await
 }
 
+/// First and last steps for a session summary. A single read keeps them consistent.
+/// Both subqueries use the session/sequence index even with gaps in the journal.
+pub async fn preview_steps(db: &Db, session_id: &str) -> Result<Vec<Step>, StoreError> {
+    let id = session_id.to_string();
+    db.read(move |c| {
+        let mut st = c.prepare_cached(&format!(
+            "SELECT {STEP_COLS} FROM session_steps WHERE session_id = ?1 AND seq IN (
+                (SELECT MIN(seq) FROM session_steps WHERE session_id = ?1),
+                (SELECT MAX(seq) FROM session_steps WHERE session_id = ?1)
+             ) ORDER BY seq"
+        ))?;
+        let rows = st.query_map(params![id], step_row)?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    })
+    .await
+}
+
 /// Последние `limit` полных шагов сессии по возрастанию номера и общее их число.
 pub async fn latest_steps(
     db: &Db,

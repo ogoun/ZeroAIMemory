@@ -7,6 +7,9 @@ function session<T>(id: string, suffix: string, user?: string) {
 }
 
 /** Снимок сессии `id`; администратор — пользователя `user`. */
+export const sessionPreview = (id: string, user?: string) =>
+  session<{ items: ProxyStep[] }>(id, '/steps?preview=true&markdown=true', user);
+
 export const sessionSnapshot = (id: string, user?: string) =>
   session<SessionSnapshot>(id, '/snapshot', user);
 
@@ -22,8 +25,8 @@ export const getSession = (id: string, user?: string) =>
 
 /** Свои сессии, свежие первыми, с выданным по событию; `parent` — только субагенты этой сессии и
  * их субагенты (M7 §5.8 п. 1); администратор — пользователя `user`. */
-export function listSessions(f: { solution?: string; limit?: number; parent?: string }, user?: string) {
-  const p = new URLSearchParams({ tokens: 'true' });
+export function listSessions(f: { solution?: string; limit?: number; parent?: string; light?: boolean }, user?: string) {
+  const p = new URLSearchParams(f.light ? {} : { tokens: 'true' });
   if (f.solution) p.set('solution', f.solution);
   if (f.limit) p.set('limit', String(f.limit));
   if (f.parent) p.set('parent', f.parent);
@@ -44,8 +47,9 @@ export function getModelUsage(f: UsageQuery, user?: string) {
 
 /** Шаги сессии `id` с номером больше `since` по возрастанию, до `limit` (1–64, по умолчанию 64);
  * администратор — пользователя `user`. */
-export function getSessionSteps(id: string, since?: number, limit?: number, user?: string) {
+export function getSessionSteps(id: string, since?: number, limit?: number, user?: string, markdown = false) {
   const p = new URLSearchParams();
+  if (markdown) p.set('markdown', 'true');
   if (since !== undefined) p.set('since_seq', String(since));
   if (limit !== undefined) p.set('limit', String(limit));
   return session<{ items: ProxyStep[] }>(id, `/steps?${p}`, user);

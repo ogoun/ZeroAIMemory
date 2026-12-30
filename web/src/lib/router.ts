@@ -75,6 +75,7 @@ export type Route =
   | { name: 'mysolutions' }
   | { name: 'agentsetup' }
   | { name: 'cache' }
+  | { name: 'source'; ref:string }
   | { name: 'sessions'; session?: string | null }
   | { name: 'works'; user?: string | null }
   | { name: 'models'; user?: string | null }
@@ -125,6 +126,9 @@ export function parse(hash: string): Route {
   if (parts.length === 1 && parts[0] === 'account') return { name: 'account' };
   if (parts.length === 1 && parts[0] === 'agent-setup') return { name: 'agentsetup' };
   if (parts.length === 1 && parts[0] === 'cache') return { name: 'cache' };
+  if (parts.length === 2 && parts[0] === 'source' && /^[nicrptkwq]:[0-9A-HJKMNP-TV-Z]{26}$/.test(dec(parts[1]))) {
+    return { name:'source',ref:dec(parts[1]) };
+  }
   if ((parts.length === 1 || parts.length === 2) && parts[0] === 'sessions') {
     return { name: 'sessions', session: parts[1] ? dec(parts[1]) : null };
   }
@@ -212,6 +216,8 @@ export function href(r: Route): string {
       return '#/agent-setup';
     case 'cache':
       return '#/cache';
+    case 'source':
+      return '#/source/' + enc(r.ref);
     case 'sessions':
       return '#/sessions' + (r.session ? `/${enc(r.session)}` : '');
     case 'works':

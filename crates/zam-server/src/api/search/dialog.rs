@@ -34,6 +34,10 @@ const LIMIT: Duration = Duration::from_secs(45);
 struct Request {
     query: String,
     solution: Option<SolutionGuid>,
+    #[serde(default)]
+    links_only: bool,
+    #[serde(default)]
+    exclude_human: bool,
 }
 
 fn search_body(query: &str, solution: Option<SolutionGuid>) -> Value {
@@ -69,12 +73,17 @@ pub(crate) async fn ask(
     if let Some(value) = headers.get(USER_HEADER) {
         scoped.insert(USER_HEADER, value.clone());
     }
+    let exclude_human = req.solution.is_none() && req.exclude_human;
+    let mut body = search_body(query, req.solution);
+    if exclude_human {
+        body["scope"]["include_human"] = json!(false);
+    }
     let response = search_with(
         State(st.clone()),
         p.clone(),
         scoped,
         None,
-        Ok(Bytes::from(search_body(query, req.solution).to_string())),
+        Ok(Bytes::from(body.to_string())),
         SearchPath::Prompt,
         Accounting::Off,
         None,
@@ -105,16 +114,17 @@ pub(crate) async fn ask(
         }
     }
     // Admin inspecting another account must not invoke that account's model.
-    let answer = if items.is_empty() || p.bound_user().unwrap_or(st.admin_id) != user {
-        Ok(None)
-    } else {
-        tokio::time::timeout(
-            LIMIT + Duration::from_secs(1),
-            answer(&st, user, query, &passages),
-        )
-        .await
-        .unwrap_or(Err(()))
-    };
+    let answer =
+        if req.links_only || items.is_empty() || p.bound_user().unwrap_or(st.admin_id) != user {
+            Ok(None)
+        } else {
+            tokio::time::timeout(
+                LIMIT + Duration::from_secs(1),
+                answer(&st, user, query, &passages),
+            )
+            .await
+            .unwrap_or(Err(()))
+        };
     let (status, html) = match answer {
         Ok(Some(html)) => ("answered", Some(html)),
         Ok(None) => ("links", None),

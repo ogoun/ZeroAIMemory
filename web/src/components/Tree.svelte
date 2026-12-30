@@ -55,6 +55,7 @@
     /** Пользователи; свой — первым. */
     users: User[];
     ownId: string;
+    onproject?: (user:string, space:Space)=>void;
     admin?: boolean;
     /** Заголовок корня: «Пользователи» у администратора, у пользователя — его память. */
     heading?: string;
@@ -66,8 +67,15 @@
     onexpired: () => void;
   }
 
-  let { users, ownId, admin = false, heading = 'Пользователи', route, reveal, refresh = null, onchange, onexpired }: Props = $props();
-  let dialogScope = $state<{ user: string; project?: Space; journal?: boolean } | null>(null);
+  let { users, ownId, onproject, admin = false, heading = 'Пользователи', route, reveal, refresh = null, onchange, onexpired }: Props = $props();
+  const searchCache = {history:new Map<string, unknown>(), withoutHuman:new Set<string>()};
+  export function newNote(uid: string,space: Space) {
+    askCreate({uid,space,node:null},'','note');
+  }
+  export function openSearch(user:string, project?:Space, journal=false, initial=''){
+    dialogScope = {user,project,journal,initial};
+  }
+  let dialogScope = $state<{ user: string; project?: Space; journal?: boolean; initial?:string } | null>(null);
 
   // Ключи состояния: `u|<user>` — пространства пользователя, `sol|<user>` — группа решений,
   // `s|<user>|<ref>` — корень пространства, `n|<user>|<ref>|<path>` — папка, `t|<user>` — корзина.
@@ -828,7 +836,10 @@
         type="button"
         class="label"
         aria-describedby={c ? countId(uid, ref) : undefined}
-        onclick={() => toggleSpace(uid, ref)}
+        onclick={() => {
+          toggleSpace(uid, ref);
+          if(open[k] && s.kind==='solution') onproject?.(uid,s);
+        }}
       >
         {@render icon(s.kind)}<span class="name">{s.name}</span>
         {#each roleTags(s) as t (t.text)}<span class="tag role" title={t.title}>{t.text}</span>{/each}
@@ -1043,7 +1054,7 @@
 
 {#if dialogScope}
   {#await import('./MemoryDialog.svelte') then module}
-    <module.default {...dialogScope} {onexpired} onclose={() => (dialogScope = null)} />
+    <module.default cache={searchCache} {...dialogScope} {onexpired} onclose={() => (dialogScope = null)} />
   {:catch error}
     <LazyFail {error} label="Окно не загрузилось">
       <button type="button" onclick={() => (dialogScope = null)}>Закрыть</button>
@@ -1266,13 +1277,14 @@
   }
   /* сенсорный ввод (M7.2, §5.1 п. 2): строка, раскрывашка, ссылка и «⋯» — не меньше 44 × 44 px,
      между ними в строке — `--touch-gap` (8 px); строки одна под другой — без зазора, как списки */
-  @media (pointer: coarse) {
+  @media (pointer: coarse), (max-width: 719px) {
     .tree-row {
       min-height: 44px;
       gap: var(--touch-gap);
     }
     .twisty,
     .more {
+      flex: 0 0 44px;
       width: 44px;
       height: 44px;
     }

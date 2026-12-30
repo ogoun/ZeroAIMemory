@@ -29,7 +29,6 @@
   import NavMore from '../components/NavMore.svelte';
   import Search from '../components/Search.svelte';
   import Tree, { type Reveal, type TreeChange, type TreeRefresh } from '../components/Tree.svelte';
-  import TasksView from '../components/TasksView.svelte';
   import VaultView from '../components/VaultView.svelte';
   import RechunkBanner from '../components/RechunkBanner.svelte';
   import BackupBanner from '../components/BackupBanner.svelte';
@@ -76,6 +75,12 @@
   let opened = $state<{ user: string; node: NodeInfo } | null>(null);
   let reveal = $state<Reveal | null>(null);
   /** Что перечитать дереву после изменения со страницы заметки (перенос правила, M9.1 §10.3). */
+  let tree = $state<ReturnType<typeof Tree>>();
+  let selectedSpace=$state<{user:string;ref:string}>();
+  function openProject(user:string,s:Space){
+    selectedSpace={user,ref:s.agent_solution_id??s.id};
+    if(route.name!=='home'||user!==route.user)go({name:'home',user});
+  }
   let treeRefresh = $state<TreeRefresh | null>(null);
   let reloadKey = $state(0);
   /** Телефон и планшет: дерево — выдвижная панель (скрытая недоступна с клавиатуры). */
@@ -580,7 +585,7 @@
     {/if}
     {#if usersError}<p class="error" role="alert">{usersError}</p>{/if}
     {#if users.length}
-      <Tree {users} {admin} ownId={me.user_id} heading={admin ? 'Пользователи' : 'Моя память'} {route} {reveal} refresh={treeRefresh} {onchange} {onexpired} />
+      <Tree bind:this={tree} onproject={openProject} {users} {admin} ownId={me.user_id} heading={admin ? 'Пользователи' : 'Моя память'} {route} {reveal} refresh={treeRefresh} {onchange} {onexpired} />
     {/if}
   </aside>
   <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
@@ -826,7 +831,9 @@
             <LazyFail error={e} />
           {/await}
         {:else if r.journal === 'tasks'}
-          <TasksView user={r.user} space={r.space} entry={r.entry} {onexpired} />
+          {#await import('../components/TasksView.svelte') then view}
+            <view.default user={r.user} space={r.space} entry={r.entry} {onexpired} />
+          {:catch}<p role="alert">Не удалось открыть обзор проекта.</p>{/await}
         {:else if r.journal === 'ideas'}
           <!-- идеи — ленивым чанком (M5.7); пространства — для выбора решения задачи идеи
                Knowledge -->
@@ -898,6 +905,10 @@
           <LazyFail error={e} />
         {/await}
       </div>
+    {:else if route.name === 'source'}
+      {#await import('../components/SourceLink.svelte') then source}
+        <source.default user={me.user_id} ref={route.ref} {onexpired} />
+      {/await}
     {:else if route.name === 'sessions'}
       <!-- «список — карточка», как журналы: ширина страницы журнала (M7.2 §5.8 п. 3) -->
       <div class="journal-page">
@@ -998,16 +1009,19 @@
     {:else}
       <section class="welcome">
         <h1>{userName || 'Заметки'}</h1>
-        <p class="muted">
-          Выберите заметку в дереве. Правый клик или кнопка «⋯» у пространства и папки — создание
-          заметок и папок, у заметки — перенос и удаление.
-        </p>
+        {#await import('../components/StartPage.svelte') then page}
+          {#key searchUser}
+            <page.default user={searchUser} selected={selectedSpace?.user===searchUser?selectedSpace.ref:''}
+              {onexpired} disabled={!tree} oncreate={s=>{if(narrow)drawer=true;tree?.newNote(searchUser,s)}}
+              onsearch={(s,journal)=>tree?.openSearch(searchUser,s,journal)} />
+          {/key}
+        {:catch}<p role="alert">Не удалось открыть обзор проекта.</p>{/await}
       </section>
     {/if}
   </main>
 </div>
 
-<Search bind:open={searchOpen} user={searchUser} {onexpired} />
+<Search onask={q=>tree?.openSearch(searchUser,undefined,false,q)} bind:open={searchOpen} user={searchUser} {onexpired} />
 
 <style>
   /* Ширины — из web/src/lib/layout.ts: 1280 (дерево 300 → 260), 1024 (дерево — панель, разделы
@@ -1346,8 +1360,8 @@
     color: var(--accent-text);
   }
   .welcome {
-    max-width: 640px;
-    margin: 10vh auto 0;
+    max-width: 1000px;
+    margin: clamp(8px,3vh,36px) auto;
     text-align: center;
   }
 

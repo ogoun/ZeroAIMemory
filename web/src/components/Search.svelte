@@ -19,10 +19,10 @@
   import { go } from '../lib/router';
 
   let {
-    open = $bindable(),
+    open = $bindable(), onask,
     user,
     onexpired,
-  }: { open: boolean; user: string; onexpired: () => void } = $props();
+  }: { onask?:(question:string)=>void; open: boolean; user: string; onexpired: () => void } = $props();
 
   const DEBOUNCE_MS = 200;
   const SOURCE_TITLE: Record<string, string> = {
@@ -234,6 +234,7 @@
       }}
     >
       <Dialog.Title class="sr-title">Поиск по заметкам</Dialog.Title>
+      {#if onask}<button type="button" class="ask" onclick={()=>{open=false;onask?.(query)}}>Задать вопрос по всей памяти ↗</button>{/if}
       <div class="qrow">
         <input
           bind:this={field}
