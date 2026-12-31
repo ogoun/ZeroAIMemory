@@ -54,6 +54,11 @@
   // решений — все, поэтому отбор по роли
   $effect(() => {
     const u = user;
+    // Keep a restricted selection restricted. The new owner must choose its scope.
+    picked = [];
+    projects = [];
+    knowledge = false;
+    error = '';
     let live = true;
     loadError = '';
     tokenScopeSupported()

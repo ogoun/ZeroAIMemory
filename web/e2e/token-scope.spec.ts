@@ -44,10 +44,12 @@ function watch(page: Page): string[] {
 }
 
 /** Выпущенный токен из окна «Подключения агента»; окно закрывается. */
-async function issuedToken(page: Page): Promise<string> {
+async function issuedToken(page: Page, owner?: string): Promise<string> {
   await expect(page).toHaveURL(/#\/agent-setup$/);
   const dialog = page.getByRole('dialog');
   await expect(dialog).toBeVisible();
+  await expect(dialog).toContainText('Владелец токена');
+  if (owner) await expect(dialog).toContainText(owner);
   const plain = await dialog.getByLabel('Токен').inputValue();
   expect(plain).toMatch(/^zam_[0-9A-Za-z]{40}$/);
   await dialog.getByRole('button', { name: 'Закрыть' }).click();
@@ -129,7 +131,7 @@ test('«Пользователи»: токен пользователю — то
   const tag = Date.now();
   const rc = await pwRequest.newContext({ baseURL: base(), storageState: ADMIN_STATE });
   sessions.push(rc);
-  const me = (await (await rc.get('api/v1/auth/me')).json()) as { csrf: string };
+  const me = (await (await rc.get('api/v1/auth/me')).json()) as { csrf: string; user_id: string };
   const user = `e2e-scope-user-${tag}`;
   const created = await rc.post('api/v1/admin/users', { headers: { 'X-CSRF-Token': me.csrf }, data: { name: user } });
   expect(created.status()).toBe(201);
@@ -140,17 +142,27 @@ test('«Пользователи»: токен пользователю — то
   const scope = form.getByRole('group', { name: 'Доступ' });
   await expect(scope).toBeVisible();
   await scope.getByLabel('Выбранные').check();
+  await expect(form).toContainText(user);
   // у нового пользователя проектов нет — только глобальная область
   await expect(scope.getByText('Проектов нет — доступна только глобальная область.')).toBeVisible();
   await form.getByLabel('Название токена').fill(`e2e-k-${tag}`);
   await scope.getByLabel('Глобальная область (Knowledge)').check();
   await form.getByRole('button', { name: 'Выпустить токен' }).click();
-  const tok = await issuedToken(page);
+  const tok = await issuedToken(page, user);
   expect((await api('GET', 'spaces/knowledge/tree', undefined, tok)).status).toBe(200);
   // новый проект ограниченный токен не подключает
   const reg = await api<{ type: string }>('POST', 'solutions', { agent_solution_id: randomUUID(), name: `Чужой ${tag}` }, tok);
   expect(reg.status).toBe(403);
   expect(reg.json.type).toBe('/problems/token-scope');
+
+  // A link to another user's rules reuses the setup page. Commands must drop
+  // the previous credential even if a setup request is still in flight.
+  const hasToken = () => page.evaluate((value) => document.body.innerText.includes(value), tok);
+  await expect.poll(hasToken).toBe(true);
+  await page.evaluate((uid) => { location.hash = '#/agent-setup?user=' + uid + '#rules'; }, me.user_id);
+  await expect(page.getByRole('combobox', { name: 'Пользователь', exact: true })).toHaveValue(me.user_id);
+  await expect(page.getByRole('button', { name: 'Отозвать этот токен' })).toHaveCount(0);
+  await expect.poll(hasToken).toBe(false);
   await page.getByRole('link', { name: 'Администрирование' }).click();
   await page.getByRole('row').filter({ hasText: user }).getByRole('button', { name: 'Токены' }).click();
   await expect(page.locator(`tr[data-token="e2e-k-${tag}"]`).getByTestId('token-scope-cell')).toHaveText('Knowledge');

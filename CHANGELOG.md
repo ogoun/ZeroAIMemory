@@ -5,6 +5,12 @@
 
 ## [Unreleased]
 
+- **Agent setup.** The token form and copy dialog show the owner's name and ID. Switching accounts clears the previous token from setup commands, including when you follow a link to another user's settings.
+
+### Русский
+
+- **Подключение агента.** Форма выпуска и окно копирования токена показывают имя и ID владельца. При смене аккаунта, в том числе по ссылке на настройки другого пользователя, предыдущий токен удаляется из команд подключения.
+
 ## [0.0.51] - 2026-12-31
 
 - **Project overview.** Select the project name to see tasks, recent conversations and decisions. The arrow expands the tree. Open the ZeroAgent setup guide to connect bfg and verify project access.

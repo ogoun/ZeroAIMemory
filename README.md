@@ -305,7 +305,7 @@ Use the server root URL, such as `http://127.0.0.1:7700` on the same machine or 
 ssh -N -L 127.0.0.1:7700:127.0.0.1:7700 user@server
 ```
 
-**1. Issue a token.** Sign in to your ZeroAIMemory account and open **Account → My tokens → Issue token**. Name it `bfg`. Choose `ro` to read an existing project or `rw` to create a solution or write entries. Restrict access to the projects you need if they already exist. Save the token in a password manager. Keep it out of chat and project files.
+**1. Issue a token.** Sign in to your ZeroAIMemory account and open **Account → My tokens → Issue token**. Name it `bfg`. Check the owner’s name and ID before issuing or copying the token. `all` covers only the projects available to that account. Choose `ro` to read an existing project or `rw` to create a solution or write entries. Restrict access to the projects you need if they already exist. Save the token in a password manager. Keep it out of chat and project files.
 
 <details>
 <summary><strong>Without a browser · issue a token in the terminal</strong></summary>

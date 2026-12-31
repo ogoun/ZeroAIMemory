@@ -6,7 +6,9 @@
   import type { IssuedToken } from '../lib/api';
   import { copyText } from '../lib/clipboard';
 
-  let { shown = $bindable() }: { shown: IssuedToken | null } = $props();
+  import TokenOwner from './TokenOwner.svelte';
+
+  let { shown = $bindable(), owner }: { shown: IssuedToken | null; owner: string } = $props();
 
   let copied = $state(false);
   let copyHint = $state('');
@@ -43,6 +45,7 @@
     <Dialog.Overlay class="overlay" />
     <Dialog.Content class="panel dialog">
       <Dialog.Title>Новый токен</Dialog.Title>
+      {#if shown}<TokenOwner name={owner} id={shown.info.user_id} />{/if}
       <Dialog.Description class="warn">
         Токен показан один раз и больше не будет показан. Сохраните его сейчас.
       </Dialog.Description>

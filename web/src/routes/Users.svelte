@@ -9,6 +9,7 @@
   import { onMount } from 'svelte';
   import Prompt, { type Ask } from '../components/Prompt.svelte';
   import TokenNameField from '../components/TokenNameField.svelte';
+  import TokenOwner from '../components/TokenOwner.svelte';
   import LazyFail from '../components/LazyFail.svelte';
   import type ScopeField from '../components/TokenScopeField.svelte';
   import TokenTable from '../components/TokenTable.svelte';
@@ -70,6 +71,8 @@
   const toggle = (id: string) =>
     guard(async () => {
       open = open === id ? null : id;
+      nameError = tokenName = '';
+      tokenScope = null;
       if (open) tokens[open] = await listTokens(open);
     });
 
@@ -92,6 +95,7 @@
     if (scopeField && !scopeField.check()) return;
     return guard(async () => {
       const t = await issueToken(userId, tokenName, tokenAccess, tokenScope);
+      if (userId !== open) return;
       tokenName = '';
       scopeField?.reset();
       openAgentSetup(userId, t);
@@ -226,6 +230,7 @@
                 />
                 {#if !u.disabled_at}
                   <form class="token-form" onsubmit={(e) => addToken(e, u.id)} novalidate aria-label="Выпуск токена">
+                    <TokenOwner name={u.name} id={u.id} />
                     <TokenNameField bind:value={tokenName} bind:input={nameInput} error={nameError} oninput={() => (nameError = '')} />
                     <!-- блок «Доступ» — ленивым чанком: страница в стартовой загрузке, блок —
                          нет -->

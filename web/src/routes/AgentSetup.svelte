@@ -33,6 +33,7 @@
   import { onMount, tick } from 'svelte';
   import Prompt, { type Ask } from '../components/Prompt.svelte';
   import TokenNameField from '../components/TokenNameField.svelte';
+  import TokenOwner from '../components/TokenOwner.svelte';
   import TokenScopeField from '../components/TokenScopeField.svelte';
   import TokenShown from '../components/TokenShown.svelte';
   import {
@@ -69,7 +70,7 @@
     type User,
     withToken,
   } from '../lib/api';
-  import { takeIssued } from '../lib/agentSetup';
+  import { checkTokenOwner, takeIssued } from '../lib/agentSetup';
   import { compactCard, initCards } from '../lib/initCmd';
   import { copyText } from '../lib/clipboard';
   import { href } from '../lib/router';
@@ -202,7 +203,7 @@
   let copyHint = $state('');
 
   let self = $derived(userId === me.user_id);
-  let userName = $derived(users.find((u) => u.id === userId)?.name ?? me.name);
+  let userName = $derived(self ? me.name : (users.find((u) => u.id === userId)?.name ?? userId));
   /** Решения выбранного пользователя: администратору — его собственные, пользователю — все свои. */
   let userSolutions = $derived(
     admin ? solutions.filter((s) => s.owner.id === userId) : solutions,
@@ -319,7 +320,7 @@
     const onhash = () => {
       if (!location.hash.startsWith('#/agent-setup')) return;
       const u = userFromHash();
-      if (u && u !== picked) picked = u;
+      selectUser(u || me.user_id);
       rulesScrolled = false;
       void scrollToRules();
     };
@@ -378,11 +379,24 @@
   });
 
   function pickUser(e: Event) {
-    const v = (e.currentTarget as HTMLSelectElement).value;
+    selectUser((e.currentTarget as HTMLSelectElement).value);
+  }
+
+  let ownerRevision = 0;
+  let issuing = $state(false);
+  function selectUser(v: string) {
     if (v === userId) return;
+    ++ownerRevision;
+    ++seq;
     picked = v;
-    // токен другого пользователя к новому не подходит; решения — его собственные
-    issued = null;
+    setup = null;
+    issued = shown = null;
+    issuing = false;
+    ask = null;
+    copied = copyHint = tokError = tokNotice = nameError = '';
+    nameEdited = false;
+    tokenName = '';
+    name = '';
     existing = '';
     newGuid = '';
     if (solMode === 'existing') solMode = 'auto';
@@ -428,19 +442,26 @@
       nameInput?.focus();
       return;
     }
-    if (scopeField && !scopeField.check()) return;
+    if (issuing || (scopeField && !scopeField.check())) return;
+    const owner = userId;
+    const revision = ownerRevision;
+    issuing = true;
     try {
       const t =
         admin && !self
-          ? await issueToken(userId, tokenName, tokenAccess, tokenScope)
+          ? await issueToken(owner, tokenName, tokenAccess, tokenScope)
           : await issueOwnToken(tokenName, tokenAccess, tokenScope);
+      if (revision !== ownerRevision || owner !== userId) return;
+      checkTokenOwner(owner, t);
       scopeField?.reset();
       nameEdited = false;
       tokenName = tokenDefault;
       issued = t;
       shown = t;
     } catch (err) {
-      tokError = fail(err);
+      if (revision === ownerRevision) tokError = fail(err);
+    } finally {
+      if (revision === ownerRevision) issuing = false;
     }
   }
 
@@ -487,7 +508,7 @@
 
   /** Фрагменты по порядку §15.5. */
   let blocks = $derived.by(() => {
-    const s = setup && issued ? withToken(setup, issued.plaintext) : setup;
+    const s = setup && issued?.info.user_id === userId ? withToken(setup, issued.plaintext) : setup;
     if (!s) return [];
     const blockFile = s.agent === 'claude' ? (shownLocal ? 'CLAUDE.local.md' : 'CLAUDE.md') : 'AGENTS.md';
     const out: { key: string; title: string; file?: string; text: string; note?: string }[] = [
@@ -693,12 +714,13 @@
         </div>
       {:else}
         <p class="muted small">
-          Без нового токена в командах — заглушка <code>&lt;токен&gt;</code>: подставьте свой токен
-          {userName}. Выпустить новый:
+          Замените в командах <code>&lt;токен&gt;</code>токеном пользователя
+          {userName}.
         </p>
       {/if}
       <p class="small notice" role="status" tabindex="-1" data-testid="setup-token-notice">{tokNotice}</p>
       <form class="token-form" onsubmit={issue} novalidate aria-label="Выпуск токена">
+        <TokenOwner name={userName} id={userId} />
         <TokenNameField
           bind:value={tokenName}
           bind:input={nameInput}
@@ -714,7 +736,7 @@
             <option value="rw">rw (чтение и запись)</option>
             <option value="ro">ro (только чтение)</option>
           </select>
-          <button class="primary">Выпустить токен</button>
+          <button class="primary" disabled={issuing}>Выпустить токен</button>
         </div>
       </form>
       {#if tokError}<p class="error" role="alert">{tokError}</p>{/if}
@@ -778,11 +800,8 @@
 <section class="panel" style="margin-top: 16px;">
   <h2>Подсказки хуков{admin && !self ? ` — ${userName}` : ''}</h2>
   <p class="muted small">
-    Какие подсказки хуки показывают агенту. Настройка хранится на сервере и приходит хукам при старте
-    сессии; выключить тип можно и в <code>[hooks]</code> файла <code>config.toml</code> клиента — тип
-    выключен, если выключен хотя бы где-то. Выключатели касаются только хуков: явный вызов MCP
-    <code>memory_recall</code> с <code>event=recovery</code> или <code>event=brief</code> они не гасят
-    (<code>hooks.recovery</code> не действует на <code>memory_recall event=recovery</code>), а
+    Подсказки загружаются в начале сессии. Отключите их здесь или в <code>[hooks]</code> файла <code>config.toml</code> клиента. На явные вызовы MCP
+    <code>memory_recall</code> с <code>event=recovery</code> или <code>event=brief</code> это не влияет (<code>hooks.recovery</code> не действует на <code>memory_recall event=recovery</code>), а
     <code>hooks.code_map</code> — на <code>memory_code</code> и <code>zam code</code>.
   </p>
   {#if flagsError}<p class="error" role="alert">{flagsError}</p>{/if}
@@ -878,12 +897,9 @@
   <section class="panel" style="margin-top: 16px;" id="setup-rules" aria-labelledby="setup-rules-h">
     <h2 id="setup-rules-h">Правила (Rules){admin && !self ? ` — ${userName}` : ''}</h2>
     <p class="muted small">
-      Правила приходят агенту в начале каждой сессии сверх бюджета дайджеста. Пороги задают, когда дерево
-      предупреждает «Правил много». Если модель агента спокойно принимает больший объём (например, локальная
-      модель с большим контекстом — 4000 токенов и больше), поднимите их. Дайджест выдаёт до
-      {rulesCfg.deliver_max} правил (не меньше 20 и не меньше порога числа) и до {rulesCfg.deliver_tokens ?? 4000}
-      токенов (не меньше 4000 и не меньше порога токенов), текст каждого — до 200 токенов; лишние правила
-      с конца приоритета агент видит строкой «не показано — правил: N».
+      Пороги включают предупреждение «Правил много». В начале сессии сверх бюджета дайджеста агент получает до
+      {rulesCfg.deliver_max} правил, всего до {rulesCfg.deliver_tokens ?? 4000}
+      токенов (до 200 на правило). Правила с низким приоритетом могут не поместиться. Агент видит число пропусков.
     </p>
     {#if projectRulesOk}
       <!-- правила проекта (M9.1 §10.4): пороги — те же, счёт — отдельно -->
@@ -943,7 +959,7 @@
   </p>
 </section>
 
-<TokenShown bind:shown />
+<TokenShown bind:shown owner={userName} />
 <Prompt bind:ask />
 
 <style>

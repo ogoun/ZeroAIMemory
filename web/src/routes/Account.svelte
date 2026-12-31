@@ -10,6 +10,7 @@
   import { onMount } from 'svelte';
   import Prompt, { type Ask } from '../components/Prompt.svelte';
   import TokenNameField from '../components/TokenNameField.svelte';
+  import TokenOwner from '../components/TokenOwner.svelte';
   import LazyFail from '../components/LazyFail.svelte';
   import type ScopeField from '../components/TokenScopeField.svelte';
   import TokenTable from '../components/TokenTable.svelte';
@@ -208,6 +209,7 @@
     <p class="muted notice" role="status" tabindex="-1" data-testid="token-notice">{tokNotice}</p>
     <TokenTable {tokens} label="Мои токены" time={fmtTime} ip onrevoke={revoke} />
     <form class="token-form" onsubmit={addToken} novalidate aria-label="Выпуск токена">
+      <TokenOwner name={me.name} id={me.user_id} />
       <TokenNameField bind:value={tokenName} bind:input={nameInput} error={nameError} oninput={() => (nameError = '')} />
       <!-- блок «Доступ» — ленивым чанком: страница в стартовой загрузке, блок — нет -->
       {#await import('../components/TokenScopeField.svelte') then { default: TokenScopeField }}
