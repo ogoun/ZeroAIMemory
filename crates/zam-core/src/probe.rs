@@ -82,11 +82,39 @@ pub fn output_until(
     stop: &dyn Fn() -> bool,
     out_max: u64,
 ) -> Result<(ExitStatus, String), ProbeError> {
-    let child = cmd
-        .stdout(Stdio::piped())
-        .spawn()
-        .map_err(ProbeError::Spawn)?;
+    cmd.stdout(Stdio::piped());
+    let child = spawn_probe(|| cmd.spawn(), until, stop)?;
     wait_output(child, until, stop, out_max)
+}
+
+// On Linux a concurrent fork can briefly retain the writer of a freshly unpacked
+// binary until exec. Retry only a refused spawn, never an executed probe.
+fn spawn_probe<T>(
+    mut spawn: impl FnMut() -> std::io::Result<T>,
+    until: Instant,
+    stop: &dyn Fn() -> bool,
+) -> Result<T, ProbeError> {
+    let retry_until = until.min(Instant::now() + Duration::from_secs(2));
+    loop {
+        let busy = match spawn() {
+            Ok(child) => return Ok(child),
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => e,
+            Err(e) => return Err(ProbeError::Spawn(e)),
+        };
+        if stop() {
+            return Err(ProbeError::Stopped);
+        }
+        if Instant::now() + POLL >= retry_until {
+            return Err(ProbeError::Spawn(busy));
+        }
+        std::thread::sleep(POLL);
+        if stop() {
+            return Err(ProbeError::Stopped);
+        }
+        if Instant::now() >= retry_until {
+            return Err(ProbeError::Spawn(busy));
+        }
+    }
 }
 
 /// [`output_until`] для уже запущенного `child` (stdout — канал).
@@ -200,6 +228,40 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::*;
+
+    #[test]
+    fn only_a_busy_executable_gets_another_spawn_attempt() {
+        use std::io::ErrorKind::{ExecutableFileBusy, PermissionDenied};
+        let until = Instant::now() + Duration::from_secs(5);
+        let mut results = [Err(ExecutableFileBusy.into()), Ok(42)].into_iter();
+        let value = spawn_probe(|| results.next().unwrap(), until, &|| false).unwrap();
+        assert_eq!(value, 42);
+
+        let mut results = [Err(PermissionDenied.into()), Ok(42)].into_iter();
+        let denied = spawn_probe(|| results.next().unwrap(), until, &|| false);
+        assert!(matches!(denied, Err(ProbeError::Spawn(e)) if e.kind() == PermissionDenied));
+    }
+
+    #[test]
+    fn busy_executable_respects_stop_and_deadline() {
+        let busy = || Err::<(), _>(std::io::ErrorKind::ExecutableFileBusy.into());
+        let expired = spawn_probe(busy, Instant::now(), &|| false);
+        assert!(matches!(expired, Err(ProbeError::Spawn(_))));
+
+        let mut first = Some(busy());
+        let until = Instant::now() + Duration::from_secs(5);
+        let stopped = spawn_probe(|| first.take().unwrap(), until, &|| true);
+        assert!(matches!(stopped, Err(ProbeError::Stopped)));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_maps_etxtbsy_to_executable_file_busy() {
+        assert_eq!(
+            std::io::Error::from_raw_os_error(26).kind(),
+            std::io::ErrorKind::ExecutableFileBusy
+        );
+    }
 
     /// Процесс зависшей пробы (`ping -n 30` на Windows, `sleep 30` на Unix) — как `hung()` проб
     /// помощника обновления сервера.

@@ -5,10 +5,12 @@
 
 ## [0.0.52] - 2026-12-31
 
+- **Linux updates.** When the OS briefly holds a newly unpacked executable open for writing, the updater retries launching the version check for up to two seconds.
 - **Agent setup.** The token form and copy dialog show the owner's name and ID. Switching accounts clears the previous token from setup commands, including when you follow a link to another user's settings.
 
 ### Русский
 
+- **Обновление в Linux.** Если система ещё держит распакованный файл открытым на запись, помощник повторяет запуск проверки версии в течение двух секунд.
 - **Подключение агента.** Форма выпуска и окно копирования токена показывают имя и ID владельца. При смене аккаунта, в том числе по ссылке на настройки другого пользователя, предыдущий токен удаляется из команд подключения.
 
 ## [0.0.51] - 2026-12-31
