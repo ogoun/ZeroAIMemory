@@ -3,7 +3,7 @@
 Формат основан на [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/),
 версионирование — [SemVer](https://semver.org/lang/ru/).
 
-## [Unreleased]
+## [0.0.52] - 2026-12-31
 
 - **Agent setup.** The token form and copy dialog show the owner's name and ID. Switching accounts clears the previous token from setup commands, including when you follow a link to another user's settings.
 
