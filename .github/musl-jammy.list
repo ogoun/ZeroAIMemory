@@ -1,0 +1,3 @@
+deb https://archive.ubuntu.com/ubuntu jammy main universe
+deb https://archive.ubuntu.com/ubuntu jammy-updates main universe
+deb https://archive.ubuntu.com/ubuntu jammy-security main universe

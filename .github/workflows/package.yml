@@ -63,7 +63,12 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
       - name: musl-tools
         if: matrix.platform == 'linux-x64'
-        run: sudo apt-get update && sudo apt-get install -y musl-tools
+        timeout-minutes: 8
+        run: &install-musl |
+          # Avoid stalled Azure mirrors and unrelated runner repositories.
+          source_opts=(-o "Dir::Etc::sourcelist=$PWD/.github/musl-jammy.list" -o Dir::Etc::sourceparts=- -o Acquire::Retries=2 -o Acquire::https::Timeout=30)
+          sudo apt-get "${source_opts[@]}" update --error-on=any
+          sudo apt-get "${source_opts[@]}" install -y musl-tools
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc  # master, 2026-11-29
         with:
           toolchain: 1.99.1
@@ -144,7 +149,8 @@ jobs:
         working-directory: web
       - name: musl-tools
         if: matrix.platform == 'linux-x64'
-        run: sudo apt-get update && sudo apt-get install -y musl-tools
+        timeout-minutes: 8
+        run: *install-musl
       # Версия совпадает с rust-toolchain.toml.
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc  # master, 2026-11-29
         with:
