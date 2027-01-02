@@ -258,6 +258,15 @@ pub struct Step {
     pub quota: Quota,
 }
 
+impl Step {
+    /// Только полностью разобранный успешный ответ может закрыть ход.
+    pub fn completed_answer(&self) -> Option<&str> {
+        self.answer
+            .as_deref()
+            .filter(|_| !self.partial && (200..300).contains(&self.status))
+    }
+}
+
 /// Детерминированный пакет памяти сессии (`GET /api/v1/sessions/{id}/context`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionContext {

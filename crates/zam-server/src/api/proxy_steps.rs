@@ -683,7 +683,7 @@ fn clean_history(
     let mut result = Vec::new();
     for s in steps.iter().rev() {
         let turn = s.turn_key.as_deref().filter(|s| !s.is_empty());
-        let answer = s.answer.as_deref().filter(|_| !s.partial && s.status < 400);
+        let answer = s.completed_answer();
         if let (Some(key), Some(text)) = (turn, answer) {
             answers.insert(key, text);
         }

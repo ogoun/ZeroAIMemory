@@ -879,6 +879,44 @@ async fn context_tracks_latest_page_and_sparse_steps() {
 }
 
 #[tokio::test]
+async fn clean_split_turn_ignores_redirect_before_final_answer() {
+    let a = api("proxy-clean-split", |_| {}).await;
+    let mut rows = Vec::new();
+    for (seq, turn, status, prompt, answer) in [
+        (1, "a", 200, Some("Only preview."), None),
+        (2, "b", 200, Some("What color?"), Some("blue")),
+        (3, "a", 302, None, Some("redirect")),
+        (4, "a", 200, None, Some("OK")),
+        (5, "c", 200, Some("/zam cancel step:1"), Some("OK")),
+    ] {
+        let mut s = step(seq, "2026-12-07T10:00:00Z");
+        s["turn_key"] = json!(turn);
+        s["status"] = json!(status);
+        s["prompt"] = json!(prompt);
+        s["answer"] = json!(answer);
+        s["calls"] = json!([]);
+        rows.push(s);
+    }
+    let events: Vec<zam_core::proxy::Step> = serde_json::from_value(json!(rows)).unwrap();
+    let state = zam_core::dialogue::TurnState::from_steps(events[..3].iter());
+    assert!(state.pending.contains(&1));
+    let body = json!({"agent":"codex","steps":rows});
+    ok(
+        &post_steps(&a, &a.token, "split", body).await,
+        StatusCode::OK,
+    );
+    let request = json!({"version":2,"clean":true,"agent":"codex","turn":"u6","epoch":6,
+        "query":"11 + 42?","budget_tokens":8192,"timeout_ms":2000});
+    let path = "/api/v1/sessions/split/context";
+    let reply = a.t(Method::POST, path, Some(request)).await;
+    ok(&reply, StatusCode::OK);
+    assert_eq!(
+        reply.json()["revoked_pairs"],
+        json!([zam_core::dialogue::pair_sha256("Only preview.", "OK")])
+    );
+}
+
+#[tokio::test]
 async fn clean_context_switches_and_does_not_restore_revoked_pairs() {
     let a = api("proxy-clean", |_| {}).await;
     let prompts = [

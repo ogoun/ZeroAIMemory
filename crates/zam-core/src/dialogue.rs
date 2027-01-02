@@ -519,7 +519,7 @@ impl TurnState {
             // Tool calls occupy several provider requests. Only a completed
             // answer in the *same* turn can close its preceding pending steps.
             if let Some(turn) = s.turn_key.as_deref().filter(|k| !k.is_empty()) {
-                if !s.partial && s.answer.is_some() && s.status < 400 {
+                if s.completed_answer().is_some() {
                     for prior in waiting.remove(turn).unwrap_or_default() {
                         state.pending.remove(&prior);
                     }
@@ -531,7 +531,7 @@ impl TurnState {
                 seq,
                 s.prompt.as_deref(),
                 s.partial || s.answer.is_none(),
-                s.status >= 400 || s.calls.iter().any(|c| c.is_error),
+                !(200..300).contains(&s.status) || s.calls.iter().any(|c| c.is_error),
             );
         }
         state
