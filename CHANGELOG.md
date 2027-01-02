@@ -3,6 +3,11 @@
 Формат основан на [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/),
 версионирование — [SemVer](https://semver.org/lang/ru/).
 
+## [0.0.53] - 2027-01-02
+
+- **Dialogue history.** A redirect no longer closes a pending turn or replaces its final answer when Clean matches a cancelled instruction. Context defaults are unchanged.
+- **Markdown.** Updated the shared HTML sanitizer to ammonia 4.2.9.
+
 ## [0.0.52] - 2026-12-31
 
 - **Linux updates.** When the OS briefly holds a newly unpacked executable open for writing, the updater retries launching the version check for up to two seconds.
